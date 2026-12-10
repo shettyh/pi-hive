@@ -14,7 +14,7 @@ Table of Contents:
   - [State Store & Data Model](#state-store--data-model)
   - [Worktree Ownership & Git Layout](#worktree-ownership--git-layout)
   - [File Ownership & Path Leasing](#file-ownership--path-leasing)
-  - [Cross-Process Blackboard, Proposals & Contract Amendments](#cross-process-blackboard-proposals--contract-amendments)
+  - [Controller-Mediated Blackboard, Proposals & Contract Amendments](#controller-mediated-blackboard-proposals--contract-amendments)
   - [Serialized Merge & Verification Queue](#serialized-merge--verification-queue)
   - [RunnerAdapter, Role Capabilities & pi-subagents Integration](#runneradapter-role-capabilities--pi-subagents-integration)
   - [Budgets, Circuit Breakers & Escalation](#budgets-circuit-breakers--escalation)
@@ -37,7 +37,7 @@ Authors:
 
 ## Summary
 
-This RFC defines the v0 architecture for `pi-hive`, a Pi extension for orchestrating multi-agent coding swarms on large implementation splits, cross-cutting refactors, and structured verification. Rather than using unstructured peer-to-peer chat or a purely static planner, `pi-hive` combines three complementary mechanisms: an upfront **contract freeze** over a task **DAG**, a transactional **SQLite WAL blackboard** for runtime discoveries and gated task proposals, and a **serialized merge and verification queue** guarded by deterministic checks plus a fresh-context adversarial validator inside a dedicated clean verification worktree. `pi-hive` owns Git worktree lifecycles directly via `WorktreeManager`, while session execution is decoupled behind a pure `RunnerAdapter` interface backed initially by `pi-subagents`.
+This RFC defines the v0 architecture for `pi-hive`, a Pi extension for orchestrating multi-agent coding swarms on large implementation splits, cross-cutting refactors, and structured verification. Rather than using unstructured peer-to-peer chat or a purely static planner, `pi-hive` combines three complementary mechanisms: an upfront **contract freeze** over a task **DAG**, a single-writer transactional **SQLite WAL blackboard** (accessed by workers through an authenticated parent controller bridge) for runtime discoveries and gated task proposals, and a **serialized merge and verification queue** guarded by split per-merge/final deterministic checks plus a fresh-context adversarial validator inside a dedicated clean verification worktree. `pi-hive` owns Git worktree lifecycles directly via `WorktreeManager`, while session execution is decoupled behind a pure `RunnerAdapter` interface backed initially by `pi-subagents`.
 
 ## Motivation
 
@@ -54,8 +54,8 @@ Recent multi-agent engineering research and production findings point to a narro
 
 - Enable reliable parallel execution of **3–12 concurrent coding workers** on large feature splits and refactors without overlapping file corruption or user-checkout interference.
 - Prevent architectural drift across parallel workers via an explicit **contract freeze** (`contracts.md` + frozen verification commands) before execution starts.
-- Allow safe mid-flight adaptation when workers uncover hidden call sites or constraints, using a cross-process **blackboard**, DAG-splicing task proposals (`blocks`), and human-gated contract amendments.
-- Guarantee that every integrated change passes **strict path-scope checks**, **deterministic verification** (build/typecheck/lint/tests), and **fresh-context adversarial review** before advancing the integration ref.
+- Allow safe mid-flight adaptation when workers uncover hidden call sites or constraints, using a controller-mediated **blackboard** with provisional/committed visibility, DAG-splicing task proposals (`blocks`), and human-gated contract amendments.
+- Guarantee that every integrated change passes **strict path-scope checks**, **split deterministic verification** (fast per-merge checks plus full final verification), and **fresh-context adversarial review** before advancing the integration ref.
 - Persist all swarm state transactionally on disk (`node:sqlite` WAL + Git refs) so runs are inspectable, auditable, and deterministically resumable after crashes or `/reload`.
 - Decouple orchestration and Git mechanics from session spawning via a pure `RunnerAdapter` seam, defaulting in v0 to zero-wake `pi-subagents/delegation` while supporting detached RPC execution.
 
@@ -64,7 +64,8 @@ Recent multi-agent engineering research and production findings point to a narro
 - Supporting 100+ ephemeral micro-agents or sub-second evolutionary loops in v0.
 - Unstructured peer-to-peer agent chat rooms or LLM majority-voting consensus.
 - Best-of-N parallel candidate retries for a single task in v0 (deferred to preserve the 1:1 `TaskNode -> activeRunId / worktreeBranch` ownership invariant and avoid linear token multiplication).
-- Distributed multi-machine execution or remote container scheduling.
+- Distributed multi-machine execution, remote container scheduling, or OS-level security sandboxing (e.g., Seatbelt/Bubblewrap) against hostile prompt injection in v0 (deferred to post-v0 hardening; see [Threat Model & Trust Boundaries](#threat-model--trust-boundaries)).
+- Running multiple concurrent active swarm runs inside the same repository/Pi session in v0 (v0 enforces one active non-terminal run per repo/session).
 - Replacing `pi-subagents` as a general-purpose subagent runner.
 - Automatic pushing to remote branches or bypassing human review on the final integration branch.
 
@@ -76,35 +77,39 @@ Recent multi-agent engineering research and production findings point to a narro
 +-----------------------------------------------------------------------------+
 | Parent Pi Session (pi-hive extension; disabled when PI_SUBAGENT_CHILD="1")  |
 |                                                                             |
-|  /hive commands & TUI         Hive Controller (Deterministic State Machine) |
-|         |                        |              |               |           |
-|         v                        v              v               v           |
-|  FleetView external-runs   DAG & Lease    Merge/Verify    Budget & Crash    |
-|  + /hive status widget      Scheduler        Queue         Reconciler       |
-|                                  |              |                           |
-|                                  v              v                           |
-|                            RunnerAdapter   WorktreeManager                  |
-|                        (PiSubagentsAdapter)     |                           |
-+----------------------------------+--------------+---------------------------+
-                                   |              |
-       pi-subagents/delegation     |              | git worktree / merge --squash
-       (or opt-in RPC spawn)       |              | + pi.exec verifyCommands
-                                   v              v
-+----------------------------------+  +---------------------------------------+
-| On-Disk Run Store                |  | pi-hive Managed Git Worktrees & Refs  |
-| <repoRoot>/.pi/hive/<runId>/     |  | (external dir; ctx.cwd untouched)     |
-|  - state.sqlite (node:sqlite WAL)|<-|  worker wt: hive/<runId>/tasks/t1     |
-|  - contracts.md (frozen, v1..vN) |  |  worker wt: hive/<runId>/tasks/t2     |
-|  - events.jsonl (audit stream)   |  |  verify wt: detached candidate HEAD   |
-| (excluded via .git/info/exclude) |  |  ref: refs/heads/hive/<runId>/integration
-+----------------------------------+  +---------------------------------------+
+|  /hive commands & TUI         Hive Controller (Single-Writer State Machine) |
+|         |                      |           |            |             |     |
+|         v                      v           v            v             v     |
+|  FleetView external-runs  SQLite Store  Controller   Merge/Verify  Budget & |
+|  + /hive status widget   (sole writer)  IPC Bridge      Queue     Reconciler|
+|                                |           ^            |                   |
+|                                |           |    DAG & Lease Scheduler       |
+|                                |           |      |            |            |
+|                                |           |      v            v            |
+|                                |           | RunnerAdapter WorktreeManager  |
++--------------------------------+-----------+------+------------+------------+
+                                 |           |      |            |
+                parent-only WAL  |    hive_* |      | delegation | git worktree
+               (no child writes) | (in-proc /| UDS) | / opt RPC  | merge --squash
+                                 v           |      v            v
++----------------------------------+         |  +------------------------------+
+| On-Disk Run Store                |         |  | pi-hive Managed Worktrees    |
+| <repoRoot>/.pi/hive/<runId>/     |         |  | (persistent cache dir;       |
+|  - state.sqlite (node:sqlite WAL)|         |  |  ctx.cwd untouched)          |
+|  - contracts.md (frozen, v1..vN) |         +--|  worker wt: .../tasks/t1..N  |
+|  - events.jsonl (audit stream)   |            |  verify wt: detached HEAD    |
+| (excluded via .git/info/exclude) |            |  scout wt:  temp baseCommit  |
++----------------------------------+            | ref: hive/<runId>/integration|
+                                                +------------------------------+
 ```
 
 Key architectural boundaries:
 
-1. **Single-writer controller:** The parent controller is the sole writer to DAG scheduling state, lease transitions, and Git refs. Workers only edit files inside their assigned worktree and append bounded entries/proposals to SQLite via authenticated child tools.
-2. **User checkout isolation:** `refs/heads/hive/<runId>/integration` is maintained as an **unchecked-out branch ref** and never checked out in `ctx.cwd`. All merges, deterministic checks, and verifier passes run inside external `pi-hive`-managed worktrees, so the user's active working tree (even if dirty) is never touched.
-3. **Child extension guard:** Because detached `pi-subagents` runners load ambient package extensions declared in `package.json`, `pi-hive`'s root `extensions/index.ts` exits immediately when `process.env.PI_SUBAGENT_CHILD === "1"`. Workers instead receive only a dedicated child tool extension (`extensions/hive-worker-tools.ts`) registered via `subagentOnlyExtensions`.
+1. **Strictly single-writer controller:** The parent controller is the **sole process and sole `DatabaseSync` connection** reading/writing `state.sqlite`, and the sole writer to DAG scheduling state, lease transitions, and Git refs. Workers never open `state.sqlite` directly; they only edit files inside their assigned worktree and invoke `hive_*` tools routed through the parent controller (an in-process controller bridge for default `delegation` mode; an authenticated local Unix domain socket for opt-in `rpc_detached`).
+2. **User checkout isolation & clean scouting parity:** `refs/heads/hive/<runId>/integration` is maintained as an **unchecked-out branch ref** and never checked out in `ctx.cwd`. Scouting (`hive-scout`), worker execution, candidate merges, deterministic checks, and verifier passes all execute inside external `pi-hive`-managed worktrees under a persistent cache directory, so the user's active working tree (even if dirty) is never touched and `hive-scout` always inspects the exact `baseCommit` (or current integration tip during `/hive amend`) that workers branch from.
+3. **One active run per repo/session (v0):** At most one non-terminal `SwarmRun` may be active per repository/Pi session at a time; starting a new `/hive plan` or `/hive run` while a run is active fails cleanly with pointers to `/hive status`, `/hive resume`, or `/hive abort`. Historical terminal runs remain archived under `.pi/hive/<runId>/` until `/hive clean`.
+4. **Child extension guard:** Because detached `pi-subagents` runners load ambient package extensions declared in `package.json`, `pi-hive`'s root `extensions/index.ts` exits immediately when `process.env.PI_SUBAGENT_CHILD === "1"`. Workers instead receive only a dedicated child tool extension (`extensions/hive-worker-tools.ts`) registered via `subagentOnlyExtensions`.
+5. **v0 trust model (guardrails, not OS sandbox):** Because `hive-worker` runs unsandboxed `bash` as the same OS user sharing `<git-common-dir>`, v0 boundaries (`ownedPaths`, `protectedPaths`, frozen commands, `hiveBinding`) are **reliability and safety guardrails against LLM drift and mistakes**, not OS-level containment against hostile prompt injection (see [Threat Model & Trust Boundaries](#threat-model--trust-boundaries)).
 
 ### State Machines & Crash Recovery
 
@@ -113,89 +118,94 @@ Run state and per-task state are modeled as orthogonal state machines so partial
 #### Run State Machine (`RunStatus`)
 
 ```text
-  scouting ──► contract_review (human freezes contracts.md, verifyCommands & DAG)
-                     │
-                     ▼
-                  running ◄────────────────────────────────────────┐
-                 /   │   \                                         │
-    (all tasks  /    │    \ (budget / spawn cap / task_failed /    │ (/hive resume)
-    integrated)▼     │     ▼ proposal_review / contract_amendment  │
-     verifying_final │       / recovered / user)                   │
-        │        │   │             │                               │
- (pass) │ (fail) └───┼────────────►▼                               │
-        ▼            │          paused ────────────────────────────┘
-    completed        │             │
-                     │             ▼ (/hive fail)
-                     │          failed
-                     ▼
-                  aborted  (reachable from any non-terminal state via /hive abort)
+  scouting ◄──► contract_review (re-scout / $EDITOR edit; human freezes
+      │                │         contracts.md, verify commands & DAG)
+      │                ▼
+      │             running ◄──────────────────────────────────────────┐
+      │            /   │   \                                           │
+      │ (all tasks/    │    \ (user / budget_exceeded / spawn_ceiling /│ (/hive resume)
+      │ integrated)    │     \ task_failed / proposal_review /         │
+      │     ▼          │      \ contract_amendment / verifier_error /  │
+      │ verifying_final│       \ recovered)                            │
+      │   │        │   │        ▼                                      │
+      │ (pass) (fail)  │      paused ──────────────────────────────────┘
+      │   ▼        └───┼─────►  │
+      │ completed      │        ▼ (/hive fail)
+      │  (/hive diff,  │      failed
+      │   /hive apply) │
+      └────────────────┴──► aborted (reachable from any non-terminal state via /hive abort)
 ```
 
-1. **Scouting & Contract Freeze (`scouting` -> `contract_review`):**
-   - A read-only `hive-scout` inspects the repository and returns a structured draft containing `contracts.md` (frozen interfaces, types, invariants, naming conventions) and the initial `TaskNode[]` DAG (`dependsOn`, `ownedPaths`, `acceptanceCriteria`, and optional task-scoped `verifyCommands`).
-   - At `contract_review`, the human reviews and explicitly approves `contracts.md`, all `RunConfig.verifyCommands` / `worktreeSetupCommand` / `TaskNode.verifyCommands`, and any `protectedPaths` overrides before any writer spawns.
-   - Upon approval, `pi-hive` registers `.pi/hive/` in `<git-common-dir>/info/exclude`, creates `refs/heads/hive/<runId>/integration` at `baseCommit`, records `contractVersion = 1` + `contractSha256`, initializes the dedicated verification worktree, and transitions to `running`.
+1. **Scouting & Contract Freeze (`scouting` <-> `contract_review` -> `running`):**
+   - A read-only `hive-scout` runs inside a **temporary detached worktree checked out at `baseCommit`** (never directly in dirty `ctx.cwd`), guaranteeing 100% parity between what `hive-scout` inspects and the `baseCommit` workers branch from. It returns a structured draft containing `contracts.md` (frozen interfaces, types, invariants, naming conventions) and the initial `TaskNode[]` DAG (`dependsOn`, `ownedPaths`, `acceptanceCriteria`, and optional task-scoped `verifyCommands` / `skipPerMergeVerify`). The temporary scout worktree is pruned immediately once scouting finishes.
+   - At `contract_review`, the human can inspect and edit `contracts.md` or the DAG directly in `$EDITOR`, or trigger a `contract_review -> scouting` revision pass with feedback before explicitly approving `contracts.md`, `RunConfig.perMergeVerifyCommands` / `finalVerifyCommands` / `worktreeSetupCommand`, any initial `TaskNode.verifyCommands` / `skipPerMergeVerify`, and any `protectedPaths` overrides.
+   - Upon approval, `pi-hive` registers `.pi/hive/` in `<git-common-dir>/info/exclude`, pins frozen commands + `protectedPaths` + `contractSha256` in parent memory, creates `refs/heads/hive/<runId>/integration` at `baseCommit`, records `contractVersion = 1` + `contractSha256`, initializes the dedicated verification worktree (`<verifyWt>`), starts the controller bridge (and authenticated Unix socket if `rpc_detached`), and transitions to `running`.
 2. **Execution & Drain-Safe Pausing (`running` <-> `paused`):**
-   - The scheduler dispatches eligible `ready` tasks up to `maxConcurrency` and processes `queued_for_merge` tasks serially.
-   - On a pause trigger (`pauseReason`), the controller stops dispatching new worker attempts and paid `hive-verifier` spawns while allowing already-`running` workers to drain cleanly into `queued_for_merge` (unless `/hive pause --stop-active` or `/hive abort` is requested).
-3. **Final Verification (`verifying_final` -> `completed` | `paused`):**
-   - Once every non-`skipped` task is `integrated` and no pending proposals remain, `pi-hive` resets the clean verification worktree to `refs/heads/hive/<runId>/integration` and runs the full `RunConfig.verifyCommands` suite.
-   - On pass, the run transitions to `completed` and reports diff stats + merge instructions. On failure, it transitions to `paused` (`pauseReason: "final_verify_failed"`) with full diagnostic output so the user can inject a remediation task and resume.
+   - The scheduler dispatches eligible `ready` tasks up to `maxConcurrency` active `running` workers (subject to `maxQueuedForMerge` backpressure, active proposal holds, and `ownedPaths` leases) and processes `queued_for_merge` tasks serially on the dedicated merge lane (`hive-verifier` runs on the merge lane and never waits for a worker `maxConcurrency` slot).
+   - On a pause trigger (`pauseReason`), the controller stops dispatching new worker attempts and paid `hive-verifier` spawns while allowing already-`running` workers to drain cleanly into `queued_for_merge` (unless `/hive pause --stop-active` or `/hive abort` is requested). While `paused`, operators can inspect via `/hive status` / `/hive diff`, inject tasks via `/hive add-task`, retry failed nodes via `/hive retry <taskId>`, skip via `/hive skip`, arbitrate `/hive proposals`, or run `/hive amend` before `/hive resume`.
+3. **Final Verification & Landing (`verifying_final` -> `completed` | `paused`):**
+   - Once every non-`skipped` task is `integrated` and no pending proposals remain, `pi-hive` resets `<verifyWt>` clean to `refs/heads/hive/<runId>/integration`, restores `syntheticPaths` / runs `worktreeSetupCommand` as required, and executes the full `RunConfig.finalVerifyCommands` suite.
+   - On pass, the run transitions to `completed` and reports diff stats plus landing options (`/hive diff` to inspect and `/hive apply` to explicitly land `refs/heads/hive/<runId>/integration` via merge/cherry-pick/branch-checkout—or creating an unchecked-out review branch ref if `ctx.cwd` is dirty; never auto-pushing to remotes). On failure, it transitions to `paused` (`pauseReason: "final_verify_failed"`) with full diagnostic output so the user can inject a remediation task via `/hive add-task` and `/hive resume`.
 
 #### Task State Machine (`TaskStatus`)
 
 ```text
-             (deps satisfied)              (slot + lease acquired)
-   pending ───────────────────► ready ─────────────────────────────► running
-     │ ▲                         │ ▲                                  │   │
-     │ │ (upstream retried       │ │ (retry bounce:                   │   │ (worker completed)
-     │ │  or unblocked)          │ │  failedAttempts <= maxRetries    │   ▼
-     ▼ │                         │ │  or interrupted; lease KEPT)     │ queued_for_merge
-   blocked                       │ └──────────────┬───────────────────┤   │
-  (upstream                      │                │                   │   ▼ (head of FIFO queue)
-   failed/blocked                │                │                   │ verifying
-   or skipped w/o                │                │                   │  │  │  │
-   unblock flag)                 │                └───────────────────┼──┘  │  │ (crash recovery:
-                                 │                                    │     │  │  not yet FF'd)
-                                 ▼                                    ▼     │  └──► queued_for_merge
-                              skipped                             failed    │
-                       (explicit /hive skip;                 (retries       ▼ (CAS update-ref OK)
-                        releases lease if held)               exhausted;  integrated
-                                                              lease freed) (lease freed, wt pruned)
+             (deps satisfied &                  (slot + backpressure OK
+              no proposal hold)                  + lease acquired)
+   pending ◄──────────────────► ready ────────────────────────────────► running
+     │ ▲     (blocks splice       │ ▲                                    │   │
+     │ │      demotion)           │ │ (retry bounce:                     │   │ (worker exited
+     │ │ (upstream retried        │ │  failedAttempts <= maxRetries      │   │  normally)
+     │ │  or unblocked)           │ │  with lease KEPT; OR               │   ▼
+     ▼ │                          │ │  interrupted / contract_blocked)   │ queued_for_merge
+   blocked                        │ └──────────────┬─────────────────────┤   │      │
+  (upstream                       │                │ (stale v1 ->        │   │      │ (head of
+   failed/blocked                 │                │  contract_blocked)  │   │      │  FIFO lane)
+   or skipped w/o                 │                ├─────────────────────┼───┘      ▼
+   unblock flag)                  │                │                     │      verifying
+                                  │                └─────────────────────┼──────┘ │  │  │
+                                  ▼                                      ▼        │  │  │ (crash pre-CAS
+                               skipped                                failed ◄────┘  │  │  or verifier_error)
+                        (explicit /hive skip                     (retries /          │  └──► queued_for_merge
+                         from pending/ready/                      interrupts         ▼ (CAS update-ref OK)
+                         blocked/failed;                          exhausted;     integrated
+                         releases lease if held)                  lease freed)  (lease freed, wt pruned,
+                                                                     │           provisional -> committed)
+                                                    (/hive retry) ───┘
+                                                    ──► ready
 ```
 
 Task transition invariants:
 
-- **Retry accounting:** Let `failedAttempts` be the count of recorded `TaskAttempt`s for the task whose `outcome` is in `{"scope_violation", "rebase_conflict", "verify_cmd_failed", "verifier_rejected", "worker_error"}` (`"interrupted"` attempts do not consume retry budget). After recording a failed attempt, if `failedAttempts <= config.maxRetriesPerTask`, the task returns to `ready` (`leaseHeld = true`); if `failedAttempts > config.maxRetriesPerTask`, it transitions to `failed` (`leaseHeld = false`), preserving its worktree and logs for inspection.
-- **`failed` vs. `blocked` vs. `skipped`:** `"failed"` applies strictly to tasks that exhausted their own retries (or were explicitly failed). `"blocked"` is a derived state automatically recomputed in SQLite for tasks that have at least one transitive `dependsOn` in `failed | blocked` (or `skipped` without `--unblock-dependents`). Manual `/hive skip <taskId>` defaults to blocking downstream dependents unless `--unblock-dependents` (`unblockDependentsOnSkip = true`) is passed explicitly.
+- **Retry accounting:** Let `failedAttempts` be the count of recorded `TaskAttempt`s for the task (with `attempt > (task.retryResetAttempt ?? 0)`) whose `outcome` is in `{"scope_violation", "rebase_conflict", "verify_cmd_failed", "verifier_rejected", "worker_error"}`. Both `"interrupted"` (separately bounded by `config.maxInterruptionsPerTask`, default `3`, also counted since `retryResetAttempt ?? 0`; exceeding it transitions the task to `failed` with `leaseHeld = false`) and `"contract_blocked"` do **not** consume `maxRetriesPerTask`. After recording a failed attempt, if `failedAttempts <= config.maxRetriesPerTask`, the task returns to `ready` (`leaseHeld = true`); if `failedAttempts > config.maxRetriesPerTask`, it transitions to `failed` (`leaseHeld = false`), preserving its worktree, branch, and logs for `/hive diff` inspection.
+- **`failed` vs. `blocked` vs. `skipped` & `/hive retry`:** `"failed"` applies strictly to tasks that exhausted their own retries or interruption cap (or were explicitly failed). `"blocked"` is a derived state automatically recomputed in SQLite for tasks that have at least one transitive `dependsOn` in `failed | blocked` (or `skipped` without `--unblock-dependents`). Manual `/hive skip <taskId>` defaults to blocking downstream dependents unless `--unblock-dependents` (`unblockDependentsOnSkip = true`) is passed explicitly. Manual `/hive retry <taskId>` sets `retryResetAttempt` to the task's latest attempt number (preserving immutable `attempts[]` audit history while granting fresh retry/interruption budgets), resets `<workerWt>` cleanly to `attemptBaseSha` or the current integration tip as appropriate, transitions the task back to `ready`, and automatically recomputes affected downstream `blocked -> pending` transitions.
 
 #### Crash, Shutdown & `/reload` Reconciliation
 
 On extension startup or `/reload`, `pi-hive` reconciles SQLite state against Git refs and live runner state before dispatching anything:
 
-1. **Subscribe before probing:** `PiSubagentsAdapter` attaches its `pi.events` listeners **before** querying `RunnerAdapter.status()` so completion events arriving mid-reconciliation are never dropped.
+1. **Subscribe & restore controller bridge before probing:** `PiSubagentsAdapter` attaches its `pi.events` listeners **before** querying `RunnerAdapter.status()` so completion events arriving mid-reconciliation are never dropped. If `workerExecutionMode === "rpc_detached"`, the parent immediately unlinks any stale socket file at the run's deterministic `<shortHash>.sock` path, re-binds its authenticated Unix domain socket, and reloads pre-spawn persisted active-attempt bearer tokens from `state.sqlite` so surviving detached workers reconnect cleanly.
 2. **Split-brain `verifying` recovery (`candidateCommitSha`):** For any task in `verifying`:
-   - If `candidateCommitSha` is recorded and `git merge-base --is-ancestor <candidateCommitSha> refs/heads/hive/<runId>/integration` holds, the CAS ref update succeeded before the crash: finalize the task to `integrated`, release `leaseHeld`, and prune its worker worktree.
-   - Otherwise, hard-reset and clean the verification worktree to `refs/heads/hive/<runId>/integration`, clear `candidateCommitSha`, and return the task to `queued_for_merge` without adding a failed attempt.
+   - If `candidateCommitSha` is recorded and `git merge-base --is-ancestor <candidateCommitSha> refs/heads/hive/<runId>/integration` holds, the CAS ref update succeeded before the crash: in one SQLite `BEGIN IMMEDIATE` transaction, record the winning `TaskAttempt` (`outcome: "integrated"`, `verifiedIntegrationSha`), finalize the task to `integrated` (recording `integratedContractVersion`), flip its attempt's `"provisional"` blackboard entries to `"committed"`, unlock newly ready dependents, run proposal hold/arbitration atomically, and release `leaseHeld`; then prune `<workerWt>` and any temporary `refs/hive/<runId>/attempts/<taskId>/*` refs.
+   - Otherwise, hard-reset and clean `<verifyWt>` to `refs/heads/hive/<runId>/integration`, clear `candidateCommitSha`, and return the task to `queued_for_merge` without adding a failed attempt.
 3. **Lost spawn & `running` worker reconciliation:**
    - If `pendingSpawnRequestId` is set without an `activeRunId` (crash mid-RPC spawn), probe `RunnerAdapter.status("rpc-spawn-<pendingSpawnRequestId>")` to recover `activeRunId` if launched; never blindly double-dispatch while runner status is live or ambiguous.
-   - For each `running` task, query `RunnerAdapter.status(activeRunId)`. Live detached runs (`queued | running`) re-attach; already-`completed` runs move to `queued_for_merge`. Dead/aborted runs (including in-process `delegation` runs interrupted by `/reload`) record `TaskAttempt` with `outcome: "interrupted"` (capped by `maxInterruptionsPerTask = 3` to prevent infinite crash loops), strip `syntheticPaths`, reset `<workerWt>` back to the persisted `attemptBaseSha` (`git reset --hard <attemptBaseSha> && git clean -fd`, rolling back both uncommitted edits and any partial mid-attempt worker commits), and return to `ready` (`leaseHeld = true`).
-4. **Hygiene & cold-start safety:** Re-ensure `.pi/hive/` is listed in `<git-common-dir>/info/exclude`, prune any orphan worktrees for `integrated` tasks, and place cold-recovered active runs into `paused` (`pauseReason: "recovered"`) awaiting `/hive resume`.
-5. **Graceful `session_shutdown`:** Both parent and child extensions close their `DatabaseSync` handles on `session_shutdown`. The parent aborts in-flight `pi.exec` verification commands via `AbortController` and disposes runtime agent and `external-runs` registrations. Child extensions **never** call `process.exit()` on `session_shutdown` because `pi-subagents` reuses one background runner process across multiple child sessions (`PI_SUBAGENT_RUNNER_PID === String(process.pid)`) and shares the parent process for foreground `delegation` children.
+   - For each `running` task, query `RunnerAdapter.status(activeRunId)`. Live detached runs (`queued | running`) re-attach; already-`completed` runs move to `queued_for_merge` (placing proposal holds on any named `blocks` targets). Dead/aborted runs (including in-process `delegation` runs interrupted by `/reload`) record `TaskAttempt` with `outcome: "interrupted"`, revoke the attempt's bridge token, and flip that attempt's `"provisional"` blackboard entries and pending proposals to `"discarded"` (releasing any proposal holds). If recorded `"interrupted"` attempts since `retryResetAttempt ?? 0` exceed `config.maxInterruptionsPerTask` (default `3`), transition the task to `failed` (`leaseHeld = false`), retaining its branch/worktree diagnostics; otherwise strip `syntheticPaths`, forcibly re-attach and reset `<workerWt>` back to `attemptBaseSha` (`git checkout -f -B hive/<runId>/tasks/<taskId> <attemptBaseSha> && git clean -fd`, handling workers that detached `HEAD` or switched branches via `bash` as well as rolling back partial edits/commits), and return to `ready` (`leaseHeld = true`). `syntheticPaths` and `worktreeSetupCommand` are restored by `WorktreeManager` before dispatching the replacement attempt.
+4. **Hygiene, integrity pin & cold-start safety:** Re-ensure `.pi/hive/` is listed in `<git-common-dir>/info/exclude`, prune any orphan scout worktree (`.../scout`) and worktrees for `integrated` tasks, re-pin frozen commands + `protectedPaths` + `contractSha256` + `expectedIntegrationSha` in parent memory (verifying `contracts.md` SHA-256 against `state.sqlite` and failing closed if tampered), and place cold-recovered active runs into `paused` (`pauseReason: "recovered"`) awaiting `/hive resume`.
+5. **Graceful `session_shutdown`:** Only the parent extension owns `state.sqlite` and the controller IPC bridge; on `session_shutdown`, the parent closes its `DatabaseSync` handle, closes and unlinks any active IPC server socket, aborts in-flight `pi.exec` verification commands via `AbortController`, and disposes runtime agent and `external-runs` registrations. Child `hive-worker-tools.ts` opens no `DatabaseSync` handle—it only closes any transient IPC client socket on `session_shutdown` and **never** calls `process.exit()` because `pi-subagents` reuses one background runner process across multiple child sessions (`PI_SUBAGENT_RUNNER_PID === String(process.pid)`) and shares the parent process for foreground `delegation` children.
 
 ### State Store & Data Model
 
 **On-disk storage architecture (`<repoRoot>/.pi/hive/<runId>/`):**
 
-- **`state.sqlite` (`node:sqlite` `DatabaseSync`):** Authoritative transactional store for run metadata, DAG nodes, attempts, path leases, blackboard entries, and task proposals. Every connection initializes:
+- **`state.sqlite` (`node:sqlite` `DatabaseSync`, parent-controller exclusive):** Authoritative transactional store for run metadata, DAG nodes, attempts, path leases, active bridge tokens, blackboard entries, and task proposals. Opened exclusively by the parent controller with:
   ```sql
   PRAGMA journal_mode = WAL;
-  PRAGMA busy_timeout = 5000;
   PRAGMA synchronous = NORMAL;
   PRAGMA foreign_keys = ON;
   ```
-  Using built-in `node:sqlite` provides zero-dependency ACID multi-row transactions (`BEGIN IMMEDIATE ... COMMIT`) and safe concurrent cross-process reads/writes from child workers without fragile lockfiles.
-- **`contracts.md`:** Human-readable frozen contract file, versioned via `contractVersion` and attested by `contractSha256` in `state.sqlite`.
+  Keeping `state.sqlite` strictly single-writer inside the parent controller gives zero-dependency ACID multi-row transactions (`BEGIN IMMEDIATE ... COMMIT`), crash-safe WAL durability, and clean read-only CLI inspection—while eliminating cross-process `SQLITE_BUSY` contention and preventing synchronous `DatabaseSync` `busy_timeout` waits from ever freezing the Node.js / Pi TUI event loop.
+- **`contracts.md`:** Human-readable frozen contract file, versioned via `contractVersion` and attested by `contractSha256` in `state.sqlite` and pinned in parent memory.
 - **`events.jsonl`:** Append-only structured audit log of state transitions, lease acquisitions/releases, verification outputs, and verifier verdicts.
 
 ```typescript
@@ -216,6 +226,7 @@ export type PauseReason =
   | "task_failed"
   | "proposal_review"
   | "contract_amendment"
+  | "verifier_error"
   | "final_verify_failed"
   | "recovered";
 
@@ -246,21 +257,32 @@ export interface SwarmRun {
   budget: BudgetState;
 }
 
+export interface RoleModelOverride {
+  model?: string;
+  thinking?: string;
+}
+
 export interface RunConfig {
-  maxConcurrency: number;         // default: 4
+  maxConcurrency: number;         // default: 4 (caps active running workers; verifier runs on separate merge lane)
+  maxQueuedForMerge?: number;     // default: maxConcurrency (backpressure cap on queued_for_merge depth)
   maxRetriesPerTask: number;      // default: 2 (1 initial + 2 retries = 3 max attempts)
+  maxInterruptionsPerTask: number;// default: 3 (caps non-retry-consuming crash/reload interruptions)
+  maxVerifierRetries: number;     // default: 1 (bounded retry on malformed/out-of-scope VerifierVerdict)
   maxTotalSpawns: number;         // default: 32
+  stallTimeoutMs: number;         // default: 300_000 (5 min)
   maxBudgetUsd?: number;          // optional hard stop
-  verifyCommands: string[];       // frozen at contract_review; fixed strings
-  worktreeSetupCommand?: string;  // optional setup hook frozen at contract_review
-  requireFreshVerifier: boolean;  // default: true
-  scopePolicy: "strict";          // v0 hard-rejects out-of-scope edits pre-merge
-  protectedPaths: string[];       // default: [".pi/**", ".git/**", ".github/**", ".githooks/**", ".husky/**"]
+  perMergeVerifyCommands: string[]; // frozen at contract_review; fast/incremental Step 3 checks
+  finalVerifyCommands: string[];    // frozen at contract_review; full suite at verifying_final
+  worktreeSetupCommand?: string;    // optional setup hook frozen at contract_review
+  requireFreshVerifier: boolean;    // default: true
+  scopePolicy: "strict";            // v0 hard-rejects out-of-scope edits pre-merge
+  protectedPaths: string[];         // default: [".pi/**", ".git/**", ".github/**", ".githooks/**", ".husky/**", ".gitignore", ".gitmodules", ".gitattributes"]
   proposalPolicy: "human_gate" | "auto_admit"; // default: "human_gate"
-  maxProposedTasksPerRun: number; // default: 8
-  maxProposalDepth: number;       // default: 2
+  maxProposedTasksPerRun: number;   // default: 8
+  maxProposalDepth: number;         // default: 2
   onTaskFailure: "continue_independent" | "pause_immediately"; // default: "continue_independent"
   workerExecutionMode: "delegation" | "rpc_detached";          // default: "delegation"
+  roleModels?: Partial<Record<"hive-scout" | "hive-worker" | "hive-verifier", RoleModelOverride>>;
 }
 
 export type AttemptOutcome =
@@ -270,12 +292,15 @@ export type AttemptOutcome =
   | "verifier_rejected"
   | "worker_error"
   | "interrupted"
+  | "contract_blocked"
   | "integrated";
 
 export interface TaskAttempt {
   attempt: number;                // 1-based monotonic counter
   runId?: string;                 // RunnerAdapter child runId
-  baseIntegrationSha: string;
+  contractVersion: number;        // SwarmRun.contractVersion active when dispatched
+  baseIntegrationSha: string;     // integration tip when dispatched
+  verifiedIntegrationSha?: string;// integration tip evaluated during Step 0–4 bounce or Step 5 integration
   workerHeadSha?: string;
   outcome: AttemptOutcome;
   summary: string;                // bounded diagnostic / conflict / verdict summary
@@ -292,14 +317,18 @@ export interface TaskNode {
   ownedPaths: string[];           // restricted canonical path/prefix patterns
   acceptanceCriteria: string[];
   verifyCommands?: string[];      // allowed ONLY on initial contract_review tasks
+  skipPerMergeVerify?: boolean;   // default: false; allowed ONLY on initial contract_review tasks
   proposalDepth: number;          // 0 for initial tasks; parent + 1 for proposals
-  leaseHeld: boolean;             // true from first dispatch until terminal status
+  leaseHeld: boolean;             // true from first dispatch until terminal status (or clean contract_blocked rollback)
   unblockDependentsOnSkip?: boolean;
   status: TaskStatus;
+  activeContractVersion?: number;     // contractVersion stamped at dispatch for in-flight/queued verification
+  integratedContractVersion?: number; // contractVersion under which this task integrated
+  retryResetAttempt?: number;         // last attempt number before manual /hive retry budget reset
   attempts: TaskAttempt[];
   pendingSpawnRequestId?: string;
   activeRunId?: string;
-  attemptBaseSha?: string;        // branch tip before current attempt for clean interrupt rollback
+  attemptBaseSha?: string;        // branch tip before current attempt for clean rollback/no-op check
   worktreePath?: string;
   worktreeBranch?: string;        // "hive/<runId>/tasks/<taskId>"
   candidateCommitSha?: string;    // persisted pre-CAS for crash recovery
@@ -307,8 +336,9 @@ export interface TaskNode {
 
 export interface BlackboardEntry {
   id: string;
-  taskId: string;                 // "controller" or unforgeable worker taskId
-  attempt?: number;
+  taskId: string;                 // "controller" or controller-bound worker taskId
+  attempt?: number;               // set on all worker-authored entries
+  status: "provisional" | "committed" | "discarded";
   kind: "discovery" | "decision" | "warning" | "interface_note" | "contract_blocker";
   summary: string;                // <= 2048 chars; max 32 entries per attempt
   paths?: string[];
@@ -318,14 +348,15 @@ export interface BlackboardEntry {
 export interface ProposedTask {
   id: string;
   proposedByTaskId: string;
+  proposedByAttempt: number;
   title: string;
   description: string;
   dependsOn: string[];
   blocks?: string[];              // pending/unleased-ready tasks this must precede
   ownedPaths: string[];
-  acceptanceCriteria: string[];   // required; verifyCommands forbidden on proposals
+  acceptanceCriteria: string[];   // required; verifyCommands and skipPerMergeVerify forbidden on proposals
   rationale: string;
-  status: "pending" | "approved" | "rejected";
+  status: "pending" | "approved" | "rejected" | "discarded";
   rejectionReason?: string;
 }
 
@@ -364,96 +395,143 @@ export interface BudgetState {
 `WorktreeManager` enforces the following layout and lifecycle rules:
 
 - **Git ignore hygiene:** On run initialization (and reload recovery), `pi-hive` resolves `git rev-parse --git-path info/exclude` and idempotently appends `.pi/hive/` so `state.sqlite`, `-wal`/`-shm` files, and run logs never pollute `git status`.
-- **Ref naming & APFS safety:** Both `runId` and `taskId` must match `/^[a-z0-9][a-z0-9_-]*$/` (strictly lowercase ASCII alphanumeric, `_`, `-`). Integration state lives on `refs/heads/hive/<runId>/integration` (never checked out in `ctx.cwd`), and each dispatched task uses branch `refs/heads/hive/<runId>/tasks/<taskId>` (`hive/<runId>/tasks/<taskId>`), eliminating `refs/heads/` directory/file prefix collisions and case-insensitive APFS ref collisions.
-- **External worktree root & monorepo offset:** Worktrees are allocated outside `<repoRoot>` and outside `~/.pi/agent/extensions` (under `<osTmpOrCache>/pi-hive-worktrees/<runId>/tasks/<taskId>` and `.../verify`). `WorktreeManager` captures `subdirPrefix = git rev-parse --show-prefix` from `ctx.cwd`: all Git diff/scope operations run at `<worktreeRoot>` using canonical repo-root-relative POSIX paths, while child agents and `verifyCommands` execute with `cwd = path.join(worktreeRoot, subdirPrefix)`.
-- **Dedicated verification worktree (`<verifyWt>`):** Each run maintains one persistent clean verification worktree on detached `HEAD` at `refs/heads/hive/<runId>/integration`. All merge-queue candidate builds, deterministic `verifyCommands`, `hive-verifier` reviews, and `verifying_final` suite runs execute in `<verifyWt>`, leaving worker worktrees intact on merge conflicts and leaving `ctx.cwd` untouched.
-- **Dependency linking & `syntheticPaths`:** Fresh worktrees lack untracked dependencies. When `<repoRoot>/node_modules` exists and is untracked—and the task's `ownedPaths` do **not** touch `package.json` or lockfiles—`WorktreeManager` symlinks `<repoRoot>/node_modules` -> `<worktreeRoot>/node_modules` (tasks owning `package.json`/lockfiles skip the symlink so installs never mutate `<repoRoot>/node_modules`). If `RunConfig.worktreeSetupCommand` is configured, it runs post-creation. Every symlink or generated path created by setup is recorded in `syntheticPaths` and stripped before any Git snapshot, diff, or merge operation.
+- **Ref naming & APFS safety:** Both `runId` and `taskId` must match `/^[a-z0-9][a-z0-9_-]*$/` (strictly lowercase ASCII alphanumeric, `_`, `-`). Integration state lives on `refs/heads/hive/<runId>/integration` (never checked out in `ctx.cwd`), each dispatched task uses branch `refs/heads/hive/<runId>/tasks/<taskId>` (`hive/<runId>/tasks/<taskId>`), and conflict-retry snapshots use `refs/hive/<runId>/attempts/<taskId>/<attempt>` (pruned on integration or `/hive clean`), eliminating `refs/heads/` directory/file prefix collisions and case-insensitive APFS ref collisions.
+- **Persistent external worktree cache & monorepo offset:** Worktrees are allocated outside `<repoRoot>` and outside `~/.pi/agent/extensions` inside a **persistent platform cache directory** (`$XDG_CACHE_HOME/pi-hive/worktrees` defaulting to `~/.cache/pi-hive/worktrees` on Linux; `~/Library/Caches/pi-hive/worktrees` on macOS; overridable via `PI_HIVE_WORKTREE_ROOT`) rather than `os.tmpdir()`, preventing OS temp cleaners (`systemd-tmpfiles`, macOS periodic temp pruning) from wiping paused runs' worktrees overnight. Layout per run: `<worktreeCacheRoot>/<repoHash>/<runId>/{tasks/<taskId>, verify, scout}`. `WorktreeManager` captures `subdirPrefix = git rev-parse --show-prefix` from `ctx.cwd`: all Git diff/scope operations run at `<worktreeRoot>` using canonical repo-root-relative POSIX paths, while child agents (`hive-scout`, `hive-worker`, `hive-verifier`) and verification commands execute with `cwd = path.join(worktreeRoot, subdirPrefix)`.
+- **Clean detached scout worktree (`<scoutWt>`):** `hive-scout` never inspects dirty `ctx.cwd` directly. For initial `scouting`, `WorktreeManager` checks out a temporary detached worktree `<scoutWt>` at `baseCommit` (guaranteeing 100% parity between what `hive-scout` inspects and the `baseCommit` workers branch from); for mid-run `/hive amend` drafting, `<scoutWt>` is checked out at the current `refs/heads/hive/<runId>/integration` tip. `<scoutWt>` is pruned immediately once scouting finishes (and during crash recovery/cleanup).
+- **Dedicated verification worktree (`<verifyWt>`):** Each run maintains one persistent clean verification worktree on detached `HEAD` at `refs/heads/hive/<runId>/integration`. All merge-queue candidate builds, deterministic `TaskNode.verifyCommands` / `perMergeVerifyCommands`, `hive-verifier` reviews, and `verifying_final` `finalVerifyCommands` suite runs execute in `<verifyWt>`, leaving worker worktrees intact on merge conflicts and leaving `ctx.cwd` untouched.
+- **Dependency linking, symlink traps & `syntheticPaths`:** Fresh worktrees lack untracked dependencies, so `<repoRoot>/node_modules` symlinking (`<repoRoot>/node_modules` -> `<worktreeRoot>/node_modules`) is used **only when safe** and explicitly disabled under two traps:
+  1. **Monorepo workspace symlinks:** `WorktreeManager` inspects `<repoRoot>/node_modules` (top-level and `@scope/*` entries) for symlinks whose resolved `realpath` points back inside `<repoRoot>` outside `<repoRoot>/node_modules` (e.g., npm/yarn/pnpm workspace links targeting `<repoRoot>/packages/*`), as well as workspace manifests (`package.json#workspaces`, `pnpm-workspace.yaml`). When workspace links are detected, `<repoRoot>/node_modules` symlinking is **disabled** for all `<workerWt>` and `<verifyWt>` so edited workspace packages never resolve against stale `<repoRoot>` files.
+  2. **Dependency-editing tasks & manifest divergence:** Whenever any task in the run owns/modifies dependency manifests (`package.json` at root or any subdirectory, `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`), or once integrated commits on `refs/heads/hive/<runId>/integration` diverge from `baseCommit` on any dependency manifest/lockfile, `<repoRoot>/node_modules` symlinking is **disabled** for affected `<workerWt>`s, `<verifyWt>`, and all subsequent `<workerWt>`s.
+  When symlinking is disabled, `WorktreeManager` falls back to `RunConfig.worktreeSetupCommand` (e.g., offline package-manager cache install such as `pnpm install --offline --frozen-lockfile` or `npm ci --offline`) so `<repoRoot>/node_modules` is never mutated and `<verifyWt>` plus downstream tasks always see updated dependencies (surfacing an actionable prompt at `contract_review` if symlinking is disabled and `worktreeSetupCommand` is unset). Every symlink or untracked non-ignored artifact created by `WorktreeManager` or `worktreeSetupCommand` is recorded in `syntheticPaths` and stripped before any Git snapshot, diff, or merge operation. Before dispatching **every** initial, retry, or post-interrupt worker attempt in `<workerWt>`—and before running Step 3 or `verifying_final` in `<verifyWt>`—`WorktreeManager` restores eligible `syntheticPaths` and re-runs `worktreeSetupCommand` whenever `git clean -fd` wiped untracked setup outputs, setup artifacts were stripped, or dependency manifests changed.
 
 ### File Ownership & Path Leasing
 
 Preventing overlapping writes upfront is cheaper and more reliable than resolving semantic merge conflicts:
 
-- **Restricted, decidable `ownedPaths` grammar:** Because workers create new files that do not yet exist on disk, arbitrary glob intersection (`**/*.test.ts`, `!negation`, `{a,b}`) is undecidable against the working tree. Every entry in `ownedPaths` must be a canonical repo-root-relative POSIX pattern (no leading `/`, trailing `/`, `..`, `!`, `{…}`, `?`, `[…]`, or non-terminal `**`) in one of three forms:
-  1. **Exact file:** `src/auth/login.ts`
-  2. **Directory subtree:** `src/auth/**`
-  3. **Single-directory wildcard:** `src/auth/*.ts` (matches direct children of `src/auth/` only)
-  Pairwise `overlaps(A, B)` reduces to O(1) directory-prefix and filename/extension comparison across both existing and unborn paths (compared case-insensitively when the repository filesystem is case-insensitive, such as default macOS APFS).
-- **Continuous lease hold duration:** A task sets `leaseHeld = true` on its initial `ready -> running` transition and **retains the lease continuously** across `running`, `queued_for_merge`, `verifying`, and any retry/interrupted `ready` states until entering a terminal state (`integrated | failed | blocked | skipped`). No overlapping sibling task can slip in while a task is being verified or waiting to retry with unmerged commits on its branch.
-- **Anti-starvation dispatch ordering:**
+- **Restricted, decidable `ownedPaths` grammar:** Because workers create new files that do not yet exist on disk, arbitrary glob intersection (`**/*.test.ts`, `!negation`, `{a,b}`) is undecidable against the working tree. Every entry in `ownedPaths` must be a canonical repo-root-relative POSIX pattern (no leading `/`, trailing `/`, `..`, `!`, `{…}`, `?`, `[…]`, multiple `*` in a segment, or non-terminal `**`) in one of three forms:
+  1. **Exact file:** `<path>` (no `*`, e.g., `src/auth/login.ts` or `README.md`)
+  2. **Directory subtree:** `<dir>/**` (non-empty `<dir>`, e.g., `src/auth/**`; root-level `**` is **disallowed** because it overlaps `protectedPaths` and defeats leasing)
+  3. **Single-directory wildcard:** `<dir>/<prefix>*<suffix>` or root-level `<prefix>*<suffix>` with **exactly one `*`** in the basename segment matching zero or more non-`/` characters in that single directory only (e.g., `src/auth/*`, `src/auth/*.ts`, `src/auth/test_*.ts`, or root-level `*.ts`, subject to `protectedPaths` rejection)
+  Exact O(1) overlap rules (evaluated case-insensitively when the repository filesystem is case-insensitive, such as default macOS APFS):
+  - Two single-directory wildcards `<dir>/<p1>*<s1>` and `<dir>/<p2>*<s2>` in the same `<dir>` overlap iff (`p1` is a prefix of `p2` or `p2` is a prefix of `p1`) **and** (`s1` is a suffix of `s2` or `s2` is a suffix of `s1`); exact file `f` in `<dir>` matches `<p>*<s>` iff `f.length >= p.length + s.length && f.startsWith(p) && f.endsWith(s)`.
+  - **File-vs-directory prefix collision:** Because POSIX/Git trees cannot simultaneously contain a regular file and a directory at the same path segment, any exact file `<dir>/<name>` **or** single-directory wildcard `<dir>/<p>*<s>` overlaps any deeper exact file, single-dir wildcard, or subtree pattern `<dir>/<seg>/...` whenever `<seg>` equals `<name>` or matches `<p>*<s>` (and vice versa). For example, `src/auth` overlaps `src/auth/login.ts`, `src/auth/*.ts`, and `src/auth/**`; `src/*` overlaps `src/auth/**`; and root `.*` overlaps `.pi/**` and `.git/**` in `protectedPaths`.
+- **Continuous lease hold duration:** A task sets `leaseHeld = true` on its initial `ready -> running` transition and **retains the lease continuously** across `running`, `queued_for_merge`, `verifying`, and any retry/interrupted `ready` states until entering a terminal state (`integrated | failed | blocked | skipped`)—or until a clean `contract_blocked` rollback when zero unmerged commits remain on its branch. No overlapping sibling task can slip in while a task is being verified or waiting to retry with unmerged commits on its branch.
+- **Anti-starvation dispatch ordering & backpressure:**
   1. In-flight retries (`status === "ready" && leaseHeld === true`) always dispatch before fresh `ready` tasks (`leaseHeld === false`) so active leases drain quickly.
-  2. Fresh `ready` tasks are ordered by topological depth / FIFO readiness timestamp. If an older `ready` task is waiting on an active lease overlap, younger `ready` tasks whose `ownedPaths` overlap that older waiter yield to it, preventing wide-subtree tasks (e.g. `src/core/**`) from being starved by narrow tasks.
-- **Hardcoded `protectedPaths` & wiring isolation:** `protectedPaths` (`.pi/**`, `.git/**`, `.github/**`, `.githooks/**`, `.husky/**`, and root `.git*` files) cannot be leased or modified unless explicitly unlocked by the human at `contract_review`. Shared high-contention files (barrel exports, `package.json`, central registries) are isolated into downstream wiring tasks that `dependsOn` the parallel module tasks.
+  2. Fresh `ready` tasks are ordered by topological depth / FIFO readiness timestamp and skipped while held by an active `ProposedTask.blocks` hold. If an older `ready` task is waiting on an active lease overlap, younger `ready` tasks whose `ownedPaths` overlap that older waiter yield to it, preventing wide-subtree tasks (e.g. `src/core/**`) from being starved by narrow tasks.
+  3. **`maxConcurrency` & merge-lane backpressure:** `RunConfig.maxConcurrency` (default `4`) caps simultaneously `running` workers only; `hive-verifier` executes on the single serialized merge lane and never competes for or deadlocks on a worker slot. To stop fast workers from outrunning a slower merge lane and building stale diffs, the scheduler pauses dispatching new `ready -> running` tasks whenever `queued_for_merge` depth reaches `config.maxQueuedForMerge` (default `maxConcurrency`), while allowing in-flight `running` workers to drain normally into `queued_for_merge`.
+- **Hardcoded `protectedPaths` & wiring isolation:** `RunConfig.protectedPaths` defaults to `[".pi/**", ".git/**", ".github/**", ".githooks/**", ".husky/**", ".gitignore", ".gitmodules", ".gitattributes"]` and cannot be leased or modified (nor matched by broad root wildcards like `.*` or `.git*`) unless explicitly unlocked by the human at `contract_review`. Shared high-contention files (barrel exports, `package.json`, central registries) are isolated into downstream wiring tasks that `dependsOn` the parallel module tasks.
 
-### Cross-Process Blackboard, Proposals & Contract Amendments
+### Controller-Mediated Blackboard, Proposals & Contract Amendments
 
-#### Authenticated Child Tool Extension (`hive-worker-tools.ts`)
+#### Authenticated Child Tool Extension & Single-Writer Bridge (`hive-worker-tools.ts`)
 
-`pi-subagents` has no `env` parameter on `spawn` or `delegation`, and clears `process.env.PI_SUBAGENT_EXTENSION_BINDINGS` immediately after `session_start`. To authenticate workers without prompt-supplied (spoofable) task IDs or shell-quoting fragility:
+`pi-subagents` has no `env` parameter on `spawn` or `delegation`, and clears `process.env.PI_SUBAGENT_EXTENSION_BINDINGS` immediately after `session_start`. To bind workers cleanly without prompt-supplied (spoofable) task IDs or shell-quoting fragility—while keeping `state.sqlite` strictly single-writer inside the parent controller:
 
-- Before spawning a worker for `(taskId, attempt)` in `<workerWt>`, `WorktreeManager` writes `{ runId, runDir, taskId, attempt }` to **`<worktreeGitDir>/pi-hive-binding.json`** (resolved via `path.resolve(wt, git rev-parse --git-path pi-hive-binding.json)` inside `.git/worktrees/<name>/`, outside the working tree so `git status` remains clean), and `PiSubagentsAdapter` additionally passes `extensionBindings: { "pi-hive/1": binding }` on detached RPC launches.
-- `extensions/hive-worker-tools.ts` (loaded exclusively into `hive-worker` via `subagentOnlyExtensions`) captures and freezes this binding synchronously inside its **per-session factory closure** during `session_start`—resolving `<worktreeGitDir>/pi-hive-binding.json` via **`ctx.cwd`** (never `process.cwd()` or module-level globals, so concurrent in-process `delegation` workers never collide, and before any LLM turn or `bash` tool executes)—opens `<runDir>/state.sqlite` in WAL mode, and closes it on `session_shutdown`.
-- It exposes three TypeBox-typed tools (none of which accept `taskId` or `runDir` from the LLM):
-  1. `hive_blackboard_read({ sinceId?, kind? })` — reads current `contractVersion` metadata and blackboard entries.
-  2. `hive_blackboard_post({ kind, summary, paths? })` — appends a `discovery`, `warning`, `interface_note`, `decision`, or `contract_blocker` (enforcing `summary <= 2048` chars and `<= 32` entries per attempt).
-  3. `hive_propose_task({ title, description, ownedPaths, dependsOn, blocks?, acceptanceCriteria, rationale })` — submits a candidate task proposal (`<= 4` proposals per attempt).
+- Before spawning a worker for `(taskId, attempt)` in `<workerWt>`, the controller generates a random per-attempt bearer `token` and persists it in `state.sqlite` **pre-spawn** alongside `pendingSpawnRequestId` (attaching `activeRunId` once `spawn()` returns, and retaining it until attempt completion so early child tool calls cannot race `spawn()` and detached workers survive `/reload`). It writes `HiveExtensionBinding` (`{ runId, taskId, attempt, token, transport, socketPath? }`) to **`<worktreeGitDir>/pi-hive-binding.json`** (resolved via `path.resolve(wt, git rev-parse --git-path pi-hive-binding.json)` inside `.git/worktrees/<name>/`, outside the working tree so `git status` remains clean), and `PiSubagentsAdapter` additionally passes `extensionBindings: { "pi-hive/1": binding }` on detached RPC launches.
+- `extensions/hive-worker-tools.ts` (loaded exclusively into `hive-worker` via `subagentOnlyExtensions`) captures and freezes this binding synchronously inside its **per-session factory closure** during `session_start`—resolving `<worktreeGitDir>/pi-hive-binding.json` via **`ctx.cwd`** (never `process.cwd()` or module-level globals, so concurrent in-process `delegation` workers never collide, and before any LLM turn or `bash` tool executes).
+- `hive-worker-tools.ts` **never opens `state.sqlite` directly**. Instead, all three tools funnel through the **single-writer parent controller**:
+  - **Default `delegation` mode (`transport: "in_process"`):** Invokes an in-process controller bridge registered by the parent for the active run, eliminating cross-process serialization and SQLite contention.
+  - **Opt-in `rpc_detached` mode (`transport: "unix_socket"`):** Exchanges bounded NDJSON messages over an authenticated local Unix domain socket (`0600` permissions) hosted by the parent at a deterministic per-`(repoHash, runId)` path under a short runtime/cache directory (e.g., `$XDG_RUNTIME_DIR/pi-hive/<shortHash>.sock` on Linux or `~/Library/Caches/pi-hive/sock/<shortHash>.sock` on macOS, avoiding macOS's 104-byte `sun_path` limit; any stale socket is unlinked before re-binding on `/reload`), with bounded reconnect backoff across parent `/reload`.
+- On every call, the parent controller verifies that `token` matches an actively `running` `(runId, taskId, attempt)` before reading or mutating `state.sqlite`, and exposes three TypeBox-typed tools (none accepting `taskId` or `runId` from the LLM):
+  1. `hive_blackboard_read({ sinceId?, kind?, includeProvisional? })` — returns current `contractVersion` metadata and blackboard entries. Always filters out `"discarded"` entries. By default (`includeProvisional = false`), returns `"committed"` entries (plus the calling attempt's own `"provisional"` entries labeled `status: "provisional"`). Opt-in `includeProvisional: true` additionally returns active sibling `"provisional"` entries explicitly labeled `status: "provisional"`.
+  2. `hive_blackboard_post({ kind, summary, paths? })` — appends a `discovery`, `warning`, `interface_note`, `decision`, or `contract_blocker` (controller-enforced `summary <= 2048` chars and `<= 32` entries per attempt), stamped with `attempt` and `status: "provisional"`.
+  3. `hive_propose_task({ title, description, ownedPaths, dependsOn, blocks?, acceptanceCriteria, rationale })` — records an attempt-scoped `ProposedTask` (`<= 4` proposals per attempt).
+
+#### Blackboard Provisional vs. Committed Visibility
+
+Worker-authored `BlackboardEntry` records carry `status: "provisional" | "committed" | "discarded"` (controller-authored entries start `"committed"`):
+
+- Entries posted by a `running` worker start `"provisional"` so concurrent siblings do not silently build on decisions from an attempt that has not yet passed verification or merged.
+- When the task enters `integrated` (Step 5 CAS succeeds), all `"provisional"` entries from the winning attempt flip atomically to `"committed"` in the same SQLite transaction.
+- When an attempt fails (`scope_violation`, `rebase_conflict`, `verify_cmd_failed`, `verifier_rejected`, `worker_error`), rolls back on `"interrupted"`, or bounces as `"contract_blocked"` (both blocking-worker exit and stale-`v1` `queued_for_merge` invalidation), its `"provisional"` entries flip atomically to `"discarded"` and are excluded from all subsequent worker reads (kept only for audit logs). Sole exception: `"contract_blocker"` entries posted during a `"contract_blocked"` attempt are preserved until resolved by `/hive amend`.
 
 #### Deterministic Proposal Arbitration & `blocks` DAG Splicing
 
-Proposals are arbitrated by the controller **at worker completion/merge boundaries** (never via mid-attempt file watches; proposals from failed/interrupted attempts are discarded or held with attempt diagnostics):
+Proposals are arbitrated atomically by the controller without dispatch races (proposals from failed, `"interrupted"`, or `"contract_blocked"` attempts flip to `"discarded"` and atomically release any `blocks` holds):
 
-1. **Stage 1 — Deterministic controller validation:**
+1. **Atomic `blocks` holds at worker completion:** The moment a worker transitions `running -> queued_for_merge` with pending `ProposedTask`s naming `blocks` targets, the controller atomically places **proposal holds** on every currently `pending` or unleased-`ready` target `B` in `blocks`, preventing `B` from dispatching while the proposer is verifying.
+2. **Atomic integration + Stage 1 validation:** At Step 5 (`integrated`), inside the **same SQLite `BEGIN IMMEDIATE` transaction** that marks the proposer `integrated` and unlocks its dependents, the controller runs deterministic Stage 1 validation on the proposer's pending proposals:
    - Enforces `proposer.proposalDepth + 1 <= config.maxProposalDepth` and total approved proposals `< config.maxProposedTasksPerRun`.
-   - Validates `taskId`/field bounds, restricted `ownedPaths` grammar, zero `protectedPaths` overlap, non-empty `acceptanceCriteria`, and absence of `verifyCommands` (proposed tasks inherit frozen `RunConfig.verifyCommands` only, blocking prompt-injected host shell commands).
-   - Verifies every ID in `dependsOn` exists, and every target `B` in `blocks` currently satisfies `B.status === "pending" || (B.status === "ready" && !B.leaseHeld)`—allowing a newly discovered task `t_new` (`dependsOn: ["t1"]`, `blocks: ["t_wiring"]`) to splice *before* an existing downstream wiring task. If any `B` already holds a lease or is `integrated`, automatic splicing is rejected and escalated.
-   - Verifies that adding edges `dep -> t_new` and `t_new -> B` preserves DAG acyclicity.
-2. **Stage 2 — Policy gate (`RunConfig.proposalPolicy`):**
-   - `"human_gate"` (v0 default): Holds any named `blocks` targets from dispatching and transitions the run to `paused` (`pauseReason: "proposal_review"`) once active non-blocked work drains (or surfaces `/hive proposals approve|reject` immediately in the TUI).
-   - `"auto_admit"` (opt-in): Commits deterministically valid proposals in one SQLite `BEGIN IMMEDIATE` transaction—inserting `t_new`, appending `t_new.id` to each `B.dependsOn`, and demoting affected `ready` tasks back to `pending`.
+   - Validates `taskId`/field bounds, restricted `ownedPaths` grammar, zero `protectedPaths` overlap, non-empty `acceptanceCriteria`, and absence of **both** `verifyCommands` and `skipPerMergeVerify` (proposed tasks inherit frozen `RunConfig.perMergeVerifyCommands` only, preventing prompt-injected shell commands or verification bypasses).
+   - Verifies every ID in `dependsOn` exists, DAG acyclicity holds across `dep -> t_new` and `t_new -> B`, and checks whether every target `B` in `blocks` satisfies `B.status === "pending" || (B.status === "ready" && !B.leaseHeld)`.
+   - Any proposal failing deterministic Stage 1 validation (other than a leased/integrated `blocks` target under `"auto_admit"`, which escalates below) is immediately marked `"rejected"` with `rejectionReason`, and its `blocks` holds are released in the same transaction.
+3. **Stage 2 — Policy gate (`RunConfig.proposalPolicy`) in the same transaction:**
+   - `"human_gate"` (v0 default): Keeps proposal holds active on named `blocks` targets (blocking newly unlocked targets from dispatching) and transitions the run to draining/`paused` (`pauseReason: "proposal_review"`) for `/hive proposals approve|reject`.
+   - `"auto_admit"` (opt-in): If Stage 1 passes and every target `B` in `blocks` is `pending` or unleased-`ready`, commits the splice atomically in that same transaction—inserting `t_new`, appending `t_new.id` to each `B.dependsOn`, and demoting affected `ready` tasks back to `pending`. If any `B` in `blocks` already holds a lease (`B.leaseHeld === true`) or is `integrated` (or terminal), automatic splicing is rejected and **`auto_admit` falls back to `paused` (`pauseReason: "proposal_review"`)** for human escalation.
 
-#### Mid-Run Contract Amendments
+#### Mid-Run Contract Amendments & `contractVersion` Lifecycle
 
-Frozen `contracts.md` is never silently mutated by an agent. When a worker posts a `contract_blocker` blackboard entry, the controller halts dependent dispatches, drains active workers to `queued_for_merge`, and transitions to `paused` (`pauseReason: "contract_amendment"`). Via `/hive amend`, the operator can invoke a read-only `hive-scout` pass to draft a unified diff to `contracts.md` plus reconciliation `TaskNode`s for any already-`integrated` tasks affected by the change. Only after explicit human approval does the controller update `contracts.md`, bump `contractVersion` + `contractSha256`, insert reconciliation tasks, and resume execution.
+Frozen `contracts.md` is never silently mutated by an agent:
+
+- **Immediate `contract_blocker` detection & non-retry-consuming exit:** Because `hive_blackboard_post` executes through the parent controller bridge, a worker posting `kind: "contract_blocker"` is detected **immediately in-process** with zero file watching or polling. The controller immediately halts new dispatches and initiates drain toward `paused` (`pauseReason: "contract_amendment"`). When the blocking worker exits (typically with no code edits), the controller intercepts its unresolved `contract_blocker` **before** Step 0 empty-diff/`worker_error` checks, records non-retry-consuming `TaskAttempt` outcome `"contract_blocked"`, discards any non-`contract_blocker` `"provisional"` entries and pending `ProposedTask`s from that attempt (releasing any `blocks` holds) while preserving the `contract_blocker` entry, forcibly re-attaches and resets `<workerWt>` back to `attemptBaseSha` (`git checkout -f -B hive/<runId>/tasks/<taskId> <attemptBaseSha> && git clean -fd`), and returns the task to `ready` (releasing `leaseHeld = false` whenever `attemptBaseSha` has zero unmerged commits relative to `integration`, preventing lease deadlocks against newly inserted amendment tasks).
+- **Drafting & `contractVersion` reconciliation (`/hive amend`):** Via `/hive amend`, the operator can invoke a read-only `hive-scout` pass inside a temporary detached worktree at current `refs/heads/hive/<runId>/integration` to draft a unified diff to `contracts.md`, reconciliation `TaskNode`s for affected already-`integrated` tasks (`integratedContractVersion < newContractVersion`), and disposition for any `queued_for_merge` tasks produced under an older `contractVersion` (`task.activeContractVersion < newContractVersion`).
+- **Explicit approval & stale-`v1` protection:** Only after explicit human approval does the controller update `contracts.md`, bump `contractVersion` + `contractSha256` (re-pinning the hash in parent memory), insert approved reconciliation tasks, and immediately settle every stale `queued_for_merge` task (`task.activeContractVersion < newContractVersion`):
+  - **Whitelisted as unaffected:** `/hive amend` updates `task.activeContractVersion = newContractVersion` so the task proceeds cleanly through verification (where `hive-verifier` still checks it against the amended `contracts.md`).
+  - **Not whitelisted (default fail-safe):** `/hive amend` immediately bounces the task as non-retry-consuming `"contract_blocked"` back to `ready`—discarding its attempt's `"provisional"` blackboard entries and pending `ProposedTask`s (releasing any `blocks` holds), resetting `<workerWt>` cleanly to `refs/heads/hive/<runId>/integration` (`git checkout -f -B hive/<runId>/tasks/<taskId> refs/heads/hive/<runId>/integration && git clean -fd`, updating `attemptBaseSha`), and releasing `leaseHeld = false` (since zero unmerged commits remain, preventing lease deadlocks against newly added reconciliation tasks or `dependsOn` edges). As defense-in-depth, the merge queue enforces the identical `task.activeContractVersion < run.contractVersion` `"contract_blocked"` bounce before Step 0.
 
 ### Serialized Merge & Verification Queue
 
-Completed tasks (`queued_for_merge`) are processed strictly one at a time (`verifying`) against `refs/heads/hive/<runId>/integration` using `<workerWt>` and the dedicated clean `<verifyWt>`:
+Completed tasks (`queued_for_merge`) are processed strictly one at a time (`verifying`) on the serialized merge lane against `refs/heads/hive/<runId>/integration` using `<workerWt>` and the dedicated clean `<verifyWt>`. (Tasks exiting with an unresolved `contract_blocker` bypass `queued_for_merge` and Step 0 as non-retry-consuming `"contract_blocked"`, and stale `queued_for_merge` tasks with `task.activeContractVersion < run.contractVersion` not whitelisted by `/hive amend` bounce as `"contract_blocked"` before Step 0.)
 
 ```text
-0. Worker snapshot  -> strip syntheticPaths in <workerWt>; if git status --porcelain
-                       is dirty, auto-commit onto hive/<runId>/tasks/<taskId>;
-                       bounce (outcome: "worker_error") if net diff from mergeBase is empty
+0. Worker snapshot  -> assert git symbolic-ref -q HEAD === refs/heads/hive/<runId>/tasks/<taskId>
+   & no-op guard       (if detached/wrong branch: record HEAD/ref diagnostic, bounce worker_error;
+                       if retrying, git checkout -f -B hive/<runId>/tasks/<taskId> <attemptBaseSha>
+                       && git clean -fd; keep worktree intact on terminal failed);
+                       strip syntheticPaths in <workerWt>; if git status --porcelain is dirty,
+                       auto-commit (--no-verify -c commit.gpgsign=false + fallback identity);
+                       if a prior failed attempt exists (ignoring intervening "interrupted" runs)
+                       and workerHeadSha === attemptBaseSha and expectedIntegrationSha ===
+                       lastFailedAttempt.verifiedIntegrationSha -> bounce immediately (worker_error);
+                       bounce (worker_error) if net diff from mergeBase is empty
 1. Strict scope     -> git diff --raw -z --no-renames <mergeBase>..<workerHeadSha>
-   check               validate all paths (incl. decomposed D+A renames) against
-                       task.ownedPaths, protectedPaths & symlink containment
-   - violation      -> hard-reject (outcome: "scope_violation"); bounce to ready/failed
-2. Candidate commit -> reset <verifyWt> to detached expectedIntegrationSha;
+   check               validate all paths (incl. decomposed D+A renames) against task.ownedPaths
+                       & protectedPaths; reject mode 160000 (submodules) & escaping mode 120000
+   - violation      -> record outcome "scope_violation"; if retrying, git reset --hard
+                       attemptBaseSha && git clean -fd (keep branch intact on terminal failed)
+2. Candidate commit -> reset <verifyWt> clean to detached expectedIntegrationSha;
    in <verifyWt>       git merge --squash --no-commit <workerHeadSha>
-   - 3-way conflict -> capture unmerged paths/hunks, reset <verifyWt> clean, leave
-                       <workerWt> on normal task branch; bounce (outcome: "rebase_conflict")
-   - clean          -> commit candidateCommitSha atop expectedIntegrationSha;
-                       re-verify Step 1 scope on expectedIntegrationSha..candidateCommitSha
-3. Deterministic    -> re-link syntheticPaths in <verifyWt>; run task.verifyCommands +
-   checks              run.config.verifyCommands in <verifyWtAgentCwd>
-   - non-zero/dirty -> reset <workerWt> branch to candidateCommitSha so retry sees
-                       integrated base; bounce (outcome: "verify_cmd_failed")
-4. Fresh-context    -> spawn read-only hive-verifier (context: "fresh", structured
-   adversarial         VerifierVerdict) in <verifyWtAgentCwd> with contracts.md,
-   review              task spec + ownedPaths, compact DAG summary, prior blockers,
-                       and exact diff expectedIntegrationSha..candidateCommitSha
-   - pass: false    -> reset <workerWt> branch to candidateCommitSha; bounce with
-                       structured VerifierVerdict (outcome: "verifier_rejected")
+   - 3-way conflict -> capture unmerged paths, hunks & incoming diff, reset <verifyWt> clean;
+                       if retrying, pin workerHeadSha at refs/hive/<runId>/attempts/<taskId>/<n>
+                       and reset <workerWt> branch to expectedIntegrationSha (integration ref
+                       untouched); bounce (outcome: "rebase_conflict")
+   - clean          -> commit candidateCommitSha (--no-verify -c commit.gpgsign=false + fallback
+                       identity); re-verify Step 1 scope on expectedIntegrationSha..candidateCommitSha
+3. Deterministic    -> restore syntheticPaths / worktreeSetupCommand in <verifyWt> as needed;
+   per-merge checks    run pinned task.verifyCommands + (skipPerMergeVerify ? [] :
+                       run.config.perMergeVerifyCommands) in <verifyWtAgentCwd>
+   - non-zero/dirty -> reset <workerWt> branch to candidateCommitSha (attemptBaseSha updated);
+                       bounce (outcome: "verify_cmd_failed")
+4. Fresh-context    -> spawn read-only hive-verifier on merge lane (context: "fresh", structured
+   adversarial         VerifierVerdict) in <verifyWtAgentCwd> with contracts.md, task spec +
+   review              ownedPaths + skipPerMergeVerify, compact DAG summary, committed + attempt
+                       provisional blackboard entries, attempt pending ProposedTasks, prior
+                       blockers & exact diff expectedIntegrationSha..candidateCommitSha
+   - malformed/OOS  -> retry hive-verifier up to maxVerifierRetries with schema/scope feedback;
+                       if still invalid: reset <verifyWt>, clear candidateCommitSha, return to
+                       queued_for_merge (keeping lease, provisional entries & holds; no retry
+                       consumed) & pause (pauseReason: "verifier_error")
+   - pass: false    -> reset <workerWt> branch to candidateCommitSha (attemptBaseSha updated);
+                       bounce with structured VerifierVerdict (outcome: "verifier_rejected")
 5. Atomic CAS       -> persist candidateCommitSha in SQLite; run
    integration         git update-ref refs/heads/hive/<runId>/integration
                          <candidateCommitSha> <expectedIntegrationSha>;
-                       mark task integrated, release leaseHeld, prune <workerWt>,
-                       unlock newly ready dependents
+                       in one SQLite tx: record integrated TaskAttempt (verifiedIntegrationSha),
+                       mark integrated (integratedContractVersion), flip provisional blackboard
+                       entries -> committed, unlock dependents, run proposal holds/arbitration,
+                       release leaseHeld; prune <workerWt> & temp refs
 ```
+
+*Bounce rollback rule:* Every Step 0–4 bounce records `verifiedIntegrationSha = expectedIntegrationSha` on its `TaskAttempt`. On every failed bounce in Steps 0–4 and on every `"contract_blocked"` bounce, the controller atomically marks that attempt's non-`contract_blocker` `"provisional"` blackboard entries and pending `ProposedTask`s `"discarded"` (releasing any `blocks` holds). Before dispatching any retry or post-interrupt attempt, `WorktreeManager` restores eligible `syntheticPaths` and re-runs `worktreeSetupCommand` in `<workerWt>` if needed.
 
 Key design properties of this pipeline:
 
-- **No uncommitted-edit loss or rename bypass:** Step 0 snapshots workers that edited files via `edit`/`write` without running `git commit`. Step 1 diffs from `mergeBase = git merge-base refs/heads/hive/<runId>/integration <workerHeadSha>` with `--no-renames` so upstream merges never appear as inverse diffs and `git mv <unowned> <owned>` decomposes into `D <unowned>` + `A <owned>` (catching the unowned deletion). Any added symlink (`mode 120000`) whose normalized target escapes `<repoRoot>` or hits `protectedPaths` is rejected.
-- **Phantom-conflict elimination & clean retry handoff:** Step 2's 3-way `--squash` merge in `<verifyWt>` avoids intermediate rebase conflicts across a worker's internal trial-and-error commits and never leaves `<workerWt>` in a mid-rebase detached `HEAD`. When bouncing from Step 3 or Step 4 (after Step 2 succeeded), `<workerWt>`'s branch is fast-updated to `candidateCommitSha` so the retry worker reproduces the exact post-merge failure locally while keeping `mergeBase` at `expectedIntegrationSha`.
-- **DAG-aware, anti-nitpick adversarial rubric:** Passing the compact DAG ownership map (`id`, `title`, `status`, `ownedPaths`) and prior `VerifierVerdict.blockers` prevents `hive-verifier` from deadlocking on edits belonging to downstream wiring tasks or flip-flopping on style. The controller validates that `pass === false` contains only in-scope `VerifierBlocker` entries under the four blocking categories; style remarks go to `nonBlockingNotes`.
+- **Controller commit hygiene, branch safety & no-op protection:** Every controller-issued `git commit` (Step 0 and Step 2) passes `--no-verify` and `-c commit.gpgsign=false` (supplying fallback `-c user.name="pi-hive" -c user.email="pi-hive@local"` if Git identity is unconfigured), preventing repo pre-commit hooks or GPG signing prompts from hanging headless merges. Step 0 asserts `HEAD` is still attached to `refs/heads/hive/<runId>/tasks/<taskId>` (forcibly re-attaching via `git checkout -f -B hive/<runId>/tasks/<taskId> <attemptBaseSha> && git clean -fd` on retry if a worker ran `git checkout`/`git switch` via `bash`), snapshots dirty `edit`/`write` changes, and rejects unchanged retries (when a prior failed attempt exists—even across intervening `"interrupted"` attempts—with `workerHeadSha === attemptBaseSha` and `expectedIntegrationSha === lastFailedAttempt.verifiedIntegrationSha`) immediately as `worker_error` without wasting deterministic checks or verifier tokens.
+- **No rename, symlink, or submodule bypass & clean `scope_violation` handoff:** Step 1 diffs from `mergeBase = git merge-base refs/heads/hive/<runId>/integration <workerHeadSha>` with `--no-renames` so upstream merges never appear as inverse diffs and `git mv <unowned> <owned>` decomposes into `D <unowned>` + `A <owned>`. Any `mode 160000` (submodule/gitlink) entry is unconditionally rejected, as is any `mode 120000` (symlink) whose normalized target escapes `<repoRoot>` or hits `protectedPaths`. On `scope_violation` retry, resetting `<workerWt>` to `attemptBaseSha` guarantees out-of-scope edits are never left hidden in branch commits across retries (by induction, `attemptBaseSha` is always a verified in-scope baseline).
+- **Resolvable `rebase_conflict` & post-merge retry handoff:** Step 2's 3-way `--squash` merge in `<verifyWt>` eliminates intermediate rebase conflicts across a worker's trial-and-error commits and never leaves `<workerWt>` in a mid-rebase detached `HEAD` or mutates `refs/heads/hive/<runId>/integration`. If a 3-way conflict occurs on retry, pinning the worker's prior commit at `refs/hive/<runId>/attempts/<taskId>/<attempt>` and advancing `<workerWt>`'s branch cleanly to `expectedIntegrationSha` ensures the retry worker sees the exact conflicting integration state, has its prior attempt + conflict hunks/incoming diff available, and commits atop `expectedIntegrationSha` so the next Step 2 merge can succeed (rather than conflicting infinitely against a stale `mergeBase`). When bouncing from Step 3 or Step 4, `<workerWt>`'s branch is updated to `candidateCommitSha` so the retry reproduces the exact post-merge failure locally.
+- **Split verification prevents cross-cutting refactor deadlocks:** Separating fast/incremental `perMergeVerifyCommands` from full-repo `finalVerifyCommands`, combined with `contract_review`-approved `TaskNode.skipPerMergeVerify`, allows an early task that intentionally changes a shared type/interface ahead of downstream caller tasks to pass Step 3 without deadlocking the merge queue, while `verifying_final` enforces the complete suite before `completed`.
+- **DAG- and proposal-aware adversarial review with fail-closed fallback:** Passing the compact DAG ownership map (`id`, `title`, `status`, `ownedPaths`), `skipPerMergeVerify`, the task's pending `ProposedTask`s, blackboard entries (committed + attempt provisional), and prior `VerifierVerdict.blockers` prevents `hive-verifier` from deadlocking on downstream wiring tasks, rejecting properly deferred out-of-scope follow-ups, or flip-flopping on style. Malformed or out-of-scope verdicts trigger bounded verifier retries (`maxVerifierRetries`, default `1`) with schema/scope feedback and escalate to `paused` (`pauseReason: "verifier_error"`) rather than silently auto-passing.
 
 ### RunnerAdapter, Role Capabilities & pi-subagents Integration
 
@@ -462,9 +540,11 @@ Orchestration logic depends only on a Git-agnostic session execution interface:
 ```typescript
 export interface HiveExtensionBinding {
   runId: string;
-  runDir: string;
   taskId: string;
   attempt: number;
+  token: string;                            // per-attempt random bearer token validated by controller
+  transport: "in_process" | "unix_socket";
+  socketPath?: string;                      // short runtime/cache path when transport === "unix_socket"
 }
 
 export interface SpawnRequest {
@@ -476,8 +556,8 @@ export interface SpawnRequest {
   cwd: string;                            // WorktreeManager-supplied directory
   context: "fresh";                       // explicit to defeat global fork defaults
   label?: string;
-  model?: string;
-  thinking?: string;
+  model?: string;                         // resolved from config.roleModels?.[agent]
+  thinking?: string;                      // resolved from config.roleModels?.[agent]
   outputSchema?: Record<string, unknown>; // structured JSON output for scout/verifier
   hiveBinding?: HiveExtensionBinding;
 }
@@ -544,18 +624,27 @@ During `session_start` (and on `subagents:rpc:v1:ready`, disposing on `session_s
 | `hive-verifier` | `["read", "grep", "find", "ls"]` | `[]` | `allowNestedSubagents: false`, `acceptanceRole: "read-only"`, `defaultContext: "fresh"`, `defaultAcceptance: false` |
 | `hive-worker` | `["read", "bash", "edit", "write", "grep", "find", "ls", "hive_blackboard_read", "hive_blackboard_post", "hive_propose_task"]` | `[hiveWorkerToolsPath]` | `allowNestedSubagents: false`, `acceptanceRole: "writer"`, `defaultContext: "fresh"`, `defaultAcceptance: false` |
 
-- **Fail-closed tool wiring:** Listing the three `hive_*` tools explicitly in `hive-worker`'s `tools` array both enables them in `createAgentSession({ tools })` and causes `pi-subagents` to fail closed at `agent_start` if `hive-worker-tools.ts` fails to load.
+- **Fail-closed tool wiring & per-role model selection:** Listing the three `hive_*` tools explicitly in `hive-worker`'s `tools` array both enables them in `createAgentSession({ tools })` and causes `pi-subagents` to fail closed at `agent_start` if `hive-worker-tools.ts` fails to load. When constructing `SpawnRequest`, the controller resolves `model` and `thinking` from `RunConfig.roleModels?.[agent]` (e.g., pairing a higher-reasoning model for `hive-scout`/`hive-verifier` with a fast coding model for `hive-worker`).
 - **No uncontrolled fan-out or context leaks:** `allowNestedSubagents: false` prevents workers from spawning nested subagents that bypass `maxConcurrency`, budgets, and `ownedPaths` leases. Passing explicit `context: "fresh"` (and `acceptance: false`) on every launch prevents global `defaultSubagentContext: "fork"` settings from leaking parent reasoning into workers or `hive-verifier`. During `scouting`, `pi-hive` may additionally enforce a session-scoped read-only `registerSubagentCapabilityCeiling`.
-- **Host command-injection boundary:** `RunConfig.verifyCommands`, `worktreeSetupCommand`, and initial `TaskNode.verifyCommands` are frozen by human approval at `contract_review` and executed without interpolating untrusted task or blackboard text; runtime `ProposedTask`s cannot specify commands.
+
+#### Threat Model & Trust Boundaries
+
+In v0, `hive-worker` retains unsandboxed `bash` running as the same OS user and sharing `<git-common-dir>` with the parent session. Accordingly, v0's isolation controls (`ownedPaths`, `protectedPaths`, frozen commands, `hiveBinding`, and single-writer controller mediation) are **reliability and safety guardrails against LLM drift, scope creep, and accidental mistakes**—**not** OS-level security containment against hostile/adversarial prompt injection or malicious repository code.
+
+To harden these guardrails as defense-in-depth in v0:
+
+- **Parent-memory pinning:** Frozen verification commands (`perMergeVerifyCommands`, `finalVerifyCommands`, `worktreeSetupCommand`, initial `TaskNode.verifyCommands` & `skipPerMergeVerify`), `protectedPaths`, `contractSha256`, and `expectedIntegrationSha` are frozen by human approval at `contract_review` and **pinned in parent controller memory** (re-verified against `contracts.md` SHA-256 before every worker/verifier launch). Commands are executed without interpolating untrusted task or blackboard text, and runtime `ProposedTask`s cannot supply `verifyCommands` or `skipPerMergeVerify`.
+- **Single-writer SQLite & authenticated bridge:** Workers never open `state.sqlite` directly; all blackboard and proposal actions traverse the parent controller with per-attempt bearer `token` validation, preventing LLM-parameter spoofing of `taskId`/`runId` and keeping SQLite strictly controller-written.
+- **Post-v0 OS sandboxing:** True adversarial containment (e.g., macOS Seatbelt, Linux Bubblewrap/Landlock, or container isolation with read-only `.git` mounts and network restrictions) is tracked as post-v0 hardening.
 
 ### Budgets, Circuit Breakers & Escalation
 
 To prevent runaway token spend or infinite retry loops:
 
-- **Run-scoped cost accounting:** `SwarmRun.budget` aggregates `RunnerEvent.usage` strictly across child `runId`s spawned by that `SwarmRun` (avoiding `pi-subagents`'s session-wide `cost` total, which includes parent turns and unrelated `/subagents` runs).
+- **Run-scoped cost accounting:** `SwarmRun.budget` aggregates `RunnerEvent.usage` strictly across child `runId`s spawned by that `SwarmRun` (including `hive-scout`, `hive-worker`, and `hive-verifier` plus any verifier retries, avoiding `pi-subagents`'s session-wide `cost` total, which includes parent turns and unrelated `/subagents` runs).
 - **Hard spawn & cost ceilings:** Checked at every dispatch boundary (`spawnsUsed >= maxTotalSpawns` or `estimatedCostUsd >= maxBudgetUsd`). Exceeding either ceiling transitions the run to `paused` (`spawn_ceiling` or `budget_exceeded`) before launching new worker attempts or paid `hive-verifier` runs, allowing active workers to drain safely into `queued_for_merge`.
-- **Partial-DAG failure handling (`onTaskFailure`):** When a task exhausts `maxRetriesPerTask` and enters `failed`, its transitive dependents automatically transition to `blocked`. Under the default `"continue_independent"` policy, independent DAG branches continue executing and integrating before the run parks in `paused` (`pauseReason: "task_failed"`); `"pause_immediately"` halts new dispatches right away.
-- **Stall detection:** If an active child produces no progress updates beyond a configurable timeout, the controller surfaces a TUI alert offering cancel/retry (or `steer` in `rpc_detached` mode).
+- **Partial-DAG failure handling (`onTaskFailure`):** When a task exhausts `maxRetriesPerTask` and enters `failed`, its transitive dependents automatically transition to `blocked`. Under the default `"continue_independent"` policy, independent DAG branches continue executing and integrating before the run parks in `paused` (`pauseReason: "task_failed"`); `"pause_immediately"` halts new dispatches right away. Operators can recover via `/hive retry <taskId>`, `/hive add-task`, or `/hive skip <taskId>`.
+- **Stall detection (`stallTimeoutMs`):** If an active child produces no progress updates beyond `config.stallTimeoutMs` (default `300_000` ms / 5 min), the controller surfaces a TUI alert offering cancel/retry (or `steer` in `rpc_detached` mode).
 
 ## Impact Analysis
 
@@ -578,7 +667,7 @@ pi-hive features and components that this RFC interacts with. Check all that app
 
 - [x] On-disk state store & durability / crash recovery
 - [x] Blackboard entries (discoveries, decisions, warnings)
-- [x] Cross-process worker protocol (tools / CLI / IPC)
+- [x] Controller-mediated worker protocol (in-process bridge / local IPC)
 
 ### Worker Execution & Isolation
 
@@ -589,7 +678,7 @@ pi-hive features and components that this RFC interacts with. Check all that app
 ### Merge & Verification Gate
 
 - [x] Integration branch & serialized merge queue
-- [x] Rebase / conflict resolution policy
+- [x] Squash-merge & conflict resolution policy
 - [x] Deterministic verifiers (build, typecheck, lint, tests)
 - [x] Fresh-context adversarial validation
 
@@ -609,15 +698,15 @@ pi-hive features and components that this RFC interacts with. Check all that app
 
 ### Performance & Cost
 
-- **Token multiplier:** Expect roughly 1.5x–2.5x total tokens vs. a single ideal session due to fresh-context verification and contract prompt framing, offset by avoiding 100k+ degraded contexts, suppressing parent-wake chatter via `pi-subagents/delegation`, and cutting wall-clock latency via 3–6x parallelism.
-- **Concurrency sweet spot:** Default `maxConcurrency = 4`. Beyond ~8 concurrent workers, serialized candidate verification (`<verifyWt>` checks + `hive-verifier`) becomes the throughput bottleneck on most repositories.
-- **Disk overhead:** One external worktree per active/bounced worker plus one persistent `<verifyWt>` per active run, using symlinked `node_modules` where eligible. Worker worktrees are pruned immediately upon `integrated` or `/hive clean`.
+- **Token multiplier:** Expect roughly 1.5x–2.5x total tokens vs. a single ideal session due to fresh-context verification and contract prompt framing, offset by avoiding 100k+ degraded contexts, suppressing parent-wake chatter via `pi-subagents/delegation`, tuning `roleModels` per role, and cutting wall-clock latency via 3–6x parallelism.
+- **Concurrency & backpressure sweet spot:** Default `maxConcurrency = 4` (capping active `running` workers only; `hive-verifier` runs independently on the serialized merge lane). `maxQueuedForMerge` (default `maxConcurrency`) applies backpressure so fast workers do not pile up stale branches behind the serialized merge lane. Beyond ~8 concurrent workers, serialized candidate verification (`<verifyWt>` checks + `hive-verifier`) becomes the throughput bottleneck on most repositories.
+- **Disk overhead & persistent cache:** One external worktree per active/bounced worker plus one persistent `<verifyWt>` per active run (and ephemeral `<scoutWt>` pruned immediately after scouting), allocated under persistent cache storage (`~/.cache/pi-hive/worktrees` on Linux, `~/Library/Caches/pi-hive/worktrees` on macOS) so OS temp cleaners never wipe paused runs overnight. Symlinked `node_modules` is used only when safe (disabled for monorepo workspace symlinks and dependency-manifest edits/divergence, where `worktreeSetupCommand` provisions worktree-local installs). Worker worktrees are pruned immediately upon `integrated` or `/hive clean`.
 
 ### Observability
 
-- **Run artifacts:** Every run persists `<repoRoot>/.pi/hive/<runId>/{state.sqlite, contracts.md, events.jsonl}` (excluded from Git tracking via `<git-common-dir>/info/exclude`).
-- **TUI & FleetView visibility:** Compact `/hive` status widget showing run phase, active leases, merge-queue depth, blocked/failed nodes, pending proposals, and run-scoped USD/token spend, alongside `pi-subagents/external-runs` entries in FleetView.
-- **Diagnostics:** Failed or paused tasks retain their worktree, branch, and structured `TaskAttempt[]` history (including `VerifierVerdict` JSON and truncated command logs) until retried, skipped, or cleaned up.
+- **Run artifacts & single-active-run scope:** v0 allows at most one active non-terminal run per repository/Pi session. Every run persists `<repoRoot>/.pi/hive/<runId>/{state.sqlite, contracts.md, events.jsonl}` (excluded from Git tracking via `<git-common-dir>/info/exclude`).
+- **TUI & FleetView visibility:** Compact `/hive` status widget showing run phase, `contractVersion`, active leases, merge-queue depth, blocked/failed nodes, pending proposals, and run-scoped USD/token spend, alongside `pi-subagents/external-runs` entries in FleetView.
+- **Operator inspection & landing workflow:** Failed or paused tasks retain their worktree, branch, and structured `TaskAttempt[]` history (including `VerifierVerdict` JSON and truncated command logs) until retried (`/hive retry <taskId>`), skipped (`/hive skip <taskId>`), or cleaned up (`/hive clean`). Operators inspect integrated or per-task diffs safely without touching `ctx.cwd` via `/hive diff [taskId]`, and explicitly land a `completed` run's `refs/heads/hive/<runId>/integration` via `/hive apply` (fast-forward/merge/cherry-pick or branch checkout; refuses dirty `ctx.cwd` for working-tree-mutating checkout/merge/cherry-pick actions, allowing only creating an unchecked-out review branch ref when `ctx.cwd` is dirty, and never auto-pushing).
 
 ### Compatibility
 
@@ -629,27 +718,34 @@ pi-hive features and components that this RFC interacts with. Check all that app
 ## Testing
 
 - **Unit tests:**
-  - DAG cycle detection, `ProposedTask.blocks` splice demotion, and automatic transitive `blocked` recomputation.
-  - Restricted `ownedPaths` overlap algebra (exact, subtree `/**`, single-dir `/*.ext`, APFS case-folding) and anti-starvation queue ordering.
-  - `git diff --raw -z --no-renames` parser, `protectedPaths` enforcement, and `mode 120000` symlink escape rejection.
-  - Run-scoped budget, spawn-ceiling, and `failedAttempts` vs. `interrupted` retry transitions.
+  - DAG cycle detection, `ProposedTask.blocks` splice demotion, atomic proposal holds, rejection of `verifyCommands` and `skipPerMergeVerify` on `ProposedTask`s, and automatic transitive `blocked` recomputation (including `/hive retry <taskId>` unblocking).
+  - Restricted `ownedPaths` overlap algebra: exact files, subtrees `/**`, root-level `*.ts` allowed vs. root-level `**` disallowed, `<dir>/<prefix>*<suffix>` exact overlap, file-vs-directory prefix collisions for both exact files (`src/auth` vs. `src/auth/login.ts` & `src/auth/**`) and single-dir wildcards (`src/*` vs. `src/auth/**`, root `.*` vs. `.pi/**` & `.git/**`), APFS case-folding, synced `protectedPaths` defaults (`.gitignore`, `.gitmodules`, `.gitattributes`), and anti-starvation queue ordering + `maxQueuedForMerge` backpressure.
+  - `git diff --raw -z --no-renames` parser, `protectedPaths` enforcement, `mode 160000` submodule rejection, and `mode 120000` symlink escape rejection.
+  - Run-scoped budget, spawn-ceiling, `maxInterruptionsPerTask`, `failedAttempts` vs. non-retry-consuming `"interrupted"` and `"contract_blocked"` transitions, `maxConcurrency` verifier merge-lane independence, and single-active-run-per-repo enforcement.
 - **Deterministic simulation tests:**
-  - In-memory `FakeRunnerAdapter` + real `state.sqlite` exercising parallel waves, continuous lease retention across `verifying` bounces, `ProposedTask` `blocks` splicing before downstream wiring tasks, `contract_blocker` pause/amend/resume, and partial-DAG failure draining.
+  - In-memory `FakeRunnerAdapter` + real single-writer `state.sqlite` exercising parallel waves, continuous lease retention across `verifying` bounces, `perMergeVerifyCommands` vs. `finalVerifyCommands` split + `skipPerMergeVerify` on cross-cutting refactors, `BlackboardEntry.status` transitions (`provisional` -> `committed` on integrate, `provisional` -> `discarded` on failed/interrupted/`contract_blocked` rollback while preserving `contract_blocker` entries, filtered default reads), atomic `ProposedTask.blocks` holds eliminating dispatch races (plus Stage 1 rejection releasing holds and `auto_admit` fallback to `proposal_review` when a `blocks` target is already leased or integrated), immediate `contract_blocker` halt via controller write bridge + stale `v1` `queued_for_merge` whitelisting vs. `"contract_blocked"` bounce (with lease release & provisional/proposal cleanup) after `v2` amendment, and partial-DAG failure draining.
 - **Integration tests:**
-  - Temporary Git repositories (including monorepo subdirectory `cwd` offsets) testing `WorktreeManager`, `.git/info/exclude` hygiene, `node_modules` `syntheticPaths` linking/stripping, Step 0 dirty worker auto-commit, three-dot `--no-renames` scope checks, `<verifyWt>` `--squash` 3-way merge + clean conflict abort, `git update-ref` CAS fast-forward, and concurrent cross-process SQLite WAL writes from `hive-worker-tools.ts`.
+  - Temporary Git repositories (including monorepo subdirectory `cwd` offsets and workspace symlinks) testing `WorktreeManager` persistent cache paths, `.git/info/exclude` hygiene, `hive-scout` detached worktree parity at `baseCommit` despite dirty `ctx.cwd`, monorepo workspace symlink detection disabling `<repoRoot>/node_modules` symlinking, dependency-manifest edits/divergence disabling symlinking across `<workerWt>`, `<verifyWt>`, and downstream tasks, `syntheticPaths` + `worktreeSetupCommand` restoration before every retry/post-interrupt attempt, Step 0 `HEAD` branch attachment assertion (`git checkout -f -B` recovery) + `--no-verify` / `-c commit.gpgsign=false` + fallback author/committer identity + `verifiedIntegrationSha` no-op retry guard (including across advancing integration tips and intervening `"interrupted"` runs), Step 1 clean `scope_violation` reset to `attemptBaseSha`, Step 2 `<verifyWt>` `--squash` 3-way merge + `rebase_conflict` advance to `expectedIntegrationSha` with pinned attempt ref, and Step 5 `git update-ref` CAS fast-forward.
+  - Single-writer controller bridge tests covering concurrent in-process `delegation` tool calls and authenticated `rpc_detached` Unix domain socket IPC (per-attempt bearer `token` validation, stale-attempt rejection, short `sun_path` socket location, and `/reload` socket reconnect).
 - **Fault-injection / failure-mode tests:**
-  - Controller crash mid-merge in `<verifyWt>` (`verifying -> queued_for_merge` reset) and post-`git update-ref` / pre-SQLite commit (`candidateCommitSha` ancestor recovery to `integrated`).
-  - `/reload` interrupting in-process `delegation` workers (`outcome: "interrupted"` without burning `maxRetriesPerTask`) and lost RPC spawn reply correlation via `rpc-spawn-<requestId>`.
-  - `SQLITE_BUSY` contention under 12 concurrent child writers, malformed `VerifierVerdict` rejection, and `ProposedTask` / blackboard rate-cap enforcement.
+  - Controller crash mid-merge in `<verifyWt>` (`verifying -> queued_for_merge` reset) and post-`git update-ref` / pre-SQLite commit (`candidateCommitSha` ancestor recovery to `integrated` with atomic provisional commit + proposal arbitration).
+  - `/reload` interrupting in-process `delegation` workers (`outcome: "interrupted"` discarding provisional blackboard entries & pending proposals without burning `maxRetriesPerTask`), lost RPC spawn reply correlation via `rpc-spawn-<requestId>`, and `contracts.md` SHA-256 tamper detection against parent-memory pins.
+  - Malformed or out-of-scope `VerifierVerdict` bounded retry (`maxVerifierRetries`) escalating cleanly to `paused` (`pauseReason: "verifier_error"`), `hive-verifier` visibility of pending `ProposedTask`s + provisional blackboard entries, and `ProposedTask` / blackboard rate-cap enforcement.
 - **Real-repository dogfooding:**
-  - Execute `pi-hive` on 2–3 real multi-file TypeScript refactors (including `pi-hive` itself) and measure token multiplier, merge conflict bounce rate, and fresh-verifier catch rate.
+  - Execute `pi-hive` on 2–3 real multi-file TypeScript refactors (including `pi-hive` itself and a cross-cutting type refactor using `skipPerMergeVerify` + `finalVerifyCommands`) and measure token multiplier, merge conflict bounce rate, and fresh-verifier catch rate.
 
 ## Rollout
 
-- **Milestone 1 (Core Engine, SQLite Store & Simulation):** `state.sqlite` WAL schema, orthogonal Run/Task state machines, restricted `ownedPaths` lease scheduler, `RunnerAdapter` seam, and deterministic + fault-injection simulation suite.
-- **Milestone 2 (`WorktreeManager`, `PiSubagentsAdapter` & Merge Queue):** External worktree management, `syntheticPaths` linking, `<verifyWt>` squash-merge pipeline, `git update-ref` CAS, crash/reload reconciliation, and zero-wake `pi-subagents/delegation` + `external-runs` integration.
-- **Milestone 3 (Blackboard Tools, Proposals & Fresh Verifier):** `PI_SUBAGENT_CHILD` root guard, `hive-worker-tools.ts` with `<worktreeGitDir>/pi-hive-binding.json`, `ProposedTask.blocks` splicing, `contract_blocker` amendment flow, and structured `hive-verifier` gate.
-- **Milestone 4 (Planning UX, Commands & TUI):** `/hive plan|run|status|proposals|amend|pause|resume|skip|abort|clean`, `contract_review` interactive gate, TUI status widget, and opt-in `rpc_detached` worker mode.
+Delivery is staged in **two phases** so the core contract-first swarm loop is validated and dogfooded end-to-end before turning on dynamic mid-flight graph mutation and detached RPC workers:
+
+- **Phase 1 — Core Loop & Dogfooding (Milestones 1, 2, 3a, 4a):**
+  - **Milestone 1 (Core Engine, Single-Writer SQLite Store & Simulation):** Parent-exclusive `state.sqlite` WAL schema, orthogonal Run/Task state machines, restricted `ownedPaths` + `protectedPaths` lease scheduler with `maxQueuedForMerge` backpressure, `RunnerAdapter` seam (`roleModels`), and deterministic + fault-injection simulation suite.
+  - **Milestone 2 (`WorktreeManager`, `PiSubagentsAdapter` & Serialized Merge Queue):** Persistent cache worktrees (`<scoutWt>`, `<workerWt>`, `<verifyWt>`), workspace/dependency-manifest `node_modules` symlink safety + `syntheticPaths` retry restoration, Step 0–5 squash-merge pipeline (split `perMergeVerifyCommands` / `finalVerifyCommands`, `skipPerMergeVerify`, commit hygiene, clean `scope_violation` / `rebase_conflict` retry handoffs, `git update-ref` CAS), crash/reload reconciliation, and zero-wake `pi-subagents/delegation` + `external-runs` integration.
+  - **Milestone 3a (Core Blackboard Bridge & Fresh Verifier):** `PI_SUBAGENT_CHILD` root guard, `hive-worker-tools.ts` over in-process controller bridge (`hive_blackboard_read` / `hive_blackboard_post` with `provisional`/`committed`/`discarded` lifecycle), and structured `hive-verifier` gate with `maxVerifierRetries` -> `verifier_error` escalation.
+  - **Milestone 4a (Core Planning UX, Commands & TUI):** Interactive `contract_review` gate (with `contract_review -> scouting` revision loop and `$EDITOR` editing of `contracts.md` / DAG), `/hive plan|run|status|diff|apply|pause|resume|retry|add-task|skip|fail|abort|clean`, single-active-run guard, and TUI status widget. *Dogfood Phase 1 on 2–3 real TypeScript refactors before advancing to Phase 2.*
+- **Phase 2 — Adaptive Mid-Flight Extensions (Milestones 3b, 4b):**
+  - **Milestone 3b (Proposals, Splicing & Contract Amendments):** `hive_propose_task` with atomic `blocks` proposal holds, `human_gate` and opt-in `auto_admit` splicing (with leased/integrated fallback to `proposal_review`), immediate `contract_blocker` interception (`contract_blocked` outcome), `contractVersion` / `integratedContractVersion` tracking, and scout-drafted mid-run `contract_amendment`.
+  - **Milestone 4b (Amendment/Proposal CLI & Detached RPC):** `/hive proposals` and `/hive amend` interactive workflows, plus opt-in `workerExecutionMode: "rpc_detached"` backed by the authenticated local Unix domain socket IPC bridge.
 
 ## Alternatives
 
@@ -663,14 +759,15 @@ pi-hive features and components that this RFC interacts with. Check all that app
    - *Rejected:* `pi-subagents` tears down worktrees immediately on child exit (before parent merge/verification), rejects dirty user checkouts in `ctx.cwd`, and branches from `HEAD` rather than an unchecked-out integration ref. Owning `WorktreeManager` in `pi-hive` keeps `RunnerAdapter` clean and preserves failed/bounced worktrees across retries.
 5. **Standalone Process Runner (skipping `pi-subagents`):**
    - *Rejected for v0:* Rebuilding session execution, model resolution, tool sandboxing, and FleetView would delay validating the coordination plane. `RunnerAdapter` preserves this escape hatch for future backends.
-6. **JSON/JSONL Lockfiles or CLI Blackboard Wrapper:**
-   - *Rejected for v0:* Built-in `node:sqlite` WAL gives zero-dependency ACID cross-process transactions, and a child-only Pi extension with `<worktreeGitDir>/pi-hive-binding.json` prevents `taskId` spoofing and shell-escaping bugs inherent to `bash` CLI wrappers.
+6. **Direct Multi-Writer Child SQLite Connections, JSON Lockfiles, or CLI Blackboard Wrapper:**
+   - *Rejected for v0:* Direct child `DatabaseSync` connections contradict single-writer ownership, introduce cross-process `SQLITE_BUSY` contention, risk freezing the Node.js / Pi TUI event loop on synchronous `busy_timeout` waits, and lose instant `contract_blocker` notifications; shell CLI wrappers add quoting fragility and prompt-spoofable `taskId`s. Funneling `hive-worker-tools.ts` through the parent controller (in-process bridge for `delegation`; authenticated Unix domain socket for `rpc_detached`) keeps `state.sqlite` strictly single-writer with zero contention and event-driven control.
 
 ## Open Questions
 
 1. **Upstream `suppressNotify` flag on `pi-subagents` RPC `spawn`:** Adding an opt-out for `subagent-notify` (`triggerTurn: true`) on `subagents:rpc:v1:request` `spawn` would let `workerExecutionMode: "rpc_detached"` gain detached `/reload` survival, live `steer`, and child MCP support with zero spurious parent LLM wakes.
-2. **Architect-assisted proposal arbitration (`proposalPolicy: "architect_assisted"`):** Post-v0, should an optional read-only architect pass automatically deduplicate or fold overlapping `ProposedTask`s into existing `pending` tasks when no frozen contract changes?
-3. **Post-v0 Best-of-N tournament escalation:** For stubborn tasks that fail deterministic verification repeatedly, what branch/worktree sub-leasing model (`hive/<runId>/tasks/<taskId>-cand-<k>`) best supports parallel candidate competition without complicating v0's 1:1 `TaskNode` ownership invariant?
+2. **Post-v0 OS-level worker sandboxing:** Which lightweight sandbox profile (macOS Seatbelt, Linux Bubblewrap/Landlock, or container runtime) best isolates `hive-worker`'s `bash` tool—mounting `<git-common-dir>` read-only or restricting writes strictly to `<workerWt>`—so v0's LLM-drift guardrails can graduate into adversarial containment?
+3. **Architect-assisted proposal arbitration (`proposalPolicy: "architect_assisted"`):** Post-v0, should an optional read-only architect pass automatically deduplicate or fold overlapping `ProposedTask`s into existing `pending` tasks when no frozen contract changes?
+4. **Post-v0 Best-of-N tournament escalation:** For stubborn tasks that fail deterministic verification repeatedly, what branch/worktree sub-leasing model (`hive/<runId>/tasks/<taskId>-cand-<k>`) best supports parallel candidate competition without complicating v0's 1:1 `TaskNode` ownership invariant?
 
 ## References
 
@@ -681,5 +778,6 @@ pi-hive features and components that this RFC interacts with. Check all that app
 
 ## Updates
 
+- **2026-12-10 (Draft v0.3 — Round 2 Architecture & Edge-Case Hardening):** Split verification into `perMergeVerifyCommands` vs. `finalVerifyCommands` plus `contract_review`-only `TaskNode.skipPerMergeVerify`; eliminated monorepo workspace and dependency-manifest `node_modules` symlink traps; moved `hive-scout` into a clean detached worktree at `baseCommit` (or current integration tip for `/hive amend`); hardened Step 0–2 Git edge cases (retry `syntheticPaths`/`worktreeSetupCommand` restoration, clean `scope_violation` & `rebase_conflict` retry handoffs, Step 0 no-op retry guard, `HEAD` branch assertion, `--no-verify`/`commit.gpgsign=false` + fallback identity, `mode 160000` submodule rejection); documented the v0 threat model (guardrails vs. OS sandboxing with parent-memory pinning) and funneled `hive_*` worker tools through a strictly single-writer parent controller bridge (in-process for `delegation`, authenticated Unix socket for `rpc_detached`); tightened protocol state machines (`provisional`/`committed`/`discarded` blackboard visibility, non-retry-consuming `contract_blocked` + `contractVersion`/`integratedContractVersion` tracking, atomic `ProposedTask.blocks` holds + verifier visibility + `auto_admit` fallback, `maxVerifierRetries` -> `verifier_error` escalation, exact `ownedPaths` file-vs-dir/wildcard overlap & synced `protectedPaths`); completed `RunConfig` (`maxInterruptionsPerTask`, `stallTimeoutMs`, `maxVerifierRetries`, `maxQueuedForMerge`, `roleModels`), single-active-run scope, persistent cache worktree paths, operator CLI commands (`/hive retry`, `/hive add-task`, `/hive diff`, `/hive apply`, `contract_review -> scouting` / `$EDITOR` loop), and two-phase rollout staging.
 - **2026-12-10 (Draft v0.2 — Round 1 Architecture & Runtime Hardening):** Resolved v0 design decisions for `node:sqlite` WAL state storage, `pi-hive`-owned `WorktreeManager` + dedicated detached verification worktree (`git update-ref` CAS), orthogonal Run/Task state machines with crash/`/reload` reconciliation, continuous `ownedPaths` lease retention over restricted decidable path grammar + `protectedPaths`, authenticated `hive-worker-tools` child extension (`<worktreeGitDir>/pi-hive-binding.json`), `ProposedTask.blocks` DAG splicing, structured DAG-aware `VerifierVerdict`, and zero-wake `pi-subagents/delegation` default execution.
 - **Initial Draft:** Created alongside `pi-hive` repository bootstrap.

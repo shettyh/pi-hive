@@ -6,10 +6,10 @@ Swarm orchestration extension for [Pi](https://pi.dev) focused on large implemen
 
 **Contract-First DAG + Lightweight Blackboard + Serialized Verify/Merge Queue**
 
-1. **Contract Freeze** — Scout the codebase and lock down shared interfaces, conventions, and file ownership before parallel execution.
-2. **DAG + Shared Blackboard** — Dispatch ready non-overlapping tasks to isolated worktree workers while sharing runtime discoveries and follow-up tasks via an on-disk blackboard.
-3. **Serialized Verify & Merge Gate** — Rebase completed worktree diffs sequentially onto an integration branch, run deterministic checks (typecheck/lint/tests), and run a fresh-context adversarial verifier before accepting or bouncing back.
-4. **Runner Adapter** — Integrates with `pi-subagents` (in-process RPC, worktrees, FleetView, cost accounting) behind a thin runner interface so other backends can be plugged in later.
+1. **Contract Freeze** — Scout the repository in a clean detached worktree and lock down shared interfaces, conventions, file ownership, and verification commands before parallel execution.
+2. **DAG + Controller-Mediated Blackboard** — Dispatch ready non-overlapping tasks to `pi-hive`-managed worktree workers while sharing runtime discoveries and follow-up proposals through a single-writer SQLite WAL blackboard.
+3. **Serialized Verify & Merge Gate** — Squash-merge completed worktree diffs sequentially inside a clean verification worktree onto an unchecked-out integration branch (`git update-ref` CAS), run split deterministic checks (per-merge + full final verification), and run a fresh-context adversarial verifier before accepting or bouncing back.
+4. **Runner Adapter** — Integrates with `pi-subagents` (zero-wake `delegation` default, opt-in detached RPC, FleetView `external-runs`, run-scoped cost accounting) behind a thin Git-agnostic runner interface so other backends can be plugged in later.
 
 ## RFCs
 
