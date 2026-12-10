@@ -1,0 +1,19 @@
+{
+  "name": "pi-hive",
+  "version": "0.0.1",
+  "description": "Contract-first DAG + blackboard swarm orchestration extension for Pi",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}
