@@ -11,6 +11,13 @@ Swarm orchestration extension for [Pi](https://pi.dev) focused on large implemen
 3. **Serialized Verify & Merge Gate** — Rebase completed worktree diffs sequentially onto an integration branch, run deterministic checks (typecheck/lint/tests), and run a fresh-context adversarial verifier before accepting or bouncing back.
 4. **Runner Adapter** — Integrates with `pi-subagents` (in-process RPC, worktrees, FleetView, cost accounting) behind a thin runner interface so other backends can be plugged in later.
 
+## RFCs
+
+Design proposals follow a SlateDB-style RFC process under [`rfcs/`](./rfcs/):
+
+- [`rfcs/0000-template.md`](./rfcs/0000-template.md) — RFC template
+- [`rfcs/0001-swarm-architecture.md`](./rfcs/0001-swarm-architecture.md) — Core swarm architecture (Draft)
+
 ## Try locally
 
 ```bash
