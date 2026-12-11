@@ -4,10 +4,12 @@ import path from "node:path";
 import {
   registerRunBridge,
   unregisterRunBridge,
+  validateBridgeProposeTaskParams,
   writeWorkerBinding,
   type BridgeBlackboardPostParams,
   type BridgeBlackboardReadParams,
   type BridgeHandler,
+  type BridgeProposeTaskParams,
 } from "./bridge.ts";
 import {
   DEFAULT_PROTECTED_PATHS,
@@ -25,25 +27,44 @@ import {
   selectNextMergeTask,
 } from "./dag.ts";
 import {
+  UnixSocketBridgeServer,
+  resolveBridgeSocketPath,
+} from "./ipc-bridge.ts";
+import {
+  CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA,
   SCOUT_DRAFT_JSON_SCHEMA,
   VERIFIER_VERDICT_JSON_SCHEMA,
+  buildAmendScoutPrompt,
   buildScoutPrompt,
   buildVerifierPrompt,
   buildWorkerPrompt,
+  parseAndValidateContractAmendmentDraft,
   selectRetryFailureContext,
   validateScoutDraft,
   validateVerifierVerdict,
   type WorkerRetryContext,
 } from "./prompts.ts";
 import {
+  admitProposalInTransaction,
+  arbitrateAttemptProposalsOnIntegrate,
+  buildProposalDiagnostics,
+  placeAttemptProposalHolds,
+  type ProposalArbitrationResult,
+} from "./proposals.ts";
+import {
   TroopStore,
   findActiveRun,
   isRunTerminal,
 } from "./store.ts";
 import type {
+  ApplyAmendmentResult,
   AttemptOutcome,
   BlackboardEntry,
+  ContractAmendmentDraft,
   PauseReason,
+  ProposalSpliceDiagnostics,
+  ProposalStatus,
+  ProposedTask,
   RunConfig,
   RunStatus,
   RunUsage,
@@ -55,7 +76,9 @@ import type {
   TaskAttempt,
   TaskNode,
   TroopEvent,
+  TroopExtensionBinding,
   TroopRole,
+  TroopStatusSnapshot,
   VerifierVerdict,
 } from "./types.ts";
 import {
@@ -69,6 +92,8 @@ import {
   type DiffStatAndPatchResult,
 } from "./worktree.ts";
 
+export type { TroopStatusSnapshot } from "./types.ts";
+
 export interface TroopControllerOptions {
   repoRoot: string;
   cwd?: string;
@@ -78,13 +103,14 @@ export interface TroopControllerOptions {
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
 }
 
-export interface TroopStatusSnapshot {
-  run: SwarmRun;
-  tasks: TaskNode[];
-  blackboardCount: number;
-  contractsMarkdown: string;
-  activeWorkers: number;
-  mergeQueueDepth: number;
+export interface ApproveProposalOptions {
+  dependsOn?: string[];
+  blocks?: string[];
+  ownedPaths?: string[];
+}
+
+export interface ApplyAmendmentOptions {
+  whitelistedTaskIds?: string[];
 }
 
 export interface AddTaskInput {
@@ -226,6 +252,8 @@ export class TroopController {
   private finalVerifyPromise: Promise<void> | null = null;
   private pendingDrainPauseReason: PauseReason | null = null;
   private verifyAbortController = new AbortController();
+  private ipcServer: UnixSocketBridgeServer | null = null;
+  private bridgeSocketPath: string | null = null;
   private tickScheduled = false;
   private closed = false;
   private settledWaiters: Array<(run: SwarmRun) => void> = [];
@@ -440,9 +468,18 @@ export class TroopController {
       }
     }
 
-    // Reconcile running tasks via RunnerAdapter.status (listener is ALREADY subscribed!).
+    // Install controller bridge (including UDS IPC server in rpc_detached mode)
+    // BEFORE probing RunnerAdapter.status() so surviving detached workers can
+    // reconnect immediately during startup / reload.
+    const preProbeRun = this.requireRun();
+    if (!isRunTerminal(preProbeRun.status) && preProbeRun.contractVersion >= 1) {
+      await this.installBridge();
+    }
+
+    // Reconcile running tasks via RunnerAdapter.status (listener & bridge ALREADY active!).
     const latestTasks = this.store.listTasks();
     const currentRun = this.requireRun();
+    let recoveredContractBlocker = false;
     for (const task of latestTasks) {
       if (task.status !== "running") continue;
 
@@ -492,17 +529,99 @@ export class TroopController {
           details: activeRunId,
         });
       } else if (statusSnap.state === "completed") {
+        const attemptNum = this.nextAttemptNumber(task);
         this.store.revokeAttemptTokens(task.id);
-        this.store.updateTask(task.id, {
-          status: "queued_for_merge",
-          activeRunId: null,
-          pendingSpawnRequestId: null,
-        });
-        this.appendAudit({
-          type: "recovery_action",
-          action: "recovered_completed_worker_to_queued",
-          taskId: task.id,
-        });
+        if (statusSnap.usage) {
+          const totalBudget = this.store.addBudgetUsage(statusSnap.usage, false);
+          this.appendAudit({
+            type: "budget_updated",
+            role: "troop-worker",
+            runnerRunId: activeRunId ?? statusSnap.runId,
+            usage: statusSnap.usage,
+            totalBudget,
+          });
+        }
+
+        const contractBlockers = this.store
+          .readBlackboard({
+            kind: "contract_blocker",
+            includeProvisional: true,
+          })
+          .filter(
+            (e) =>
+              e.taskId === task.id &&
+              e.attempt === attemptNum &&
+              e.status === "provisional",
+          );
+
+        if (contractBlockers.length > 0) {
+          recoveredContractBlocker = true;
+          const blockerSummary = contractBlockers
+            .map((b) => b.summary)
+            .join("\n");
+          this.setLastDiagnostic(
+            `Task "${task.id}" posted contract_blocker:\n${blockerSummary}`,
+          );
+          const attemptBase = task.attemptBaseSha ?? currentRun.expectedIntegrationSha;
+          const integrationSha =
+            this.pinned?.expectedIntegrationSha ?? currentRun.expectedIntegrationSha;
+          await this.worktree.rollbackWorkerWorktree(
+            this.runId,
+            task.id,
+            attemptBase,
+          );
+          const zeroUnmerged = await this.worktree.isAncestor(
+            attemptBase,
+            integrationSha,
+          );
+          const now = nowIso();
+          this.store.transaction(() => {
+            this.store.recordAttempt(task.id, {
+              attempt: attemptNum,
+              runId: activeRunId,
+              contractVersion:
+                task.activeContractVersion ?? currentRun.contractVersion,
+              baseIntegrationSha: integrationSha,
+              attemptBaseSha: attemptBase,
+              outcome: "contract_blocked",
+              summary: blockerSummary,
+              startedAt: now,
+              endedAt: now,
+            });
+            this.store.discardAttemptBlackboard(task.id, attemptNum, true);
+            this.store.discardAttemptProposals(
+              task.id,
+              attemptNum,
+              "Discarded on contract_blocked",
+            );
+            this.store.setTaskRetryContext(task.id, null);
+            this.store.updateTask(task.id, {
+              status: "ready",
+              leaseHeld: !zeroUnmerged,
+              activeRunId: null,
+              pendingSpawnRequestId: null,
+            });
+          });
+          this.appendAudit({
+            type: "recovery_action",
+            action: "recovered_contract_blocked_worker",
+            taskId: task.id,
+          });
+        } else {
+          this.store.transaction(() => {
+            this.store.updateTask(task.id, {
+              status: "queued_for_merge",
+              activeRunId: activeRunId ?? null,
+              pendingSpawnRequestId: null,
+            });
+            placeAttemptProposalHolds(this.store, task.id, attemptNum);
+          });
+          this.appendAudit({
+            type: "recovery_action",
+            action: "recovered_completed_worker_to_queued",
+            taskId: task.id,
+          });
+        }
       } else {
         await this.recoverInterruptedWorker(task, currentRun);
       }
@@ -514,13 +633,18 @@ export class TroopController {
     // State-specific cold-start status transitions.
     const postRun = this.requireRun();
     if (postRun.status === "running" || postRun.status === "verifying_final") {
-      this.store.updateRun({ status: "paused", pauseReason: "recovered" });
+      const pauseReason: PauseReason = recoveredContractBlocker
+        ? "contract_amendment"
+        : "recovered";
+      this.store.updateRun({ status: "paused", pauseReason });
       this.appendAudit({
         type: "run_status_changed",
         from: postRun.status,
         to: "paused",
-        pauseReason: "recovered",
-        reason: "Cold-start recovery",
+        pauseReason,
+        reason: recoveredContractBlocker
+          ? "Cold-start recovery with pending contract_blocker"
+          : "Cold-start recovery",
       });
     } else if (postRun.status === "scouting") {
       if (this.currentDraft) {
@@ -543,12 +667,6 @@ export class TroopController {
     }
     // `paused` preserves its existing pauseReason; `contract_review` stays `contract_review`.
 
-    // Register bridge if run is non-terminal and post-freeze (for any re-attached worker).
-    const finalRun = this.requireRun();
-    if (!isRunTerminal(finalRun.status) && finalRun.contractVersion >= 1) {
-      this.installBridge();
-    }
-
     this.emitStateChange();
   }
 
@@ -559,8 +677,10 @@ export class TroopController {
     const attemptNum = this.nextAttemptNumber(task);
     const run = this.requireRun();
     const now = nowIso();
+    const protectedPaths =
+      this.pinned?.protectedPaths ?? run.config.protectedPaths;
 
-    this.store.transaction(() => {
+    const arbitration = this.store.transaction(() => {
       this.store.recordAttempt(task.id, {
         attempt: attemptNum,
         runId: task.activeRunId,
@@ -589,12 +709,27 @@ export class TroopController {
       if (this.store.getLastEscalatedTaskId() === task.id) {
         this.store.setLastEscalatedTaskId(null);
       }
+      const arb = arbitrateAttemptProposalsOnIntegrate(
+        this.store,
+        this.runId,
+        task.id,
+        attemptNum,
+        {
+          proposalPolicy: run.config.proposalPolicy,
+          maxProposalDepth: run.config.maxProposalDepth,
+          maxProposedTasksPerRun: run.config.maxProposedTasksPerRun,
+          protectedPaths: [...protectedPaths],
+        },
+        { caseInsensitive: this.worktree.caseInsensitive },
+      );
       this.applyRecomputedStates();
+      return arb;
     });
 
     if (this.pinned) {
       this.pinned.expectedIntegrationSha = actualIntegrationSha;
     }
+    this.finalizeProposalArbitrationSideEffects(arbitration);
 
     await this.worktree.pruneWorkerWorktree(this.runId, task.id, true);
     await this.worktree.pruneTaskAttemptRefs(this.runId, task.id);
@@ -629,6 +764,11 @@ export class TroopController {
         endedAt: now,
       });
       this.store.discardAttemptBlackboard(task.id, attemptNum, false);
+      this.store.discardAttemptProposals(
+        task.id,
+        attemptNum,
+        "Worker interrupted by controller restart or /reload",
+      );
     });
 
     const refreshed = this.store.getTask(task.id)!;
@@ -824,7 +964,7 @@ export class TroopController {
       });
 
       this.pinFromStore(updatedRun, this.store.listTasks());
-      this.installBridge();
+      await this.installBridge();
 
       this.appendAudit({
         type: "contract_frozen",
@@ -962,6 +1102,17 @@ export class TroopController {
         !this.mergeLanePromise &&
         mergeEligibleCount === 0
       ) {
+        // Quiescence precedence (RFC-0001): actionable pending proposals (from
+        // already-integrated tasks) park in `proposal_review` BEFORE
+        // `verifying_final` and BEFORE `task_failed`.
+        const actionablePendingProposals = this.store
+          .listProposals({ status: "pending" })
+          .filter((p) => taskMap.get(p.proposedByTaskId)?.status === "integrated");
+        if (actionablePendingProposals.length > 0) {
+          this.transitionToPausedLocked("proposal_review");
+          return;
+        }
+
         const nonSkipped = afterTasks.filter((t) => t.status !== "skipped");
         const allIntegrated =
           nonSkipped.length > 0 &&
@@ -1091,8 +1242,10 @@ export class TroopController {
     if (run.status !== "running") return;
 
     const tasks = this.store.listTasks();
+    const heldTaskIds = this.store.listHeldTaskIds();
     const candidates = selectNextDispatchTasks(tasks, run.config, {
       caseInsensitive: this.worktree.caseInsensitive,
+      heldTaskIds,
     });
     if (candidates.length === 0) return;
 
@@ -1205,15 +1358,29 @@ export class TroopController {
     }
 
     // 4. Issue bearer token & write <worktreeGitDir>/pi-troop-binding.json pre-spawn.
+    const isRpcDetached = run.config.workerExecutionMode === "rpc_detached";
+    if (isRpcDetached && !this.bridgeSocketPath) {
+      await this.installBridge();
+    }
     const token = this.store.issueAttemptToken(task.id, attemptNum);
     const bindingPath = await this.worktree.getWorktreeBindingPath(wtPath);
-    writeWorkerBinding(bindingPath, {
-      runId: this.runId,
-      taskId: task.id,
-      attempt: attemptNum,
-      token,
-      transport: "in_process",
-    });
+    const workerBinding: TroopExtensionBinding = isRpcDetached
+      ? {
+          runId: this.runId,
+          taskId: task.id,
+          attempt: attemptNum,
+          token,
+          transport: "unix_socket",
+          socketPath: this.bridgeSocketPath!,
+        }
+      : {
+          runId: this.runId,
+          taskId: task.id,
+          attempt: attemptNum,
+          token,
+          transport: "in_process",
+        };
+    writeWorkerBinding(bindingPath, workerBinding);
 
     const requestId = randomUUID();
     const startedAt = nowIso();
@@ -1276,13 +1443,8 @@ export class TroopController {
       label: `troop ${task.id} #${attemptNum}`,
       model: roleModel?.model,
       thinking: roleModel?.thinking,
-      troopBinding: {
-        runId: this.runId,
-        taskId: task.id,
-        attempt: attemptNum,
-        token,
-        transport: "in_process",
-      },
+      troopBinding: workerBinding,
+      workerExecutionMode: run.config.workerExecutionMode,
     };
 
     const meta: ActiveWorkerMeta = {
@@ -1420,6 +1582,11 @@ export class TroopController {
             endedAt: now,
           });
           this.store.discardAttemptBlackboard(task.id, meta.attempt, true);
+          this.store.discardAttemptProposals(
+            task.id,
+            meta.attempt,
+            "Discarded on contract_blocked",
+          );
           this.store.setTaskRetryContext(task.id, null);
           this.store.updateTask(task.id, {
             status: "ready",
@@ -1481,11 +1648,14 @@ export class TroopController {
         return;
       }
 
-      // Worker completed normally -> enter serialized merge queue.
-      this.store.updateTask(task.id, {
-        status: "queued_for_merge",
-        activeRunId: event.runId,
-        pendingSpawnRequestId: null,
+      // Worker completed normally -> enter serialized merge queue & atomically place proposal holds.
+      this.store.transaction(() => {
+        this.store.updateTask(task.id, {
+          status: "queued_for_merge",
+          activeRunId: event.runId,
+          pendingSpawnRequestId: null,
+        });
+        placeAttemptProposalHolds(this.store, task.id, meta.attempt);
       });
       this.appendAudit({
         type: "task_status_changed",
@@ -1520,6 +1690,7 @@ export class TroopController {
         endedAt: now,
       });
       this.store.discardAttemptBlackboard(task.id, meta.attempt, false);
+      this.store.discardAttemptProposals(task.id, meta.attempt, summary);
     });
 
     this.appendAudit({
@@ -1619,6 +1790,7 @@ export class TroopController {
         endedAt: now,
       });
       this.store.discardAttemptBlackboard(task.id, meta.attempt, false);
+      this.store.discardAttemptProposals(task.id, meta.attempt, summary);
       this.store.setTaskRetryContext(task.id, opts?.retryContext ?? null);
     });
 
@@ -1774,7 +1946,14 @@ export class TroopController {
             endedAt: now,
           });
           this.store.discardAttemptBlackboard(task.id, attemptNum, false);
-          this.store.setTaskRetryContext(task.id, null);
+          this.store.discardAttemptProposals(
+            task.id,
+            attemptNum,
+            `Stale contractVersion v${task.activeContractVersion} < v${run.contractVersion}`,
+          );
+          this.store.setTaskRetryContext(task.id, {
+            contractAmendedNote: `Contract amended to v${run.contractVersion}; prior work under v${task.activeContractVersion} was reset cleanly.`,
+          });
           this.store.updateTask(task.id, {
             status: "ready",
             leaseHeld: false,
@@ -2258,13 +2437,27 @@ export class TroopController {
         if (this.store.getLastEscalatedTaskId() === task.id) {
           this.store.setLastEscalatedTaskId(null);
         }
+        const arbitration = arbitrateAttemptProposalsOnIntegrate(
+          this.store,
+          this.runId,
+          task.id,
+          attemptNum,
+          {
+            proposalPolicy: currentRun.config.proposalPolicy,
+            maxProposalDepth: currentRun.config.maxProposalDepth,
+            maxProposedTasksPerRun: currentRun.config.maxProposedTasksPerRun,
+            protectedPaths: [...protectedPaths],
+          },
+          { caseInsensitive: this.worktree.caseInsensitive },
+        );
         const trs = this.applyRecomputedStates();
-        return { committedCount, trs };
+        return { committedCount, trs, arbitration };
       });
 
       if (this.pinned) {
         this.pinned.expectedIntegrationSha = candidateCommitSha;
       }
+      this.finalizeProposalArbitrationSideEffects(transitions.arbitration);
 
       this.appendAudit({
         type: "integration_advanced",
@@ -2363,6 +2556,11 @@ export class TroopController {
           callerTaskId: task.id,
           callerAttempt: attemptNum,
         });
+        const pendingProposals = this.store.listProposals({
+          status: "pending",
+          taskId: task.id,
+          attempt: attemptNum,
+        });
         this.store.addBudgetUsage(undefined, true);
         return {
           blocked: null,
@@ -2370,6 +2568,7 @@ export class TroopController {
           contractsMarkdown,
           allTasks,
           blackboardEntries,
+          pendingProposals,
         };
       });
 
@@ -2394,6 +2593,7 @@ export class TroopController {
         subdirPrefix: this.worktree.subdirPrefix,
         priorVerdict: priorRejected,
         schemaFeedback,
+        pendingProposals: preCheck.pendingProposals,
       });
 
       const roleModel = preCheck.run!.config.roleModels?.["troop-verifier"];
@@ -2619,7 +2819,7 @@ export class TroopController {
       status: "completed",
       pauseReason: null,
     });
-    unregisterRunBridge(this.runId);
+    void this.uninstallBridge();
     this.appendAudit({
       type: "run_status_changed",
       from: current.status,
@@ -2780,7 +2980,7 @@ export class TroopController {
       });
 
       this.pinFromStore(updated, this.store.listTasks());
-      this.installBridge();
+      await this.installBridge();
       this.applyRecomputedStates();
 
       this.appendAudit({
@@ -2836,9 +3036,16 @@ export class TroopController {
         if (task.status === "queued_for_merge") {
           const nextAttemptNum = this.nextAttemptNumber(task);
           this.store.discardAttemptBlackboard(task.id, nextAttemptNum, false);
+          this.store.discardAttemptProposals(
+            task.id,
+            nextAttemptNum,
+            "Manual /troop retry",
+          );
         }
         if (staleContract) {
-          this.store.setTaskRetryContext(task.id, null);
+          this.store.setTaskRetryContext(task.id, {
+            contractAmendedNote: `Contract amended to v${run.contractVersion}; prior attempt diagnostics cleared and worktree reset to current integration.`,
+          });
         }
         if (this.store.getLastEscalatedTaskId() === task.id) {
           this.store.setLastEscalatedTaskId(null);
@@ -2847,10 +3054,14 @@ export class TroopController {
           status: "ready",
           retryResetAttempt: latestAttemptNum,
           attemptBaseSha: targetSha,
+          activeContractVersion: staleContract ? null : task.activeContractVersion,
           activeRunId: null,
           pendingSpawnRequestId: null,
           candidateCommitSha: null,
-          leaseHeld: task.status === "queued_for_merge" ? task.leaseHeld : false,
+          leaseHeld:
+            task.status === "queued_for_merge" && !staleContract
+              ? task.leaseHeld
+              : false,
         });
         this.applyRecomputedStates();
         return nextTask;
@@ -2893,6 +3104,11 @@ export class TroopController {
 
       const updated = this.store.transaction(() => {
         this.store.discardAttemptBlackboard(task.id, nextAttemptNum, false);
+        this.store.discardAttemptProposals(
+          task.id,
+          nextAttemptNum,
+          "Task skipped",
+        );
         this.store.setTaskRetryContext(task.id, null);
         if (this.store.getLastEscalatedTaskId() === task.id) {
           this.store.setLastEscalatedTaskId(null);
@@ -3216,6 +3432,602 @@ export class TroopController {
     );
   }
 
+  // -------------------------------------------------------------------------
+  // Phase 2: Proposals, Contract Amendments & Live Steer
+  // -------------------------------------------------------------------------
+
+  listProposals(status?: ProposalStatus): ProposalSpliceDiagnostics[] {
+    const proposals = this.store.listProposals(status ? { status } : undefined);
+    const tasks = this.store.listTasks();
+    return buildProposalDiagnostics(proposals, tasks);
+  }
+
+  async approveProposal(
+    proposalId: string,
+    opts?: ApproveProposalOptions,
+  ): Promise<{ proposal: ProposedTask; task: TaskNode }> {
+    let shouldKickLoop = false;
+    const admitted = await this.withLock(async () => {
+      const run = this.requireRun();
+      if (isRunTerminal(run.status)) {
+        throw new Error(
+          `Cannot approve proposal in terminal run "${this.runId}" (${run.status})`,
+        );
+      }
+      if (run.contractVersion < 1) {
+        throw new Error("Cannot approve proposals before contract freeze");
+      }
+
+      const proposal = this.store.getProposal(proposalId);
+      if (!proposal) {
+        throw new Error(`Unknown proposal "${proposalId}"`);
+      }
+      if (proposal.status !== "pending") {
+        throw new Error(
+          `Proposal "${proposalId}" is "${proposal.status}" (only pending proposals can be approved)`,
+        );
+      }
+
+      const proposer = this.store.getTask(proposal.proposedByTaskId);
+      if (!proposer || proposer.status !== "integrated") {
+        throw new Error(
+          `Proposal "${proposalId}" cannot be approved until proposing task "${proposal.proposedByTaskId}" is integrated (current status: "${proposer?.status ?? "unknown"}")`,
+        );
+      }
+
+      const protectedPaths =
+        this.pinned?.protectedPaths ?? run.config.protectedPaths;
+
+      const res = this.store.transaction(() => {
+        const out = admitProposalInTransaction(
+          this.store,
+          this.runId,
+          proposal,
+          {
+            protectedPaths: [...protectedPaths],
+            maxProposalDepth: run.config.maxProposalDepth,
+            maxProposedTasksPerRun: run.config.maxProposedTasksPerRun,
+            caseInsensitive: this.worktree.caseInsensitive,
+            dependsOn: opts?.dependsOn,
+            blocks: opts?.blocks,
+            ownedPaths: opts?.ownedPaths,
+            requireAllBlocksSpliceable: true,
+          },
+        );
+        this.applyRecomputedStates();
+        return {
+          proposal: out.proposal,
+          task: this.store.getTask(out.task.id)!,
+        };
+      });
+
+      if (this.pinned) {
+        this.pinned.taskFlags.set(res.task.id, {
+          verifyCommands: undefined,
+          skipPerMergeVerify: false,
+          skipVerifier: false,
+        });
+      }
+
+      this.appendAudit({
+        type: "proposal_resolved",
+        proposalId: res.proposal.id,
+        status: "approved",
+        admittedTaskId: res.task.id,
+      });
+      this.appendAudit({
+        type: "task_added",
+        taskId: res.task.id,
+        title: res.task.title,
+      });
+      this.emitStateChange();
+      shouldKickLoop = run.status === "running";
+      return res;
+    });
+
+    if (shouldKickLoop) {
+      this.scheduleTick();
+    }
+    return admitted;
+  }
+
+  async rejectProposal(
+    proposalId: string,
+    reason?: string,
+  ): Promise<ProposedTask> {
+    let shouldKickLoop = false;
+    const rejected = await this.withLock(async () => {
+      const run = this.requireRun();
+      if (isRunTerminal(run.status)) {
+        throw new Error(
+          `Cannot reject proposal in terminal run "${this.runId}" (${run.status})`,
+        );
+      }
+
+      const proposal = this.store.getProposal(proposalId);
+      if (!proposal) {
+        throw new Error(`Unknown proposal "${proposalId}"`);
+      }
+      if (proposal.status !== "pending") {
+        throw new Error(
+          `Proposal "${proposalId}" is "${proposal.status}" (only pending proposals can be rejected)`,
+        );
+      }
+
+      const rejectionReason = reason?.trim() || "Rejected by operator";
+      const updated = this.store.transaction(() => {
+        const res = this.store.updateProposalStatus(proposalId, {
+          status: "rejected",
+          rejectionReason,
+        });
+        this.applyRecomputedStates();
+        return res;
+      });
+
+      this.appendAudit({
+        type: "proposal_resolved",
+        proposalId: updated.id,
+        status: "rejected",
+        rejectionReason,
+      });
+      this.emitStateChange();
+      shouldKickLoop = run.status === "running";
+      return updated;
+    });
+
+    if (shouldKickLoop) {
+      this.scheduleTick();
+    }
+    return rejected;
+  }
+
+  listStaleTasksForAmendment(): TaskNode[] {
+    const run = this.requireRun();
+    const nextVersion = run.contractVersion + 1;
+    return this.store
+      .listTasks()
+      .filter(
+        (t) =>
+          (t.status === "queued_for_merge" ||
+            (t.status === "ready" && t.leaseHeld)) &&
+          (t.activeContractVersion ?? 0) < nextVersion,
+      );
+  }
+
+  async draftAmendment(feedback?: string): Promise<ContractAmendmentDraft> {
+    return this.withLock(async () => {
+      const run = this.requireRun();
+      if (run.status !== "paused") {
+        throw new Error(
+          `draftAmendment() requires a paused run (current status: "${run.status}"). Run /troop pause first.`,
+        );
+      }
+      if (run.contractVersion < 1) {
+        throw new Error("Cannot draft an amendment before contract freeze");
+      }
+
+      const tasks = this.store.listTasks();
+      const activeTasks = tasks.filter(
+        (t) => t.status === "running" || t.status === "verifying",
+      );
+      if (activeTasks.length > 0) {
+        throw new Error(
+          `Cannot draft amendment while active tasks are still running/verifying: ${activeTasks.map((t) => t.id).join(", ")}`,
+        );
+      }
+
+      const currentContracts = this.verifyPinnedContractsLocked();
+      const staleTaskIds = this.listStaleTasksForAmendment().map((t) => t.id);
+      const contractBlockers = this.store.listPendingContractBlockers();
+      const blackboardEntries = this.store.readBlackboard({
+        includeProvisional: false,
+      });
+      const integrationSha =
+        this.pinned?.expectedIntegrationSha ?? run.expectedIntegrationSha;
+      const protectedPaths =
+        this.pinned?.protectedPaths ?? run.config.protectedPaths;
+
+      const scoutWt = await this.worktree.createScoutWorktree(
+        this.runId,
+        integrationSha,
+      );
+      try {
+        const combinedFeedback = [
+          feedback?.trim() || "",
+          this.lastDiagnostic && contractBlockers.length === 0
+            ? `Last diagnostic:\n${this.lastDiagnostic}`
+            : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const prompt = buildAmendScoutPrompt({
+          run,
+          contractsMarkdown: currentContracts,
+          contractBlockers,
+          tasks,
+          staleTaskIds,
+          blackboardEntries,
+          subdirPrefix: this.worktree.subdirPrefix,
+          feedback: combinedFeedback || undefined,
+          protectedPaths,
+        });
+
+        this.store.addBudgetUsage(undefined, true);
+        const roleModel = run.config.roleModels?.["troop-scout"];
+        const requestId = randomUUID();
+        const event = await this.spawnAndWaitDelegation({
+          ownerRunId: this.runId,
+          nodeId: `amend:scout:${requestId.slice(0, 8)}`,
+          requestId,
+          agent: "troop-scout",
+          task: prompt,
+          cwd: scoutWt,
+          context: "fresh",
+          label: "troop amend scout",
+          model: roleModel?.model,
+          thinking: roleModel?.thinking,
+          outputSchema: CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA,
+          toolBudget: {
+            soft: run.config.scoutToolBudget.soft,
+            hard: run.config.scoutToolBudget.hard,
+            block: READ_SEARCH_BLOCK_TOOLS,
+          },
+        });
+
+        if (event.usage) {
+          const totalBudget = this.store.addBudgetUsage(event.usage, false);
+          this.appendAudit({
+            type: "budget_updated",
+            role: "troop-scout",
+            runnerRunId: event.runId,
+            usage: event.usage,
+            totalBudget,
+          });
+        }
+
+        if (event.type !== "completed") {
+          throw new Error(
+            `troop-scout (amend) ended with "${event.type}": ${event.error ?? "unknown error"}`,
+          );
+        }
+
+        const validated = parseAndValidateContractAmendmentDraft(
+          event.structuredOutput,
+          currentContracts,
+          tasks.map((t) => t.id),
+          staleTaskIds,
+          {
+            protectedPaths,
+            caseInsensitive: this.worktree.caseInsensitive,
+          },
+        );
+        if (!validated.ok) {
+          throw new Error(
+            `troop-scout returned invalid ContractAmendmentDraft: ${validated.errors.join("; ")}`,
+          );
+        }
+        return validated.value;
+      } finally {
+        await this.worktree.removeScoutWorktree(this.runId);
+      }
+    });
+  }
+
+  async applyAmendment(
+    draft: ContractAmendmentDraft,
+    opts?: ApplyAmendmentOptions,
+  ): Promise<ApplyAmendmentResult> {
+    return this.withLock(async () => {
+      const run = this.requireRun();
+      if (run.status !== "paused") {
+        throw new Error(
+          `applyAmendment() requires a paused run (current status: "${run.status}"). Run /troop pause first.`,
+        );
+      }
+      if (run.contractVersion < 1) {
+        throw new Error("Cannot apply an amendment before contract freeze");
+      }
+
+      const existingTasks = this.store.listTasks();
+      const activeTasks = existingTasks.filter(
+        (t) => t.status === "running" || t.status === "verifying",
+      );
+      if (activeTasks.length > 0) {
+        throw new Error(
+          `Cannot apply amendment while active tasks are still running/verifying: ${activeTasks.map((t) => t.id).join(", ")}`,
+        );
+      }
+
+      const currentContracts = this.verifyPinnedContractsLocked();
+      const staleTasks = this.listStaleTasksForAmendment();
+      const staleTaskIds = staleTasks.map((t) => t.id);
+      const staleTaskIdSet = new Set(staleTaskIds);
+      const protectedPaths =
+        this.pinned?.protectedPaths ?? run.config.protectedPaths;
+
+      const validatedRes = parseAndValidateContractAmendmentDraft(
+        draft,
+        currentContracts,
+        existingTasks.map((t) => t.id),
+        staleTaskIds,
+        {
+          protectedPaths,
+          caseInsensitive: this.worktree.caseInsensitive,
+        },
+      );
+      if (!validatedRes.ok) {
+        throw new Error(
+          `Invalid ContractAmendmentDraft: ${validatedRes.errors.join("; ")}`,
+        );
+      }
+      const validated = validatedRes.value;
+
+      let whitelistSet: Set<string>;
+      if (opts?.whitelistedTaskIds !== undefined) {
+        for (const id of opts.whitelistedTaskIds) {
+          if (!staleTaskIdSet.has(id)) {
+            throw new Error(
+              `Cannot whitelist "${id}": task is not in the stale in-progress task set (${staleTaskIds.join(", ") || "none"})`,
+            );
+          }
+        }
+        whitelistSet = new Set(opts.whitelistedTaskIds);
+      } else {
+        whitelistSet = new Set(
+          validated.staleTaskDispositions
+            .filter((d) => d.action === "whitelist")
+            .map((d) => d.taskId),
+        );
+      }
+
+      const fromVersion = run.contractVersion;
+      const toVersion = fromVersion + 1;
+      const expectedIntegrationSha =
+        this.pinned?.expectedIntegrationSha ?? run.expectedIntegrationSha;
+
+      // Roll back every non-whitelisted stale task's worktree to current integration tip
+      // BEFORE committing the SQLite transaction.
+      const tasksToReset = staleTasks.filter((t) => !whitelistSet.has(t.id));
+      for (const task of tasksToReset) {
+        await this.worktree.rollbackWorkerWorktree(
+          this.runId,
+          task.id,
+          expectedIntegrationSha,
+        );
+      }
+
+      const { sha256: newContractSha } = this.store.writeContracts(
+        validated.amendedContractsMarkdown,
+      );
+
+      // Topologically order approved reconciliation tasks before inserting.
+      const topo = computeTopologicalDepths(validated.reconciliationTasks);
+      const recById = new Map(
+        validated.reconciliationTasks.map((t) => [t.id, t]),
+      );
+      const orderedRec = topo.topologicalOrder
+        .map((id) => recById.get(id)!)
+        .filter(Boolean);
+
+      const now = nowIso();
+      const amendmentNote = `Contract amended v${fromVersion} -> v${toVersion}: ${validated.summary}`;
+
+      const txResult = this.store.transaction(() => {
+        const updatedRun = this.store.updateRun({
+          contractVersion: toVersion,
+          contractSha256: newContractSha,
+        });
+
+        const resolvedBlockersCount = this.store.resolveContractBlockers();
+
+        this.store.postBlackboardEntry({
+          taskId: "controller",
+          kind: "decision",
+          status: "committed",
+          summary: amendmentNote.slice(0, 2048),
+        });
+
+        const addedTaskIds: string[] = [];
+        for (const t of orderedRec) {
+          const created = this.store.addTask(
+            {
+              id: t.id,
+              title: t.title,
+              description: t.description,
+              dependsOn: [...t.dependsOn],
+              ownedPaths: [...t.ownedPaths],
+              acceptanceCriteria: [...t.acceptanceCriteria],
+              verifyCommands: t.verifyCommands
+                ? [...t.verifyCommands]
+                : undefined,
+              skipPerMergeVerify: t.skipPerMergeVerify,
+              skipVerifier: t.skipVerifier,
+              proposalDepth: 0,
+              leaseHeld: false,
+              status: "pending",
+              worktreeBranch: taskBranch(this.runId, t.id),
+            },
+            {
+              protectedPaths,
+              caseInsensitive: this.worktree.caseInsensitive,
+            },
+          );
+          addedTaskIds.push(created.id);
+        }
+
+        const whitelistedTaskIds: string[] = [];
+        const resetTaskIds: string[] = [];
+        const resetAttemptRecords: Array<{
+          taskId: string;
+          attempt: number;
+          ownedPaths: string[];
+          hadLease: boolean;
+        }> = [];
+
+        for (const task of staleTasks) {
+          if (whitelistSet.has(task.id)) {
+            this.store.updateTask(task.id, {
+              activeContractVersion: toVersion,
+            });
+            whitelistedTaskIds.push(task.id);
+          } else {
+            const attemptNum = this.nextAttemptNumber(task);
+            this.store.recordAttempt(task.id, {
+              attempt: attemptNum,
+              runId: task.activeRunId,
+              contractVersion: task.activeContractVersion ?? fromVersion,
+              baseIntegrationSha: expectedIntegrationSha,
+              attemptBaseSha: task.attemptBaseSha ?? expectedIntegrationSha,
+              verifiedIntegrationSha: expectedIntegrationSha,
+              outcome: "contract_blocked",
+              summary: amendmentNote,
+              startedAt: now,
+              endedAt: now,
+            });
+            this.store.discardAttemptBlackboard(task.id, attemptNum, false);
+            this.store.discardAttemptProposals(
+              task.id,
+              attemptNum,
+              amendmentNote,
+            );
+            this.store.setTaskRetryContext(task.id, {
+              contractAmendedNote: amendmentNote,
+            });
+            this.store.updateTask(task.id, {
+              status: "ready",
+              leaseHeld: false,
+              activeContractVersion: null,
+              activeRunId: null,
+              pendingSpawnRequestId: null,
+              candidateCommitSha: null,
+              attemptBaseSha: expectedIntegrationSha,
+            });
+            resetTaskIds.push(task.id);
+            resetAttemptRecords.push({
+              taskId: task.id,
+              attempt: attemptNum,
+              ownedPaths: [...task.ownedPaths],
+              hadLease: task.leaseHeld,
+            });
+          }
+        }
+
+        this.applyRecomputedStates();
+
+        return {
+          run: updatedRun,
+          addedTasks: addedTaskIds.map((id) => this.store.getTask(id)!),
+          whitelistedTaskIds,
+          resetTaskIds,
+          resolvedBlockersCount,
+          resetAttemptRecords,
+        };
+      });
+
+      this.pinFromStore(txResult.run, this.store.listTasks());
+
+      this.appendAudit({
+        type: "contract_amended",
+        fromVersion,
+        toVersion,
+        contractSha256: newContractSha,
+        summary: validated.summary,
+        addedTaskIds: txResult.addedTasks.map((t) => t.id),
+        whitelistedTaskIds: txResult.whitelistedTaskIds,
+        resetTaskIds: txResult.resetTaskIds,
+        resolvedBlockersCount: txResult.resolvedBlockersCount,
+      });
+
+      for (const task of txResult.addedTasks) {
+        this.appendAudit({
+          type: "task_added",
+          taskId: task.id,
+          title: task.title,
+        });
+      }
+      for (const rec of txResult.resetAttemptRecords) {
+        this.appendAudit({
+          type: "attempt_recorded",
+          taskId: rec.taskId,
+          attempt: rec.attempt,
+          outcome: "contract_blocked",
+          summary: amendmentNote,
+        });
+        if (rec.hadLease) {
+          this.appendAudit({
+            type: "lease_released",
+            taskId: rec.taskId,
+            ownedPaths: rec.ownedPaths,
+            reason: `contract_amended_v${toVersion}`,
+          });
+        }
+      }
+
+      this.emitStateChange();
+
+      return {
+        run: txResult.run,
+        addedTasks: txResult.addedTasks,
+        whitelistedTaskIds: txResult.whitelistedTaskIds,
+        resetTaskIds: txResult.resetTaskIds,
+        resolvedBlockersCount: txResult.resolvedBlockersCount,
+      };
+    });
+  }
+
+  async steerTask(taskId: string, message: string): Promise<void> {
+    const trimmed = message.trim();
+    if (!trimmed) {
+      throw new Error("Steer message must be a non-empty string");
+    }
+    if (!this.runner.supportsSteer) {
+      throw new Error(
+        'Active runner does not support live steer (start run with workerExecutionMode: "rpc_detached")',
+      );
+    }
+
+    const runnerRunId = await this.withLock(async () => {
+      const task = this.store.getTask(taskId);
+      if (!task) {
+        throw new Error(`Unknown task "${taskId}"`);
+      }
+      if (task.status !== "running") {
+        throw new Error(
+          `Cannot steer task "${taskId}" in status "${task.status}" (must be running)`,
+        );
+      }
+      let activeRunId = task.activeRunId;
+      if (!activeRunId) {
+        for (const meta of this.activeWorkersByRequest.values()) {
+          if (meta.taskId === taskId && meta.runnerRunId) {
+            activeRunId = meta.runnerRunId;
+            break;
+          }
+        }
+      }
+      if (!activeRunId) {
+        throw new Error(
+          `Cannot steer task "${taskId}": runner runId is not yet assigned`,
+        );
+      }
+      return activeRunId;
+    });
+
+    await this.runner.steer(runnerRunId, trimmed);
+    this.touchWorkerWatchdogByTask(taskId);
+    this.appendAudit({
+      type: "worker_steered",
+      taskId,
+      runnerRunId,
+      message: trimmed,
+    });
+  }
+
+  getBridgeSocketPath(): string | undefined {
+    return this.bridgeSocketPath ?? undefined;
+  }
+
   async failRun(reason?: string): Promise<SwarmRun> {
     await this.stopAllActiveRunners();
     return this.withLock(async () => {
@@ -3225,7 +4037,7 @@ export class TroopController {
       }
       this.verifyAbortController.abort();
       this.clearAllStallWatchdogs();
-      unregisterRunBridge(this.runId);
+      await this.uninstallBridge();
       const updated = this.store.updateRun({
         status: "failed",
         pauseReason: null,
@@ -3252,7 +4064,7 @@ export class TroopController {
       }
       this.verifyAbortController.abort();
       this.clearAllStallWatchdogs();
-      unregisterRunBridge(this.runId);
+      await this.uninstallBridge();
       const updated = this.store.updateRun({
         status: "aborted",
         pauseReason: null,
@@ -3293,6 +4105,11 @@ export class TroopController {
     const blackboardCount = this.store.readBlackboard({
       includeProvisional: true,
     }).length;
+    const pendingProposalsCount = this.store.listProposals({
+      status: "pending",
+    }).length;
+    const pendingContractBlockersCount =
+      this.store.listPendingContractBlockers().length;
     let contractsMarkdown = "";
     if (existsSync(this.store.contractsPath)) {
       contractsMarkdown = readFileSync(this.store.contractsPath, "utf8");
@@ -3304,6 +4121,8 @@ export class TroopController {
       contractsMarkdown,
       activeWorkers,
       mergeQueueDepth,
+      pendingProposalsCount,
+      pendingContractBlockersCount,
     };
   }
 
@@ -3318,7 +4137,9 @@ export class TroopController {
     this.clearAllStallWatchdogs();
     this.unsubscribeRunner?.();
     this.unsubscribeRunner = undefined;
-    unregisterRunBridge(this.runId);
+    // Close & unlink UDS IPC server and unregister in-process bridge WITHOUT
+    // calling runner.stop() so detached rpc_detached workers survive /reload.
+    await this.uninstallBridge();
 
     // Reject/resolve any dangling delegation waiters cleanly.
     for (const waiter of this.pendingDelegations.values()) {
@@ -3436,7 +4257,55 @@ export class TroopController {
   // Internal Bridge, Runner Wiring & Utilities
   // -------------------------------------------------------------------------
 
-  private installBridge(): void {
+  private finalizeProposalArbitrationSideEffects(
+    arbitration: ProposalArbitrationResult,
+  ): void {
+    for (const { proposal, task } of arbitration.autoAdmitted) {
+      if (this.pinned) {
+        this.pinned.taskFlags.set(task.id, {
+          verifyCommands: undefined,
+          skipPerMergeVerify: false,
+          skipVerifier: false,
+        });
+      }
+      this.appendAudit({
+        type: "proposal_resolved",
+        proposalId: proposal.id,
+        status: "approved",
+        admittedTaskId: task.id,
+      });
+      this.appendAudit({
+        type: "task_added",
+        taskId: task.id,
+        title: task.title,
+      });
+    }
+
+    for (const { proposal, reason } of arbitration.rejected) {
+      this.appendAudit({
+        type: "proposal_resolved",
+        proposalId: proposal.id,
+        status: "rejected",
+        rejectionReason: reason,
+      });
+    }
+
+    if (arbitration.pendingReview.length > 0) {
+      const details = arbitration.pendingReview.map((diag) => {
+        const nonSpliceNote =
+          diag.nonSpliceableBlocks.length > 0
+            ? ` (non-spliceable blocks: ${diag.nonSpliceableBlocks.map((b) => `${b.taskId}[${b.status}${b.leaseHeld ? ",leased" : ""}]`).join(", ")})`
+            : "";
+        return `${diag.proposal.id}: "${diag.proposal.title}"${nonSpliceNote}`;
+      });
+      this.onAlert?.(
+        `${arbitration.pendingReview.length} task proposal(s) awaiting review: ${details.join("; ")}. Use /troop proposals to approve or reject live.`,
+        "info",
+      );
+    }
+  }
+
+  private async installBridge(): Promise<void> {
     const handler: BridgeHandler = {
       readBlackboard: (token: string, params: BridgeBlackboardReadParams) => {
         const validated = this.store.validateAttemptToken(token);
@@ -3492,8 +4361,64 @@ export class TroopController {
         this.emitStateChange();
         return { entry };
       },
+      proposeTask: (token: string, params: BridgeProposeTaskParams) => {
+        const validated = this.store.validateAttemptToken(token);
+        if (!validated) {
+          throw new Error(
+            "Invalid or inactive worker token for troop_propose_task",
+          );
+        }
+        this.touchWorkerWatchdogByTask(validated.taskId);
+        const clean = validateBridgeProposeTaskParams(params);
+        const proposal = this.store.createProposal({
+          proposedByTaskId: validated.taskId,
+          proposedByAttempt: validated.attempt,
+          title: clean.title,
+          description: clean.description,
+          dependsOn: clean.dependsOn,
+          blocks: clean.blocks,
+          ownedPaths: clean.ownedPaths,
+          acceptanceCriteria: clean.acceptanceCriteria,
+          rationale: clean.rationale,
+        });
+        this.appendAudit({
+          type: "proposal_created",
+          proposalId: proposal.id,
+          proposedByTaskId: proposal.proposedByTaskId,
+          proposedByAttempt: proposal.proposedByAttempt,
+          title: proposal.title,
+          blocks: proposal.blocks,
+        });
+        this.emitStateChange();
+        return { proposal };
+      },
     };
     registerRunBridge(this.runId, handler);
+
+    const run = this.requireRun();
+    if (run.config.workerExecutionMode === "rpc_detached") {
+      if (!this.ipcServer || !this.ipcServer.listening) {
+        const socketPath = resolveBridgeSocketPath(this.repoRoot, this.runId);
+        const server = new UnixSocketBridgeServer({ socketPath, handler });
+        await server.start();
+        this.ipcServer = server;
+        this.bridgeSocketPath = socketPath;
+      }
+    }
+  }
+
+  private async uninstallBridge(): Promise<void> {
+    unregisterRunBridge(this.runId);
+    const server = this.ipcServer;
+    this.ipcServer = null;
+    this.bridgeSocketPath = null;
+    if (server) {
+      try {
+        await server.close();
+      } catch {
+        // Ignore cleanup errors on shutdown/terminal transitions.
+      }
+    }
   }
 
   private subscribeRunnerEvents(): void {
@@ -3642,7 +4567,7 @@ export class TroopController {
     if (this.closed || timeoutMs <= 0) return;
 
     const timer = setTimeout(() => {
-      this.handleChildStall(record.requestId);
+      void this.handleChildStall(record.requestId);
     }, timeoutMs);
     timer.unref();
     record.timer = timer;
@@ -3713,29 +4638,77 @@ export class TroopController {
     this.watchdogRequestByRunId.clear();
   }
 
-  private handleChildStall(requestId: string): void {
+  private async handleChildStall(requestId: string): Promise<void> {
     if (this.closed) return;
     const record = this.watchdogsByRequest.get(requestId);
     if (!record || record.stallAlerted) return;
 
-    record.stallAlerted = true;
-    record.timer = undefined;
-    const idleMs = Math.max(0, Date.now() - record.lastActivityAt);
+    // For rpc_detached workers (especially headless pi -p where jobsChanged is
+    // absent), probe runner.status(activeRunId) before firing a stall alert so
+    // live file-editing workers whose lastActivityAt advanced refresh cleanly.
+    if (record.role === "troop-worker" && record.runnerRunId) {
+      let isRpcDetached = false;
+      try {
+        isRpcDetached =
+          this.store.getRun()?.config.workerExecutionMode === "rpc_detached";
+      } catch {
+        isRpcDetached = false;
+      }
+      if (isRpcDetached) {
+        try {
+          const snap = await this.runner.status(record.runnerRunId);
+          if (this.closed) return;
+          const liveRecord = this.watchdogsByRequest.get(requestId);
+          if (!liveRecord || liveRecord.stallAlerted) return;
+          if (
+            snap.state === "completed" ||
+            snap.state === "failed" ||
+            snap.state === "stopped"
+          ) {
+            return;
+          }
+          if (snap.state === "running" && snap.lastActivityAt) {
+            const parsedMs = Date.parse(snap.lastActivityAt);
+            if (
+              Number.isFinite(parsedMs) &&
+              parsedMs > liveRecord.lastActivityAt
+            ) {
+              liveRecord.lastActivityAt = parsedMs;
+              this.scheduleStallTimer(liveRecord);
+              return;
+            }
+          }
+        } catch {
+          // Fall through to stall alert if status probe fails.
+        }
+      }
+    }
+
+    const currentRecord = this.watchdogsByRequest.get(requestId);
+    if (this.closed || !currentRecord || currentRecord.stallAlerted) return;
+
+    currentRecord.stallAlerted = true;
+    currentRecord.timer = undefined;
+    const idleMs = Math.max(0, Date.now() - currentRecord.lastActivityAt);
     const idleSec = Math.max(1, Math.round(idleMs / 1000));
-    const targetDesc = record.taskId
-      ? `${record.label} (${record.role}, task "${record.taskId}")`
-      : `${record.label} (${record.role})`;
+    const targetDesc = currentRecord.taskId
+      ? `${currentRecord.label} (${currentRecord.role}, task "${currentRecord.taskId}")`
+      : `${currentRecord.label} (${currentRecord.role})`;
 
     this.appendAudit({
       type: "stall_detected",
-      role: record.role,
-      taskId: record.taskId,
-      requestId: record.requestId,
-      runnerRunId: record.runnerRunId,
+      role: currentRecord.role,
+      taskId: currentRecord.taskId,
+      requestId: currentRecord.requestId,
+      runnerRunId: currentRecord.runnerRunId,
       idleMs,
     });
+    const steerHint =
+      this.runner.supportsSteer && currentRecord.taskId
+        ? `Use /troop steer ${currentRecord.taskId} "<message>", /troop pause --stop-active to cancel and retry, or /troop abort.`
+        : `Use /troop pause --stop-active to cancel and retry, or /troop abort.`;
     this.onAlert?.(
-      `Stall detected: ${targetDesc} has produced no progress for ${idleSec}s. Use /troop pause --stop-active to cancel and retry, or /troop abort.`,
+      `Stall detected: ${targetDesc} has produced no progress for ${idleSec}s. ${steerHint}`,
       "warning",
     );
   }
