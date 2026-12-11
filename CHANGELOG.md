@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/shettyh/pi-troop/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* **bench:** add Phase 2 dogfood scenarios for proposals, amendments, and rpc_detached ([1f03e4d](https://github.com/shettyh/pi-troop/commit/1f03e4d41c4dece029bb1ce05c88166e78a7ffc2))
+* **config:** add /troop configure, persistent global/project config, and per-run role model flags ([f66c4d8](https://github.com/shettyh/pi-troop/commit/f66c4d84837018077cd3c2e521f69920239a0fc2))
+
+
+### Bug Fixes
+
+* **ci:** eliminate stall watchdog timer races in macOS CI tests ([28df58c](https://github.com/shettyh/pi-troop/commit/28df58c54ebdb25aff9a15c372ddb14fe7782fd3))
+* **rpc:** fix process-terminal grace race and stale asyncSnapshot status precedence ([826cc8f](https://github.com/shettyh/pi-troop/commit/826cc8fb6c2ddd7211f26d2e4a99b49748afaa7f))
+* **rpc:** poll reattached detached workers and retry session_start RPC reconciliation ([d1daa6f](https://github.com/shettyh/pi-troop/commit/d1daa6fb034d682ad5ff2505416ebde5f4b844cc))
+
 ## [0.2.0](https://github.com/shettyh/pi-troop/compare/v0.1.0...v0.2.0) (2026-12-11)
 
 

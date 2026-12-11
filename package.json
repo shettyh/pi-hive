@@ -1,6 +1,6 @@
 {
   "name": "pi-troop",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Contract-first DAG + blackboard swarm orchestration extension for Pi",
   "license": "Apache-2.0",
   "author": "shettyh",
