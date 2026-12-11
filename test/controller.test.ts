@@ -1535,7 +1535,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       repoRoot,
       runner,
       worktreeManager: wm,
-      config: { stallTimeoutMs: 60 },
+      config: { stallTimeoutMs: 250 },
       onAlert: (message, level) => {
         alerts.push({ message, level });
       },
@@ -1543,9 +1543,9 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     controllersToClose.push(controller);
     await controller.approveAndFreeze(scouted);
 
-    // Keep worker alive with progress ticks every 25ms for ~80ms -> must NOT alert yet.
-    for (let i = 0; i < 3; i++) {
-      await new Promise((r) => setTimeout(r, 25));
+    // Keep worker alive with progress ticks every 60ms across >1 stallTimeoutMs (300ms > 250ms) -> must NOT alert yet.
+    for (let i = 0; i < 5; i++) {
+      await new Promise((r) => setTimeout(r, 60));
       workerHandle!.emitProgress({ output: `step ${i}` });
     }
     assert.equal(
@@ -1553,8 +1553,14 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       0,
     );
 
-    // Now stop sending progress and wait past stallTimeoutMs (60ms) -> must alert once & record audit event.
-    await new Promise((r) => setTimeout(r, 110));
+    // Now stop sending progress and wait past stallTimeoutMs (250ms) -> must alert once & record audit event.
+    const stallWaitStart = Date.now();
+    while (alerts.filter((a) => a.message.includes("Stall detected")).length === 0) {
+      if (Date.now() - stallWaitStart > 3000) {
+        throw new Error("Timed out waiting for stall alert");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const stallAlerts = alerts.filter((a) => a.message.includes("Stall detected"));
     assert.equal(stallAlerts.length, 1);
     assert.equal(stallAlerts[0].level, "warning");

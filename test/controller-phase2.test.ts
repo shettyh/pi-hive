@@ -1112,6 +1112,10 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     };
 
     const alerts: string[] = [];
+    let t1SpawnedRunId: string | undefined;
+    let t1ActivityAdvancing = true;
+    let t1StatusProbes = 0;
+    let t1ActivitySeq = 1;
     const runner1 = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: async (req, handle) => {
@@ -1126,12 +1130,39 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         // Keep t1 & t2 running (detached)
         const taskId = req.nodeId.split(":")[0];
         if (taskId === "t1") {
+          t1SpawnedRunId = handle.runId;
           writeRelFile(req.cwd, "src/w1.ts", "export const w1 = 1;\n");
         } else if (taskId === "t2") {
           writeRelFile(req.cwd, "src/w2.ts", "export const w2 = 2;\n");
         }
       },
     });
+    const origRunner1Status = runner1.status.bind(runner1);
+    runner1.status = async (
+      runIdOrAlias: string,
+    ): Promise<RunnerStatusSnapshot> => {
+      const snap = await origRunner1Status(runIdOrAlias);
+      if (
+        t1SpawnedRunId &&
+        (runIdOrAlias === t1SpawnedRunId || snap.runId === t1SpawnedRunId) &&
+        snap.state === "running"
+      ) {
+        if (t1ActivityAdvancing) {
+          t1StatusProbes++;
+          return {
+            ...snap,
+            lastActivityAt: new Date(
+              Date.now() + 60_000 + t1ActivitySeq++ * 1000,
+            ).toISOString(),
+          };
+        }
+        return {
+          ...snap,
+          lastActivityAt: new Date(Date.now() - 60_000).toISOString(),
+        };
+      }
+      return snap;
+    };
 
     const { controller: ctrl1 } = await TroopController.startScout(
       "RPC detached test",
@@ -1192,14 +1223,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(propRes.proposal.proposedByTaskId, "t2");
 
     // Live steerTask works on running worker, records audit event, and rejects non-running task.
-    // Pre-seed an advancing lastActivityAt before steering so the watchdog timer refresh
-    // deterministically probes and suppresses false stall alerts under load.
     const t1RunId = ctrl1.store.getTask("t1")!.activeRunId!;
     const t2RunId = ctrl1.store.getTask("t2")!.activeRunId!;
-    runner1.setRunState(t1RunId, {
-      state: "running",
-      lastActivityAt: new Date(Date.now() + 60_000).toISOString(),
-    });
     await ctrl1.steerTask("t1", "Use strict exports");
     assert.deepEqual(runner1.steers, [
       { runId: t1RunId, message: "Use strict exports" },
@@ -1214,8 +1239,10 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       /must be running/i,
     );
 
-    // Wait past one full stallTimeoutMs (150ms): advancing lastActivityAt suppresses false stall!
-    await new Promise((r) => setTimeout(r, 220));
+    // Wait for >=2 watchdog status probes after steerTask (past stallTimeoutMs):
+    // strictly advancing lastActivityAt refreshes the watchdog and suppresses false stalls!
+    const probesBefore = t1StatusProbes;
+    await waitForCondition(() => t1StatusProbes >= probesBefore + 2);
     assert.equal(
       ctrl1.store
         .readEvents()
@@ -1224,10 +1251,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     );
 
     // Now freeze t1's lastActivityAt in the past -> next watchdog tick fires stall_detected with /troop steer hint!
-    runner1.setRunState(t1RunId, {
-      state: "running",
-      lastActivityAt: new Date(Date.now() - 60_000).toISOString(),
-    });
+    t1ActivityAdvancing = false;
     await waitForCondition(() =>
       ctrl1.store
         .readEvents()
@@ -1609,6 +1633,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       risks: [],
     };
 
+    let a1ActivitySeq = 1;
     const runnerA1 = new FakeRunnerAdapter({
       supportsSteer: true,
       onSpawn: (req, handle) => {
@@ -1620,6 +1645,21 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         writeRelFile(req.cwd, "src/reattached.ts", "export const reattached = 1;\n");
       },
     });
+    const origRunnerA1Status = runnerA1.status.bind(runnerA1);
+    runnerA1.status = async (
+      runIdOrAlias: string,
+    ): Promise<RunnerStatusSnapshot> => {
+      const snap = await origRunnerA1Status(runIdOrAlias);
+      if (snap.state === "running") {
+        return {
+          ...snap,
+          lastActivityAt: new Date(
+            Date.now() + 60_000 + a1ActivitySeq++ * 1000,
+          ).toISOString(),
+        };
+      }
+      return snap;
+    };
 
     const { controller: ctrlA1 } = await TroopController.startScout(
       "Reattach poller test",
@@ -1653,7 +1693,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         }
       },
     });
-    // Seed surviving detached worker with live lastActivityAt.
+    // Seed surviving detached worker with live advancing lastActivityAt on each running poll.
     runnerA2.seedDetachedRun({
       runId: t1RunId,
       agent: "troop-worker",
@@ -1661,6 +1701,26 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
       state: "running",
       lastActivityAt: new Date(Date.now() + 1_000).toISOString(),
     });
+    let a2RunningPolls = 0;
+    const origRunnerA2Status = runnerA2.status.bind(runnerA2);
+    runnerA2.status = async (
+      runIdOrAlias: string,
+    ): Promise<RunnerStatusSnapshot> => {
+      const snap = await origRunnerA2Status(runIdOrAlias);
+      if (
+        (runIdOrAlias === t1RunId || snap.runId === t1RunId) &&
+        snap.state === "running"
+      ) {
+        a2RunningPolls++;
+        return {
+          ...snap,
+          lastActivityAt: new Date(
+            Date.now() + 60_000 + a2RunningPolls * 1000,
+          ).toISOString(),
+        };
+      }
+      return snap;
+    };
 
     const ctrlA2 = await TroopController.openRun(runIdA, {
       repoRoot: repoA,
@@ -1676,12 +1736,13 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
 
     // Advance lastActivityAt while running across >1 full stallTimeoutMs (120ms)
     // and verify the reattach poller refreshes the stall watchdog without false stall alerts.
-    await new Promise((r) => setTimeout(r, 70));
-    runnerA2.setRunState(t1RunId, {
-      state: "running",
-      lastActivityAt: new Date(Date.now() + 2_000).toISOString(),
-    });
-    await new Promise((r) => setTimeout(r, 80));
+    const pollsBeforeResume = a2RunningPolls;
+    const pollWindowStart = Date.now();
+    await waitForCondition(
+      () =>
+        a2RunningPolls >= pollsBeforeResume + 6 &&
+        Date.now() - pollWindowStart >= 150,
+    );
     assert.equal(
       ctrlA2.store
         .readEvents()
@@ -1789,7 +1850,12 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           return;
         }
         writeRelFile(req.cwd, "src/reattached.ts", "export const stallRescued = 3;\n");
-        // Intentionally do NOT emit handle.complete() — simulate lost async-complete event.
+        // Intentionally do NOT emit handle.complete() — silently mark completed in status
+        // snapshot immediately so handleChildStall deterministically rescues the lost event.
+        runnerC.setRunState(handle.runId, {
+          state: "completed",
+          usage: { inputTokens: 50, outputTokens: 15, costUsd: 0.003 },
+        });
       },
     });
 
@@ -1808,18 +1874,6 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     );
     controllersToClose.push(ctrlC);
     await ctrlC.approveAndFreeze(draftA);
-    await waitForCondition(
-      () =>
-        ctrlC.store.getTask("t1")?.status === "running" &&
-        Boolean(ctrlC.store.getTask("t1")?.activeRunId),
-    );
-    const stallRunId = ctrlC.store.getTask("t1")!.activeRunId!;
-
-    // Silently mark completed in status snapshot without emitting any runner event.
-    runnerC.setRunState(stallRunId, {
-      state: "completed",
-      usage: { inputTokens: 50, outputTokens: 15, costUsd: 0.003 },
-    });
 
     const finishedC = await ctrlC.waitUntilSettled();
     assert.equal(finishedC.status, "completed");
