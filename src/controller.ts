@@ -70,6 +70,7 @@ import type {
   RunUsage,
   RunnerAdapter,
   RunnerEvent,
+  RunnerStatusSnapshot,
   ScoutDraft,
   SpawnRequest,
   SwarmRun,
@@ -99,6 +100,7 @@ export interface TroopControllerOptions {
   cwd?: string;
   runner: RunnerAdapter;
   worktreeManager?: WorktreeManager;
+  reattachedWorkerPollIntervalMs?: number;
   onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
 }
@@ -196,6 +198,14 @@ interface ActiveWorkerMeta {
   contractVersion: number;
 }
 
+interface ReattachedWorkerPollerEntry {
+  requestId: string;
+  runnerRunId: string;
+  timer?: NodeJS.Timeout;
+  cancelled: boolean;
+}
+
+const DEFAULT_REATTACHED_WORKER_POLL_INTERVAL_MS = 2500;
 const SCOUT_DRAFT_FILENAME = "scout-draft.json";
 const LAST_DIAGNOSTIC_FILENAME = "last-diagnostic.txt";
 const READ_SEARCH_BLOCK_TOOLS = ["read", "grep", "find", "ls"];
@@ -231,6 +241,7 @@ export class TroopController {
     message: string,
     level: "info" | "warning" | "error",
   ) => void;
+  private readonly reattachedWorkerPollIntervalMs: number;
 
   private unsubscribeRunner?: () => void;
   private lockChain: Promise<void> = Promise.resolve();
@@ -247,6 +258,11 @@ export class TroopController {
   private readonly activeWorkersByRunId = new Map<string, ActiveWorkerMeta>();
   private readonly watchdogsByRequest = new Map<string, ChildWatchdogEntry>();
   private readonly watchdogRequestByRunId = new Map<string, string>();
+  private readonly reattachedPollersByRunId = new Map<
+    string,
+    ReattachedWorkerPollerEntry
+  >();
+  private readonly reattachedPollerRunIdByRequest = new Map<string, string>();
 
   private mergeLanePromise: Promise<void> | null = null;
   private finalVerifyPromise: Promise<void> | null = null;
@@ -271,6 +287,13 @@ export class TroopController {
     this.runner = opts.runner;
     this.onStateChange = opts.onStateChange;
     this.onAlert = opts.onAlert;
+    const pollInterval = opts.reattachedWorkerPollIntervalMs;
+    this.reattachedWorkerPollIntervalMs =
+      typeof pollInterval === "number" &&
+      Number.isFinite(pollInterval) &&
+      pollInterval > 0
+        ? pollInterval
+        : DEFAULT_REATTACHED_WORKER_POLL_INTERVAL_MS;
 
     this.subscribeRunnerEvents();
   }
@@ -522,6 +545,9 @@ export class TroopController {
           runnerRunId: activeRunId,
           label: `troop ${task.id} #${nextAttempt}`,
         });
+        if (activeRunId) {
+          this.startReattachedWorkerPoller(meta, activeRunId);
+        }
         this.appendAudit({
           type: "recovery_action",
           action: "reattached_running_worker",
@@ -1511,6 +1537,10 @@ export class TroopController {
       if (!meta) return;
 
       this.clearStallWatchdog(meta.requestId);
+      this.clearReattachedWorkerPoller(
+        meta.requestId,
+        meta.runnerRunId ?? event.runId,
+      );
       this.activeWorkersByRequest.delete(meta.requestId);
       if (meta.runnerRunId) {
         this.activeWorkersByRunId.delete(meta.runnerRunId);
@@ -4068,7 +4098,7 @@ export class TroopController {
         return run;
       }
       this.verifyAbortController.abort();
-      this.clearAllStallWatchdogs();
+      this.stopAllTimers();
       await this.uninstallBridge();
       const updated = this.store.updateRun({
         status: "failed",
@@ -4095,7 +4125,7 @@ export class TroopController {
         return run;
       }
       this.verifyAbortController.abort();
-      this.clearAllStallWatchdogs();
+      this.stopAllTimers();
       await this.uninstallBridge();
       const updated = this.store.updateRun({
         status: "aborted",
@@ -4167,7 +4197,7 @@ export class TroopController {
     if (this.closed) return;
     this.closed = true;
     this.verifyAbortController.abort();
-    this.clearAllStallWatchdogs();
+    this.stopAllTimers();
     this.unsubscribeRunner?.();
     this.unsubscribeRunner = undefined;
     // Close & unlink UDS IPC server and unregister in-process bridge WITHOUT
@@ -4456,50 +4486,233 @@ export class TroopController {
 
   private subscribeRunnerEvents(): void {
     this.unsubscribeRunner = this.runner.onEvent((event) => {
-      if (this.closed) return;
-
-      const isTerminal =
-        event.type === "completed" ||
-        event.type === "failed" ||
-        event.type === "stopped";
-      if (!isTerminal) {
-        this.touchStallWatchdog(event.requestId, event.runId);
-        return;
-      }
-
-      // 1. Check one-shot delegation waiters (scout / verifier) first.
-      const waiterReqId =
-        (event.requestId && this.pendingDelegations.has(event.requestId)
-          ? event.requestId
-          : undefined) ?? this.pendingDelegationByRunId.get(event.runId);
-      if (waiterReqId) {
-        this.clearStallWatchdog(waiterReqId, event.runId);
-        const waiter = this.pendingDelegations.get(waiterReqId);
-        if (waiter) {
-          this.pendingDelegations.delete(waiterReqId);
-          if (waiter.runId) {
-            this.pendingDelegationByRunId.delete(waiter.runId);
-          }
-          this.pendingDelegationByRunId.delete(event.runId);
-          waiter.resolve(event);
-        }
-        return;
-      }
-
-      // Clear watchdog immediately on worker terminal event before lock queue.
-      this.clearStallWatchdog(event.requestId, event.runId);
-
-      // 2. Otherwise handle worker terminal event inside serialized lock.
-      void this.handleWorkerTerminalEvent(event).catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.appendAudit({
-          type: "error",
-          scope: "worker_event",
-          message: msg,
-        });
-        this.onAlert?.(`Worker event error: ${msg}`, "error");
-      });
+      this.handleRunnerEvent(event);
     });
+  }
+
+  private handleRunnerEvent(event: RunnerEvent): void {
+    if (this.closed) return;
+
+    const isTerminal =
+      event.type === "completed" ||
+      event.type === "failed" ||
+      event.type === "stopped";
+    if (!isTerminal) {
+      this.touchStallWatchdog(event.requestId, event.runId);
+      return;
+    }
+
+    // 1. Check one-shot delegation waiters (scout / verifier) first.
+    const waiterReqId =
+      (event.requestId && this.pendingDelegations.has(event.requestId)
+        ? event.requestId
+        : undefined) ?? this.pendingDelegationByRunId.get(event.runId);
+    if (waiterReqId) {
+      this.clearStallWatchdog(waiterReqId, event.runId);
+      const waiter = this.pendingDelegations.get(waiterReqId);
+      if (waiter) {
+        this.pendingDelegations.delete(waiterReqId);
+        if (waiter.runId) {
+          this.pendingDelegationByRunId.delete(waiter.runId);
+        }
+        this.pendingDelegationByRunId.delete(event.runId);
+        waiter.resolve(event);
+      }
+      return;
+    }
+
+    // Clear watchdog & reattached poller immediately on worker terminal event before lock queue.
+    this.clearStallWatchdog(event.requestId, event.runId);
+    this.clearReattachedWorkerPoller(event.requestId, event.runId);
+
+    // 2. Otherwise handle worker terminal event inside serialized lock.
+    void this.handleWorkerTerminalEvent(event).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.appendAudit({
+        type: "error",
+        scope: "worker_event",
+        message: msg,
+      });
+      this.onAlert?.(`Worker event error: ${msg}`, "error");
+    });
+  }
+
+  private synthesizeTerminalRunnerEventFromStatus(
+    record: { requestId: string; runnerRunId?: string },
+    snap: RunnerStatusSnapshot,
+  ): boolean {
+    if (this.closed) return false;
+    const runId = record.runnerRunId ?? snap.runId;
+    if (!runId || !this.activeWorkersByRunId.has(runId)) {
+      return false;
+    }
+
+    let type: "completed" | "failed" | "stopped";
+    let error: string | undefined;
+    if (snap.state === "completed") {
+      type = "completed";
+    } else if (snap.state === "failed") {
+      type = "failed";
+      error = `Detached worker "${runId}" reported failed status`;
+    } else if (snap.state === "stopped") {
+      type = "stopped";
+      error = `Detached worker "${runId}" reported stopped status`;
+    } else if (snap.state === "unknown") {
+      type = "failed";
+      error = `Detached worker "${runId}" is no longer known to runner`;
+    } else {
+      return false;
+    }
+
+    const ev: RunnerEvent = {
+      type,
+      runId,
+      requestId: record.requestId,
+      ...(snap.usage ? { usage: snap.usage } : {}),
+      ...(error !== undefined ? { error } : {}),
+    };
+    this.handleRunnerEvent(ev);
+    return true;
+  }
+
+  private startReattachedWorkerPoller(
+    meta: ActiveWorkerMeta,
+    runnerRunId: string,
+  ): void {
+    this.clearReattachedWorkerPoller(meta.requestId, runnerRunId);
+    if (this.closed) return;
+
+    const entry: ReattachedWorkerPollerEntry = {
+      requestId: meta.requestId,
+      runnerRunId,
+      cancelled: false,
+    };
+    this.reattachedPollersByRunId.set(runnerRunId, entry);
+    this.reattachedPollerRunIdByRequest.set(meta.requestId, runnerRunId);
+    this.scheduleReattachedWorkerPoll(entry);
+  }
+
+  private scheduleReattachedWorkerPoll(
+    entry: ReattachedWorkerPollerEntry,
+  ): void {
+    if (this.closed || entry.cancelled) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+    const timer = setTimeout(() => {
+      entry.timer = undefined;
+      void this.pollReattachedWorker(entry);
+    }, this.reattachedWorkerPollIntervalMs);
+    timer.unref?.();
+    entry.timer = timer;
+  }
+
+  private async pollReattachedWorker(
+    entry: ReattachedWorkerPollerEntry,
+  ): Promise<void> {
+    if (
+      this.closed ||
+      entry.cancelled ||
+      !this.activeWorkersByRunId.has(entry.runnerRunId)
+    ) {
+      this.clearReattachedWorkerPoller(entry.requestId, entry.runnerRunId);
+      return;
+    }
+
+    try {
+      const snap = await this.runner.status(entry.runnerRunId);
+      if (
+        this.closed ||
+        entry.cancelled ||
+        !this.activeWorkersByRunId.has(entry.runnerRunId)
+      ) {
+        this.clearReattachedWorkerPoller(entry.requestId, entry.runnerRunId);
+        return;
+      }
+
+      if (
+        snap.state === "completed" ||
+        snap.state === "failed" ||
+        snap.state === "stopped" ||
+        snap.state === "unknown"
+      ) {
+        this.clearReattachedWorkerPoller(entry.requestId, entry.runnerRunId);
+        this.synthesizeTerminalRunnerEventFromStatus(
+          { requestId: entry.requestId, runnerRunId: entry.runnerRunId },
+          snap,
+        );
+        return;
+      }
+
+      if (
+        (snap.state === "running" || snap.state === "queued") &&
+        snap.lastActivityAt
+      ) {
+        this.refreshWatchdogActivityFromStatus(
+          entry.requestId,
+          entry.runnerRunId,
+          snap.lastActivityAt,
+        );
+      }
+    } catch {
+      // Transient runner status failure; retry on next poll interval.
+    }
+
+    if (
+      !this.closed &&
+      !entry.cancelled &&
+      this.activeWorkersByRunId.has(entry.runnerRunId)
+    ) {
+      this.scheduleReattachedWorkerPoll(entry);
+    } else {
+      this.clearReattachedWorkerPoller(entry.requestId, entry.runnerRunId);
+    }
+  }
+
+  private clearReattachedWorkerPoller(
+    requestId?: string,
+    runnerRunId?: string,
+  ): void {
+    const resolvedRunId =
+      (runnerRunId && this.reattachedPollersByRunId.has(runnerRunId)
+        ? runnerRunId
+        : undefined) ??
+      (requestId
+        ? this.reattachedPollerRunIdByRequest.get(requestId)
+        : undefined);
+    if (!resolvedRunId) return;
+
+    const entry = this.reattachedPollersByRunId.get(resolvedRunId);
+    if (entry) {
+      entry.cancelled = true;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+      this.reattachedPollerRunIdByRequest.delete(entry.requestId);
+    }
+    this.reattachedPollersByRunId.delete(resolvedRunId);
+    if (requestId) {
+      this.reattachedPollerRunIdByRequest.delete(requestId);
+    }
+  }
+
+  private clearAllReattachedWorkerPollers(): void {
+    for (const entry of this.reattachedPollersByRunId.values()) {
+      entry.cancelled = true;
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = undefined;
+      }
+    }
+    this.reattachedPollersByRunId.clear();
+    this.reattachedPollerRunIdByRequest.clear();
+  }
+
+  private stopAllTimers(): void {
+    this.clearAllStallWatchdogs();
+    this.clearAllReattachedWorkerPollers();
   }
 
   private async spawnAndWaitDelegation(
@@ -4671,6 +4884,26 @@ export class TroopController {
     this.watchdogRequestByRunId.clear();
   }
 
+  private refreshWatchdogActivityFromStatus(
+    requestId: string,
+    runnerRunId: string,
+    lastActivityAtIso: string,
+  ): boolean {
+    if (this.closed) return false;
+    const reqId = this.resolveWatchdogRequestId(requestId, runnerRunId);
+    if (!reqId) return false;
+    const record = this.watchdogsByRequest.get(reqId);
+    if (!record) return false;
+    const parsedMs = Date.parse(lastActivityAtIso);
+    if (Number.isFinite(parsedMs) && parsedMs > record.lastActivityAt) {
+      record.lastActivityAt = parsedMs;
+      record.stallAlerted = false;
+      this.scheduleStallTimer(record);
+      return true;
+    }
+    return false;
+  }
+
   private async handleChildStall(requestId: string): Promise<void> {
     if (this.closed) return;
     const record = this.watchdogsByRequest.get(requestId);
@@ -4686,7 +4919,8 @@ export class TroopController {
 
     // For rpc_detached workers (especially headless pi -p where jobsChanged is
     // absent), probe runner.status(activeRunId) before firing a stall alert so
-    // live file-editing workers whose lastActivityAt advanced refresh cleanly.
+    // live file-editing workers whose lastActivityAt advanced refresh cleanly
+    // and lost terminal events are rescued cleanly.
     if (record.role === "troop-worker" && record.runnerRunId && isRpcDetached) {
       try {
         const snap = await this.runner.status(record.runnerRunId);
@@ -4698,18 +4932,19 @@ export class TroopController {
           snap.state === "failed" ||
           snap.state === "stopped"
         ) {
+          this.synthesizeTerminalRunnerEventFromStatus(liveRecord, snap);
           return;
         }
-        if (snap.state === "running" && snap.lastActivityAt) {
-          const parsedMs = Date.parse(snap.lastActivityAt);
-          if (
-            Number.isFinite(parsedMs) &&
-            parsedMs > liveRecord.lastActivityAt
-          ) {
-            liveRecord.lastActivityAt = parsedMs;
-            this.scheduleStallTimer(liveRecord);
-            return;
-          }
+        if (
+          (snap.state === "running" || snap.state === "queued") &&
+          snap.lastActivityAt &&
+          this.refreshWatchdogActivityFromStatus(
+            liveRecord.requestId,
+            liveRecord.runnerRunId ?? record.runnerRunId,
+            snap.lastActivityAt,
+          )
+        ) {
+          return;
         }
       } catch {
         // Fall through to stall alert if status probe fails.

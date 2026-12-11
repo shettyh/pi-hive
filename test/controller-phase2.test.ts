@@ -1581,4 +1581,255 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(cC.store.getTask("t1")?.pendingSpawnRequestId, undefined);
     assert.equal(cC.store.getTask("t1")?.candidateCommitSha, undefined);
   });
+
+  it("7. regressions (Defect A): reattached rpc_detached worker status polling (no runner event) & handleChildStall lost terminal event rescue", async () => {
+    savedSockDir = process.env.PI_TROOP_SOCK_DIR;
+    const sockDir = makeTempDir("p2-reattach-sock-");
+    process.env.PI_TROOP_SOCK_DIR = sockDir;
+
+    // --- Part A: Adopted rpc_detached worker completes silently (no runner event) and is rescued by reattach poller ---
+    const { repoRoot: repoA, cacheRoot: cacheA } = initTempGitRepo();
+    const wmA = await WorktreeManager.create(repoA, { cacheRoot: cacheA });
+    const draftA: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "Reattach poll test" },
+      contractsMarkdown: "# Contracts v1\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Adopted detached worker",
+          description: "Completes after reload without emitting async-complete",
+          dependsOn: [],
+          ownedPaths: ["src/reattached.ts"],
+          acceptanceCriteria: ["src/reattached.ts exists"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runnerA1 = new FakeRunnerAdapter({
+      supportsSteer: true,
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draftA });
+          return;
+        }
+        // Leave t1 running across shutdown()
+        writeRelFile(req.cwd, "src/reattached.ts", "export const reattached = 1;\n");
+      },
+    });
+
+    const { controller: ctrlA1 } = await TroopController.startScout(
+      "Reattach poller test",
+      {
+        repoRoot: repoA,
+        worktreeManager: wmA,
+        runner: runnerA1,
+        config: {
+          workerExecutionMode: "rpc_detached",
+          stallTimeoutMs: 120,
+        },
+      },
+    );
+    controllersToClose.push(ctrlA1);
+    await ctrlA1.approveAndFreeze(draftA);
+    await waitForCondition(
+      () =>
+        ctrlA1.store.getTask("t1")?.status === "running" &&
+        Boolean(ctrlA1.store.getTask("t1")?.activeRunId),
+    );
+    const t1RunId = ctrlA1.store.getTask("t1")!.activeRunId!;
+    const runIdA = ctrlA1.runId;
+    await ctrlA1.shutdown();
+
+    const alertsA2: string[] = [];
+    const runnerA2 = new FakeRunnerAdapter({
+      supportsSteer: true,
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+        }
+      },
+    });
+    // Seed surviving detached worker with live lastActivityAt.
+    runnerA2.seedDetachedRun({
+      runId: t1RunId,
+      agent: "troop-worker",
+      nodeId: "t1:work:1",
+      state: "running",
+      lastActivityAt: new Date(Date.now() + 1_000).toISOString(),
+    });
+
+    const ctrlA2 = await TroopController.openRun(runIdA, {
+      repoRoot: repoA,
+      worktreeManager: wmA,
+      runner: runnerA2,
+      reattachedWorkerPollIntervalMs: 25,
+      onAlert: (msg) => alertsA2.push(msg),
+    });
+    controllersToClose.push(ctrlA2);
+
+    assert.equal(ctrlA2.store.getTask("t1")?.status, "running");
+    await ctrlA2.resume();
+
+    // Advance lastActivityAt while running across >1 full stallTimeoutMs (120ms)
+    // and verify the reattach poller refreshes the stall watchdog without false stall alerts.
+    await new Promise((r) => setTimeout(r, 70));
+    runnerA2.setRunState(t1RunId, {
+      state: "running",
+      lastActivityAt: new Date(Date.now() + 2_000).toISOString(),
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      ctrlA2.store
+        .readEvents()
+        .some((e) => e.type === "stall_detected" && e.taskId === "t1"),
+      false,
+    );
+
+    // Transition t1 to completed ONLY in status snapshot (NO runner event emitted — cross-process Pi restart).
+    runnerA2.setRunState(t1RunId, {
+      state: "completed",
+      usage: { inputTokens: 80, outputTokens: 20, costUsd: 0.005 },
+    });
+
+    const finishedA = await ctrlA2.waitUntilSettled();
+    assert.equal(finishedA.status, "completed");
+    assert.equal(ctrlA2.store.getTask("t1")?.status, "integrated");
+    assert.equal(ctrlA2.store.getRun()?.budget.inputTokens, 80);
+    assert.equal(ctrlA2.store.getTask("t1")?.attempts.length, 1);
+    assert.equal(alertsA2.length, 0);
+    await ctrlA2.shutdown();
+
+    // --- Part B: Adopted rpc_detached worker vanishes (status -> unknown) -> synthesized failed & retried ---
+    const { repoRoot: repoB, cacheRoot: cacheB } = initTempGitRepo();
+    const wmB = await WorktreeManager.create(repoB, { cacheRoot: cacheB });
+    const runnerB1 = new FakeRunnerAdapter({
+      supportsSteer: true,
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draftA });
+        }
+      },
+    });
+    const { controller: ctrlB1 } = await TroopController.startScout(
+      "Reattach unknown test",
+      {
+        repoRoot: repoB,
+        worktreeManager: wmB,
+        runner: runnerB1,
+        config: { workerExecutionMode: "rpc_detached" },
+      },
+    );
+    controllersToClose.push(ctrlB1);
+    await ctrlB1.approveAndFreeze(draftA);
+    await waitForCondition(
+      () =>
+        ctrlB1.store.getTask("t1")?.status === "running" &&
+        Boolean(ctrlB1.store.getTask("t1")?.activeRunId),
+    );
+    const vanishedRunId = ctrlB1.store.getTask("t1")!.activeRunId!;
+    const runIdB = ctrlB1.runId;
+    await ctrlB1.shutdown();
+
+    const runnerB2 = new FakeRunnerAdapter({
+      supportsSteer: true,
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        writeRelFile(req.cwd, "src/reattached.ts", "export const recovered = 2;\n");
+        handle.complete({ output: "retry succeeded" });
+      },
+    });
+    runnerB2.seedDetachedRun({
+      runId: vanishedRunId,
+      agent: "troop-worker",
+      nodeId: "t1:work:1",
+      state: "running",
+    });
+
+    const ctrlB2 = await TroopController.openRun(runIdB, {
+      repoRoot: repoB,
+      worktreeManager: wmB,
+      runner: runnerB2,
+      reattachedWorkerPollIntervalMs: 25,
+    });
+    controllersToClose.push(ctrlB2);
+    await ctrlB2.resume();
+
+    // Simulate vanished worker (status returns unknown without emitting any event).
+    runnerB2.setRunState(vanishedRunId, { state: "unknown" });
+
+    const finishedB = await ctrlB2.waitUntilSettled();
+    assert.equal(finishedB.status, "completed");
+    const taskB = ctrlB2.store.getTask("t1")!;
+    assert.equal(taskB.status, "integrated");
+    assert.equal(taskB.attempts.length, 2);
+    assert.equal(taskB.attempts[0]?.outcome, "worker_error");
+    assert.equal(taskB.attempts[1]?.outcome, "integrated");
+    await ctrlB2.shutdown();
+
+    // --- Part C: handleChildStall rescues non-reattached rpc_detached worker whose completion event was lost ---
+    const { repoRoot: repoC, cacheRoot: cacheC } = initTempGitRepo();
+    const wmC = await WorktreeManager.create(repoC, { cacheRoot: cacheC });
+    const alertsC: string[] = [];
+    const runnerC = new FakeRunnerAdapter({
+      supportsSteer: true,
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draftA });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        writeRelFile(req.cwd, "src/reattached.ts", "export const stallRescued = 3;\n");
+        // Intentionally do NOT emit handle.complete() — simulate lost async-complete event.
+      },
+    });
+
+    const { controller: ctrlC } = await TroopController.startScout(
+      "Stall rescue test",
+      {
+        repoRoot: repoC,
+        worktreeManager: wmC,
+        runner: runnerC,
+        config: {
+          workerExecutionMode: "rpc_detached",
+          stallTimeoutMs: 60,
+        },
+        onAlert: (msg) => alertsC.push(msg),
+      },
+    );
+    controllersToClose.push(ctrlC);
+    await ctrlC.approveAndFreeze(draftA);
+    await waitForCondition(
+      () =>
+        ctrlC.store.getTask("t1")?.status === "running" &&
+        Boolean(ctrlC.store.getTask("t1")?.activeRunId),
+    );
+    const stallRunId = ctrlC.store.getTask("t1")!.activeRunId!;
+
+    // Silently mark completed in status snapshot without emitting any runner event.
+    runnerC.setRunState(stallRunId, {
+      state: "completed",
+      usage: { inputTokens: 50, outputTokens: 15, costUsd: 0.003 },
+    });
+
+    const finishedC = await ctrlC.waitUntilSettled();
+    assert.equal(finishedC.status, "completed");
+    assert.equal(ctrlC.store.getTask("t1")?.status, "integrated");
+    assert.equal(ctrlC.store.getRun()?.budget.inputTokens, 50);
+    assert.equal(
+      ctrlC.store.readEvents().some((e) => e.type === "stall_detected"),
+      false,
+    );
+    assert.equal(alertsC.length, 0);
+    await ctrlC.shutdown();
+  });
 });

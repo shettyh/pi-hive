@@ -152,9 +152,31 @@ export interface PiTroopExtensionDeps {
     opts: TroopControllerOptions,
   ): Promise<TroopControllerLike | null>;
   userConfigOpts?: UserConfigOptions;
+  sessionStartRetryDelaysMs?: readonly number[];
 }
 
 const WIDGET_KEY = "pi-troop";
+const DEFAULT_SESSION_START_RETRY_DELAYS_MS: readonly number[] = [250, 1000];
+
+function isTransientSessionStartRpcError(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const code = (err as { code?: unknown }).code;
+    if (
+      code === "no_active_session" ||
+      code === "rpc_unavailable" ||
+      code === "not_ready"
+    ) {
+      return true;
+    }
+  }
+  const msg = formatError(err).toLowerCase();
+  return (
+    msg.includes("no active extension context for subagent rpc") ||
+    msg.includes("no_active_session") ||
+    msg.includes("subagent rpc") ||
+    (msg.includes("pi-subagents") && msg.includes("not ready"))
+  );
+}
 
 function cleanGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
@@ -310,9 +332,26 @@ export function createPiTroopExtension(
     let controller: TroopControllerLike | null = null;
     let activeCtx: ExtensionContext | null = null;
     let unsubscribeRpcReady: (() => void) | null = null;
+    let sessionGeneration = 0;
+    let pendingStartupReconcile: {
+      ctx: ExtensionContext;
+      repoRoot: string;
+      attempt: number;
+      timer: ReturnType<typeof setTimeout> | null;
+      inFlight: boolean;
+      sessionGen: number;
+    } | null = null;
     let lastObservedRunId: string | null = null;
     let lastObservedPendingProposals = 0;
     let lastObservedPauseKey: string | null = null;
+
+    function clearPendingStartupReconcile(): void {
+      if (pendingStartupReconcile?.timer) {
+        clearTimeout(pendingStartupReconcile.timer);
+        pendingStartupReconcile.timer = null;
+      }
+      pendingStartupReconcile = null;
+    }
 
     function syncObservedSnapshot(
       snapshot: TroopStatusSnapshotLike | null,
@@ -345,6 +384,7 @@ export function createPiTroopExtension(
       if (unsubscribeRpcReady) return;
       unsubscribeRpcReady = pi.events.on(SUBAGENT_RPC_READY_EVENT, () => {
         tryRegisterRoles();
+        triggerPendingStartupReconcile();
       });
     }
 
@@ -421,6 +461,8 @@ export function createPiTroopExtension(
     }
 
     async function teardownSession(ctx?: ExtensionContext): Promise<void> {
+      sessionGeneration++;
+      clearPendingStartupReconcile();
       const uiCtx = ctx ?? activeCtx;
       if (controller) {
         try {
@@ -495,6 +537,7 @@ export function createPiTroopExtension(
         );
         return null;
       }
+      clearPendingStartupReconcile();
       controller = opened;
       const snap = controller.getSnapshot();
       syncObservedSnapshot(snap);
@@ -1528,15 +1571,49 @@ export function createPiTroopExtension(
       }
     }
 
-    pi.on("session_start", async (_event, ctx: ExtensionContext) => {
-      if (activeCtx !== null) {
-        await teardownSession(activeCtx);
+    function triggerPendingStartupReconcile(): void {
+      const pending = pendingStartupReconcile;
+      if (!pending || pending.inFlight) return;
+      if (
+        pending.sessionGen !== sessionGeneration ||
+        activeCtx !== pending.ctx ||
+        controller !== null
+      ) {
+        clearPendingStartupReconcile();
+        return;
       }
-      activeCtx = ctx;
-      ensureSessionServices(ctx);
+      if (pending.timer) {
+        clearTimeout(pending.timer);
+        pending.timer = null;
+      }
+      pending.inFlight = true;
+      void reconcileActiveRunOnStart(
+        pending.ctx,
+        pending.repoRoot,
+        pending.attempt,
+        pending.sessionGen,
+      );
+    }
 
-      const repoRoot = deps.resolveRepoRoot(ctx.cwd);
-      if (!repoRoot || !runner) return;
+    async function reconcileActiveRunOnStart(
+      ctx: ExtensionContext,
+      repoRoot: string,
+      attempt: number,
+      sessionGen: number,
+    ): Promise<void> {
+      if (
+        sessionGen !== sessionGeneration ||
+        activeCtx !== ctx ||
+        controller !== null ||
+        !runner
+      ) {
+        clearPendingStartupReconcile();
+        return;
+      }
+
+      if (attempt > 0) {
+        tryRegisterRoles();
+      }
 
       try {
         const opened = await deps.openActive({
@@ -1545,6 +1622,18 @@ export function createPiTroopExtension(
           runner,
           ...makeControllerCallbacks(),
         });
+        if (
+          sessionGen !== sessionGeneration ||
+          activeCtx !== ctx ||
+          controller !== null
+        ) {
+          if (opened) {
+            await opened.shutdown().catch(() => {});
+          }
+          clearPendingStartupReconcile();
+          return;
+        }
+        clearPendingStartupReconcile();
         if (opened) {
           controller = opened;
           const snap = opened.getSnapshot();
@@ -1570,11 +1659,59 @@ export function createPiTroopExtension(
           }
         }
       } catch (err) {
+        if (
+          sessionGen !== sessionGeneration ||
+          activeCtx !== ctx ||
+          controller !== null
+        ) {
+          clearPendingStartupReconcile();
+          return;
+        }
+        const retryDelays =
+          deps.sessionStartRetryDelaysMs ??
+          DEFAULT_SESSION_START_RETRY_DELAYS_MS;
+        if (
+          isTransientSessionStartRpcError(err) &&
+          attempt < retryDelays.length
+        ) {
+          const delayMs = retryDelays[attempt]!;
+          const nextAttempt = attempt + 1;
+          clearPendingStartupReconcile();
+          const timer = setTimeout(() => {
+            triggerPendingStartupReconcile();
+          }, delayMs);
+          timer.unref?.();
+          pendingStartupReconcile = {
+            ctx,
+            repoRoot,
+            attempt: nextAttempt,
+            timer,
+            inFlight: false,
+            sessionGen,
+          };
+          return;
+        }
+        clearPendingStartupReconcile();
         ctx.ui.notify(
           `pi-troop failed to reconcile active run: ${formatError(err)}`,
           "error",
         );
       }
+    }
+
+    pi.on("session_start", async (_event, ctx: ExtensionContext) => {
+      if (activeCtx !== null) {
+        await teardownSession(activeCtx);
+      }
+      sessionGeneration++;
+      const currentGen = sessionGeneration;
+      activeCtx = ctx;
+      ensureSessionServices(ctx);
+
+      const repoRoot = deps.resolveRepoRoot(ctx.cwd);
+      if (!repoRoot || !runner) return;
+
+      await reconcileActiveRunOnStart(ctx, repoRoot, 0, currentGen);
     });
 
     pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
@@ -1676,6 +1813,7 @@ export function createPiTroopExtension(
                 ...makeControllerCallbacks(),
               },
             );
+            clearPendingStartupReconcile();
             controller = startedCtrl;
             const startedSnap = startedCtrl.getSnapshot();
             syncObservedSnapshot(startedSnap);

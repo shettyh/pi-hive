@@ -2088,4 +2088,154 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     // Reset cleared project config
     assert.deepEqual(loadProjectConfig(repoRoot), {});
   });
+
+  it("retries session_start reconciliation cleanly on transient no_active_session RPC errors without emitting an error toast", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+
+    // 1. Timer fallback retry succeeds after initial No active extension context for subagent RPC error
+    const { pi: pi1, events: ev1 } = makeFakePi();
+    const { ctrl: ctrl1 } = makeFakeController(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "recovered" }),
+      }),
+    );
+    let openAttempts1 = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      sessionStartRetryDelaysMs: [15, 40],
+      openActive: async () => {
+        openAttempts1++;
+        if (openAttempts1 === 1) {
+          const err = new Error(
+            "No active extension context for subagent RPC.",
+          ) as Error & { code?: string };
+          err.code = "no_active_session";
+          throw err;
+        }
+        return ctrl1;
+      },
+    })(pi1);
+
+    const c1 = makeFakeCtx();
+    await ev1.get("session_start")?.(
+      { type: "session_start", reason: "startup" },
+      c1.ctx,
+    );
+    assert.equal(openAttempts1, 1);
+    assert.equal(
+      c1.notifications.some((n) => n.type === "error"),
+      false,
+      "must not emit error toast on transient session_start RPC error",
+    );
+
+    // Wait for timer fallback retry to succeed
+    const deadline1 = Date.now() + 1000;
+    while (openAttempts1 < 2 && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(openAttempts1, 2);
+    assert.equal(
+      c1.notifications.some((n) => n.type === "error"),
+      false,
+    );
+    assert.ok(
+      c1.notifications.some((n) => /Recovered pi-troop run/.test(n.message)),
+    );
+    assert.ok(
+      c1.widgets.some((w) => w.key === "pi-troop" && Array.isArray(w.content)),
+    );
+    await ev1.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      c1.ctx,
+    );
+
+    // 2. SUBAGENT_RPC_READY_EVENT immediately triggers retry & clears timer
+    const { pi: pi2, events: ev2 } = makeFakePi();
+    const { ctrl: ctrl2 } = makeFakeController(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "recovered" }),
+      }),
+    );
+    let openAttempts2 = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      sessionStartRetryDelaysMs: [5_000, 10_000],
+      openActive: async () => {
+        openAttempts2++;
+        if (openAttempts2 === 1) {
+          throw new Error("No active extension context for subagent RPC.");
+        }
+        return ctrl2;
+      },
+    })(pi2);
+
+    const c2 = makeFakeCtx();
+    await ev2.get("session_start")?.(
+      { type: "session_start", reason: "startup" },
+      c2.ctx,
+    );
+    assert.equal(openAttempts2, 1);
+    assert.equal(
+      c2.notifications.some((n) => n.type === "error"),
+      false,
+    );
+
+    pi2.events.emit(SUBAGENT_RPC_READY_EVENT, { version: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(openAttempts2, 2);
+    assert.equal(
+      c2.notifications.some((n) => n.type === "error"),
+      false,
+    );
+    assert.ok(
+      c2.notifications.some((n) => /Recovered pi-troop run/.test(n.message)),
+    );
+    await ev2.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      c2.ctx,
+    );
+
+    // 3. Exhausted retries surface the error toast; session_shutdown cancels pending retry cleanly
+    const { pi: pi3, events: ev3 } = makeFakePi();
+    let openAttempts3 = 0;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      sessionStartRetryDelaysMs: [10],
+      openActive: async () => {
+        openAttempts3++;
+        throw new Error("No active extension context for subagent RPC.");
+      },
+    })(pi3);
+
+    const c3 = makeFakeCtx();
+    await ev3.get("session_start")?.(
+      { type: "session_start", reason: "startup" },
+      c3.ctx,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(openAttempts3, 2);
+    assert.ok(
+      c3.notifications.some(
+        (n) =>
+          n.type === "error" &&
+          /pi-troop failed to reconcile active run: No active extension context for subagent RPC/.test(
+            n.message,
+          ),
+      ),
+    );
+    await ev3.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      c3.ctx,
+    );
+  });
 });
