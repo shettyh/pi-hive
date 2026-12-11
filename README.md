@@ -13,7 +13,7 @@ Contract-first DAG + blackboard swarm orchestration extension for [Pi](https://p
 - Serialized Step 0–5 merge & verification queue (`git merge --squash`, strict scope check + in-scope retry pre-restoration, split per-merge/final checks, fresh-context `troop-verifier` with structured escalations, `git update-ref` CAS)
 - Crash & `/reload` reconciliation (including split-brain post-CAS recovery), stall detection (`stallTimeoutMs`), budget/spawn ceilings, and `/troop diagnose` remediation drafting
 
-*Phase 2 planned:* worker task proposals (`troop_propose_task` / `/troop proposals`), mid-run contract amendments (`/troop amend`), and opt-in detached RPC workers (`workerExecutionMode: "rpc_detached"`).
+*Phase 2 planned:* worker task proposals (`troop_propose_task` / `/troop proposals`), mid-run contract amendments (`/troop amend`), and opt-in detached RPC workers (`workerExecutionMode: "rpc_detached"`). In Phase 1, `contract_amendment` escalations pause the run with diagnostics for manual `/troop add-task` + `/troop resume` (or `/troop abort`).
 
 ## Architecture Direction
 
@@ -29,6 +29,15 @@ Contract-first DAG + blackboard swarm orchestration extension for [Pi](https://p
 - **Node.js** `>= 24.0.0` (uses built-in `node:sqlite` and native TypeScript execution)
 - **Pi** (`@earendil-works/pi-coding-agent >= 1.9.0`)
 - **`pi-subagents`** `>= 0.90.0` loaded in your Pi session
+
+## Install
+
+`pi-troop` delegates worker execution through `pi-subagents`, so install both packages in Pi:
+
+```bash
+pi install npm:pi-subagents
+pi install npm:pi-troop
+```
 
 ## Try locally
 
@@ -91,3 +100,7 @@ Design proposals follow a SlateDB-style RFC process under [`rfcs/`](./rfcs/):
 
 - [`rfcs/0000-template.md`](./rfcs/0000-template.md) — RFC template
 - [`rfcs/0001-swarm-architecture.md`](./rfcs/0001-swarm-architecture.md) — Core swarm architecture (Draft)
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).

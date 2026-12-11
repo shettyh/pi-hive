@@ -2,17 +2,37 @@
   "name": "pi-troop",
   "version": "0.0.1",
   "description": "Contract-first DAG + blackboard swarm orchestration extension for Pi",
+  "license": "Apache-2.0",
+  "author": "shettyh",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/shettyh/pi-troop.git"
+  },
+  "homepage": "https://github.com/shettyh/pi-troop#readme",
+  "bugs": {
+    "url": "https://github.com/shettyh/pi-troop/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
+  "files": [
+    "extensions/",
+    "src/",
+    "!src/runner/fake.ts",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "bench:smoke": "node bench/cli.ts smoke"
   },
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "pi-extension",
+    "swarm",
+    "multi-agent"
   ],
   "pi": {
     "extensions": [
@@ -25,7 +45,6 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.9.0",
-    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   }
 }
