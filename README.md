@@ -62,7 +62,28 @@ pi -e .
 npm install
 npm run typecheck
 npm test
+npm run bench:smoke
 ```
+
+## Dogfood Benchmarks
+
+`bench/` provides self-contained, zero-dependency synthetic TypeScript repositories for testing and dogfooding `pi-hive` end to end (both deterministically with `FakeRunnerAdapter` and live inside Pi):
+
+```bash
+# List available scenarios
+node bench/cli.ts list
+
+# Run deterministic reference smoke tests across all scenarios (real HiveController + WorktreeManager)
+npm run bench:smoke
+
+# Materialize a clean scenario repo for live Pi dogfooding
+node bench/cli.ts init wave-fanout --dir /tmp/pi-hive-wave-fanout
+
+# After running /hive run inside Pi, grade the integration branch with hidden acceptance tests
+node bench/cli.ts grade wave-fanout --repo /tmp/pi-hive-wave-fanout --ref hive/<runId>/integration
+```
+
+Grading exports the target Git commit into a clean temporary directory before overlaying hidden acceptance tests, leaving the target repository untouched, and automatically reports `SwarmRunMetrics` from `.pi/hive/<runId>/state.sqlite` when available. See [`bench/README.md`](./bench/README.md) for the full CLI reference, scenario catalog, live Pi dogfooding walkthrough, and guide to adding scenarios.
 
 ## RFCs
 
