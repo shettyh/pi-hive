@@ -1,9 +1,15 @@
 import type {
+  ApplyAmendmentResult,
+  ContractAmendmentDraft,
+  PauseReason,
+  ProposalPolicy,
+  ProposalSpliceDiagnostics,
   RunConfig,
   ScoutDraft,
   ScoutTaskDraft,
   SwarmRun,
   TaskNode,
+  WorkerExecutionMode,
 } from "./types.ts";
 import type { ApplyIntegrationMode } from "./worktree.ts";
 
@@ -14,6 +20,8 @@ export interface TroopStatusSnapshotLike {
   contractsMarkdown: string;
   activeWorkers: number;
   mergeQueueDepth: number;
+  pendingProposalsCount?: number;
+  pendingContractBlockersCount?: number;
 }
 
 export interface SubcommandSpec {
@@ -26,13 +34,13 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "plan",
     usage:
-      "/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]",
+      "/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>]",
     description: "Scout repo, review/edit contracts, and start swarm on approval",
   },
   {
     name: "run",
     usage:
-      "/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]",
+      "/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>]",
     description: "Scout, review/freeze contracts, and run swarm to completion",
   },
   {
@@ -80,6 +88,25 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
     name: "diagnose",
     usage: "/troop diagnose",
     description: "Run read-only scout diagnosis on final_verify_failed or verifier_escalation",
+  },
+  {
+    name: "proposals",
+    usage:
+      "/troop proposals [approve <proposalId> [--deps <csv>] [--blocks <csv>] [--paths <csv>] | reject <proposalId> [reason...]]",
+    description:
+      "List, approve, or reject pending worker task proposals (live while running or paused)",
+  },
+  {
+    name: "amend",
+    usage: "/troop amend [--manual] [feedback...]",
+    description:
+      "Draft (via scout) or manually edit a mid-run contract amendment and reconcile stale tasks",
+  },
+  {
+    name: "steer",
+    usage: "/troop steer <taskId> <message...>",
+    description:
+      "Send a live steering message to a running detached worker (rpc_detached mode)",
   },
   {
     name: "fail",
@@ -134,6 +161,23 @@ export type TroopCommand =
       acceptanceCriteria: string[];
     }
   | { kind: "diagnose" }
+  | { kind: "proposals"; action: "list" }
+  | {
+      kind: "proposals";
+      action: "approve";
+      proposalId: string;
+      dependsOn?: string[];
+      blocks?: string[];
+      ownedPaths?: string[];
+    }
+  | {
+      kind: "proposals";
+      action: "reject";
+      proposalId: string;
+      reason?: string;
+    }
+  | { kind: "amend"; manual: boolean; feedback?: string }
+  | { kind: "steer"; taskId: string; message: string }
   | { kind: "fail"; reason?: string }
   | { kind: "abort" }
   | { kind: "clean"; deleteBranches: boolean }
@@ -232,6 +276,52 @@ function splitList(raw: string, delimiter: string): string[] {
     .filter((s) => s.length > 0);
 }
 
+const VALID_PROPOSAL_POLICIES = new Set<ProposalPolicy>([
+  "human_gate",
+  "auto_admit",
+]);
+
+const VALID_WORKER_MODES = new Set<WorkerExecutionMode>([
+  "delegation",
+  "rpc_detached",
+]);
+
+function parseProposalPolicy(
+  raw: string | undefined,
+): { ok: true; value: ProposalPolicy } | { ok: false; error: string } {
+  if (raw === undefined || raw.length === 0) {
+    return {
+      ok: false,
+      error: "--proposal-policy requires a value: human_gate or auto_admit",
+    };
+  }
+  if (!VALID_PROPOSAL_POLICIES.has(raw as ProposalPolicy)) {
+    return {
+      ok: false,
+      error: `Invalid --proposal-policy "${raw}". Expected one of: human_gate, auto_admit`,
+    };
+  }
+  return { ok: true, value: raw as ProposalPolicy };
+}
+
+function parseWorkerMode(
+  raw: string | undefined,
+): { ok: true; value: WorkerExecutionMode } | { ok: false; error: string } {
+  if (raw === undefined || raw.length === 0) {
+    return {
+      ok: false,
+      error: "--worker-mode requires a value: delegation or rpc_detached",
+    };
+  }
+  if (!VALID_WORKER_MODES.has(raw as WorkerExecutionMode)) {
+    return {
+      ok: false,
+      error: `Invalid --worker-mode "${raw}". Expected one of: delegation, rpc_detached`,
+    };
+  }
+  return { ok: true, value: raw as WorkerExecutionMode };
+}
+
 function parsePlanOrRun(
   sub: "plan" | "run",
   rest: readonly string[],
@@ -256,6 +346,22 @@ function parsePlanOrRun(
       configOverrides.maxTotalSpawns = parsed.value;
     } else if (tok === "--no-verifier") {
       configOverrides.requireFreshVerifier = false;
+    } else if (tok === "--proposal-policy") {
+      const parsed = parseProposalPolicy(rest[++i]);
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.proposalPolicy = parsed.value;
+    } else if (tok.startsWith("--proposal-policy=")) {
+      const parsed = parseProposalPolicy(tok.slice("--proposal-policy=".length));
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.proposalPolicy = parsed.value;
+    } else if (tok === "--worker-mode") {
+      const parsed = parseWorkerMode(rest[++i]);
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.workerExecutionMode = parsed.value;
+    } else if (tok.startsWith("--worker-mode=")) {
+      const parsed = parseWorkerMode(tok.slice("--worker-mode=".length));
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.workerExecutionMode = parsed.value;
     } else if (sub === "run" && (tok === "--yes" || tok === "-y")) {
       yes = true;
     } else if (tok.startsWith("-")) {
@@ -269,7 +375,7 @@ function parsePlanOrRun(
   if (!goal) {
     return {
       kind: "error",
-      message: `Usage: /troop ${sub} <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]`,
+      message: `Usage: /troop ${sub} <goal>${sub === "run" ? " [--yes]" : ""} [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>]`,
     };
   }
 
@@ -277,6 +383,160 @@ function parsePlanOrRun(
     return { kind: "plan", goal, configOverrides };
   }
   return { kind: "run", goal, yes, configOverrides };
+}
+
+function parseProposalsCommand(rest: readonly string[]): TroopCommand {
+  const usage =
+    "Usage: /troop proposals [approve <proposalId> [--deps <csv>] [--blocks <csv>] [--paths <csv>] | reject <proposalId> [reason...]]";
+  if (rest.length === 0) {
+    return { kind: "proposals", action: "list" };
+  }
+
+  const [action, ...tail] = rest;
+  if (action === "list") {
+    if (tail.length > 0) {
+      return { kind: "error", message: usage };
+    }
+    return { kind: "proposals", action: "list" };
+  }
+
+  if (action === "approve") {
+    let proposalId: string | undefined;
+    let dependsOn: string[] | undefined;
+    let blocks: string[] | undefined;
+    let ownedPaths: string[] | undefined;
+
+    for (let i = 0; i < tail.length; i++) {
+      const tok = tail[i];
+      if (tok === "--deps" || tok.startsWith("--deps=")) {
+        const val =
+          tok === "--deps" ? tail[++i] : tok.slice("--deps=".length);
+        if (val === undefined || val.startsWith("-")) {
+          return {
+            kind: "error",
+            message:
+              '--deps requires comma-separated task IDs (or "" to clear)',
+          };
+        }
+        dependsOn = splitList(val, ",");
+      } else if (tok === "--blocks" || tok.startsWith("--blocks=")) {
+        const val =
+          tok === "--blocks" ? tail[++i] : tok.slice("--blocks=".length);
+        if (val === undefined || val.startsWith("-")) {
+          return {
+            kind: "error",
+            message:
+              '--blocks requires comma-separated task IDs (or "" to clear)',
+          };
+        }
+        blocks = splitList(val, ",");
+      } else if (tok === "--paths" || tok.startsWith("--paths=")) {
+        const val =
+          tok === "--paths" ? tail[++i] : tok.slice("--paths=".length);
+        if (val === undefined || val.startsWith("-")) {
+          return {
+            kind: "error",
+            message: "--paths requires comma-separated owned paths",
+          };
+        }
+        const parsedPaths = splitList(val, ",");
+        if (parsedPaths.length === 0) {
+          return {
+            kind: "error",
+            message: "--paths requires at least one owned path",
+          };
+        }
+        ownedPaths = parsedPaths;
+      } else if (tok.startsWith("-")) {
+        return {
+          kind: "error",
+          message: `Unknown flag "${tok}" for /troop proposals approve. ${usage}`,
+        };
+      } else if (!proposalId) {
+        proposalId = tok;
+      } else {
+        return { kind: "error", message: usage };
+      }
+    }
+
+    if (!proposalId) {
+      return { kind: "error", message: usage };
+    }
+
+    const cmd: Extract<TroopCommand, { kind: "proposals"; action: "approve" }> = {
+      kind: "proposals",
+      action: "approve",
+      proposalId,
+    };
+    if (dependsOn !== undefined) cmd.dependsOn = dependsOn;
+    if (blocks !== undefined) cmd.blocks = blocks;
+    if (ownedPaths !== undefined) cmd.ownedPaths = ownedPaths;
+    return cmd;
+  }
+
+  if (action === "reject") {
+    if (tail.length === 0 || tail[0].startsWith("-")) {
+      return { kind: "error", message: usage };
+    }
+    const proposalId = tail[0];
+    const reason = tail.slice(1).join(" ").trim();
+    return reason
+      ? { kind: "proposals", action: "reject", proposalId, reason }
+      : { kind: "proposals", action: "reject", proposalId };
+  }
+
+  return {
+    kind: "error",
+    message: `Unknown /troop proposals action "${action}". ${usage}`,
+  };
+}
+
+function parseAmendCommand(rest: readonly string[]): TroopCommand {
+  let manual = false;
+  const feedbackParts: string[] = [];
+  let afterDoubleDash = false;
+
+  for (const tok of rest) {
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok === "--manual") {
+      manual = true;
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith("-") && tok.length > 1) {
+      return {
+        kind: "error",
+        message: `Unknown flag "${tok}" for /troop amend. Usage: /troop amend [--manual] [feedback...]`,
+      };
+    }
+    feedbackParts.push(tok);
+  }
+
+  const feedback = feedbackParts.join(" ").trim();
+  return feedback
+    ? { kind: "amend", manual, feedback }
+    : { kind: "amend", manual };
+}
+
+function parseSteerCommand(rest: readonly string[]): TroopCommand {
+  const usage = "Usage: /troop steer <taskId> <message...>";
+  if (rest.length === 0) {
+    return { kind: "error", message: usage };
+  }
+  if (rest[0].startsWith("-")) {
+    return {
+      kind: "error",
+      message: `Unknown flag "${rest[0]}" for /troop steer. ${usage}`,
+    };
+  }
+  const taskId = rest[0];
+  const message = rest.slice(1).join(" ").trim();
+  if (!message) {
+    return { kind: "error", message: usage };
+  }
+  return { kind: "steer", taskId, message };
 }
 
 const VALID_APPLY_MODES = new Set<ApplyIntegrationMode>([
@@ -498,6 +758,15 @@ export function parseTroopCommand(args: string): TroopCommand {
       }
       return { kind: "diagnose" };
 
+    case "proposals":
+      return parseProposalsCommand(rest);
+
+    case "amend":
+      return parseAmendCommand(rest);
+
+    case "steer":
+      return parseSteerCommand(rest);
+
     case "fail": {
       const reason = rest.join(" ").trim();
       return reason ? { kind: "fail", reason } : { kind: "fail" };
@@ -600,8 +869,61 @@ function countTasksByStatus(tasks: readonly TaskNode[]): {
   };
 }
 
+export function formatPauseReasonMessage(
+  pauseReason: PauseReason | undefined,
+  snapshot?: TroopStatusSnapshotLike,
+): string {
+  const reason = pauseReason ?? "user";
+  const pendingProposals = snapshot?.pendingProposalsCount ?? 0;
+  const pendingBlockers = snapshot?.pendingContractBlockersCount ?? 0;
+  const failedTasks = snapshot
+    ? snapshot.tasks.filter((t) => t.status === "failed")
+    : [];
+
+  switch (pauseReason) {
+    case "proposal_review": {
+      const propLabel =
+        pendingProposals > 0
+          ? `${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`
+          : "proposals awaiting review";
+      const failedSuffix =
+        failedTasks.length > 0
+          ? ` (${failedTasks.length} failed task${failedTasks.length === 1 ? "" : "s"})`
+          : "";
+      return `paused (proposal_review) — ${propLabel}${failedSuffix}; run /troop proposals, then /troop resume`;
+    }
+    case "contract_amendment": {
+      const blockerLabel =
+        pendingBlockers > 0
+          ? `${pendingBlockers} contract blocker${pendingBlockers === 1 ? "" : "s"}`
+          : "contract amendment needed";
+      return `paused (contract_amendment) — ${blockerLabel}; run /troop amend, then /troop resume`;
+    }
+    case "budget_exceeded":
+      return "paused (budget_exceeded) — run /troop resume --max-budget <usd>";
+    case "spawn_ceiling":
+      return "paused (spawn_ceiling) — run /troop resume --max-spawns <n>";
+    case "final_verify_failed":
+      return "paused (final_verify_failed) — run /troop diagnose or /troop add-task, then /troop resume";
+    case "verifier_escalation":
+      return "paused (verifier_escalation) — run /troop diagnose or /troop add-task --before <taskId>, then /troop resume";
+    case "task_failed": {
+      const target = failedTasks[0]?.id ?? "<taskId>";
+      return `paused (task_failed) — run /troop retry ${target} or /troop skip ${target}, then /troop resume`;
+    }
+    case "verifier_error":
+      return "paused (verifier_error) — run /troop status or /troop resume";
+    case "recovered":
+      return "paused (recovered) — run /troop status or /troop resume";
+    default:
+      return `paused (${reason}) — /troop status or /troop resume`;
+  }
+}
+
 function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
-  const { run, tasks } = snapshot;
+  const { run, tasks, activeWorkers } = snapshot;
+  const pendingProposals = snapshot.pendingProposalsCount ?? 0;
+  const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
   const hints: string[] = [];
 
   if (run.status === "completed") {
@@ -613,11 +935,37 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
     return hints;
   }
   if (run.status === "running") {
+    if (pendingProposals > 0) {
+      hints.push("/troop proposals");
+    }
+    if (pendingBlockers > 0) {
+      hints.push("/troop amend");
+    }
+    if (run.config.workerExecutionMode === "rpc_detached" && activeWorkers > 0) {
+      const runningTask = tasks.find((t) => t.status === "running");
+      hints.push(`/troop steer ${runningTask ? runningTask.id : "<taskId>"} <message>`);
+    }
     hints.push("/troop pause", "/troop diff", "/troop abort");
     return hints;
   }
   if (run.status === "paused") {
     switch (run.pauseReason) {
+      case "proposal_review": {
+        hints.push(
+          "/troop proposals",
+          "/troop proposals approve <id>",
+          "/troop proposals reject <id> [reason]",
+        );
+        const firstFailed = tasks.find((t) => t.status === "failed");
+        if (firstFailed) {
+          hints.push(`/troop retry ${firstFailed.id}`);
+        }
+        hints.push("/troop resume");
+        break;
+      }
+      case "contract_amendment":
+        hints.push("/troop amend", "/troop amend --manual", "/troop resume");
+        break;
       case "budget_exceeded":
         hints.push("/troop resume --max-budget <usd>");
         break;
@@ -633,10 +981,22 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
         if (firstFailed) {
           hints.push(`/troop retry ${firstFailed.id}`, `/troop skip ${firstFailed.id}`);
         }
+        if (pendingProposals > 0) {
+          hints.push("/troop proposals");
+        }
+        if (pendingBlockers > 0) {
+          hints.push("/troop amend");
+        }
         hints.push("/troop resume");
         break;
       }
       default:
+        if (pendingProposals > 0) {
+          hints.push("/troop proposals");
+        }
+        if (pendingBlockers > 0) {
+          hints.push("/troop amend");
+        }
         hints.push("/troop resume", "/troop diff", "/troop abort");
         break;
     }
@@ -647,19 +1007,62 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
 export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
   const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
     snapshot;
+  const pendingProposals = snapshot.pendingProposalsCount ?? 0;
+  const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
+  const counts = countTasksByStatus(tasks);
   const statusLabel =
     run.status === "paused" && run.pauseReason
       ? `paused (${run.pauseReason})`
       : run.status;
 
+  const activityParts: string[] = [
+    `${activeWorkers} active worker(s)`,
+    `${mergeQueueDepth} queued for merge`,
+    `${blackboardCount} blackboard entr${blackboardCount === 1 ? "y" : "ies"}`,
+  ];
+  if (pendingProposals > 0) {
+    activityParts.push(
+      `${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`,
+    );
+  }
+  if (pendingBlockers > 0) {
+    activityParts.push(
+      `${pendingBlockers} contract blocker${pendingBlockers === 1 ? "" : "s"}`,
+    );
+  }
+
   const lines: string[] = [
     `pi-troop run ${run.id}`,
     `Goal: ${run.goal}`,
-    `Status: ${statusLabel} | Contract: v${run.contractVersion}`,
+    `Status: ${statusLabel} | Contract: v${run.contractVersion} | Policy: ${run.config.proposalPolicy} | Workers: ${run.config.workerExecutionMode}`,
     `Integration: ${run.integrationBranch} @ ${shortSha(run.expectedIntegrationSha)} (base ${shortSha(run.baseCommit)})`,
     `Budget: ${formatUsd(run.budget.estimatedCostUsd)}${run.config.maxBudgetUsd ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Tokens: ${run.budget.inputTokens} in / ${run.budget.outputTokens} out | Spawns: ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
-    `Activity: ${activeWorkers} active worker(s), ${mergeQueueDepth} queued for merge, ${blackboardCount} blackboard entr${blackboardCount === 1 ? "y" : "ies"}`,
+    `Activity: ${activityParts.join(", ")}`,
   ];
+
+  if (run.status === "paused") {
+    lines.push(`Pause: ${formatPauseReasonMessage(run.pauseReason, snapshot)}`);
+  }
+
+  const attentionItems: string[] = [];
+  if (pendingProposals > 0) {
+    attentionItems.push(
+      `${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"} (/troop proposals)`,
+    );
+  }
+  if (pendingBlockers > 0) {
+    attentionItems.push(
+      `${pendingBlockers} contract blocker${pendingBlockers === 1 ? "" : "s"} (/troop amend)`,
+    );
+  }
+  if (counts.failed > 0 && pendingProposals > 0) {
+    attentionItems.push(
+      `${counts.failed} failed task${counts.failed === 1 ? "" : "s"}`,
+    );
+  }
+  if (attentionItems.length > 0) {
+    lines.push(`Attention: ${attentionItems.join(" | ")}`);
+  }
 
   if (tasks.length > 0) {
     lines.push("", "Tasks:");
@@ -685,28 +1088,62 @@ export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
   return lines.join("\n");
 }
 
+export const formatTroopStatus = formatStatusReport;
+
 export function formatWidgetLines(
   snapshot: TroopStatusSnapshotLike | null,
 ): string[] {
   if (!snapshot) return [];
   const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
     snapshot;
+  const pendingProposals = snapshot.pendingProposalsCount ?? 0;
+  const pendingBlockers = snapshot.pendingContractBlockersCount ?? 0;
   const counts = countTasksByStatus(tasks);
   const pauseTag =
     run.status === "paused" && run.pauseReason ? ` (${run.pauseReason})` : "";
+  const modeTag =
+    run.config.workerExecutionMode === "rpc_detached" ? " · rpc_detached" : "";
+
+  const budgetParts: string[] = [
+    `budget: ${formatUsd(run.budget.estimatedCostUsd)}`,
+    `spawns ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
+    `bb ${blackboardCount}`,
+  ];
+  if (pendingProposals > 0) {
+    budgetParts.push(
+      `${pendingProposals} proposal${pendingProposals === 1 ? "" : "s"}`,
+    );
+  }
+  if (pendingBlockers > 0) {
+    budgetParts.push(
+      `${pendingBlockers} blocker${pendingBlockers === 1 ? "" : "s"}`,
+    );
+  }
 
   const lines: string[] = [
-    `pi-troop [${run.id}] ${run.status}${pauseTag} · v${run.contractVersion}`,
+    `pi-troop [${run.id}] ${run.status}${pauseTag} · v${run.contractVersion}${modeTag}`,
     `tasks: ${counts.integrated}/${counts.total} done · ${activeWorkers} active · ${mergeQueueDepth} merge-q · ${counts.failed} failed${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}`,
-    `budget: ${formatUsd(run.budget.estimatedCostUsd)} · spawns ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns} · bb ${blackboardCount}`,
+    budgetParts.join(" · "),
   ];
 
   if (run.status === "paused") {
-    lines.push(
-      `paused (${run.pauseReason ?? "user"}) — /troop status or /troop resume`,
-    );
+    lines.push(formatPauseReasonMessage(run.pauseReason, snapshot));
   } else if (run.status === "completed") {
     lines.push("completed — /troop diff or /troop apply");
+  } else if (run.status === "running") {
+    if (pendingBlockers > 0 && pendingProposals > 0) {
+      lines.push(
+        `attention: ${pendingBlockers} contract blocker(s) (/troop amend) · ${pendingProposals} proposal(s) (/troop proposals)`,
+      );
+    } else if (pendingBlockers > 0) {
+      lines.push(
+        `${pendingBlockers} contract blocker${pendingBlockers === 1 ? "" : "s"} — /troop amend`,
+      );
+    } else if (pendingProposals > 0) {
+      lines.push(
+        `${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"} — /troop proposals`,
+      );
+    }
   }
 
   return lines;
@@ -854,4 +1291,296 @@ export function parseContractReviewFromEditor(
       tasks: parsedTasks as ScoutTaskDraft[],
     },
   };
+}
+
+export function formatProposalsList(
+  diagnostics: readonly ProposalSpliceDiagnostics[],
+): string {
+  if (diagnostics.length === 0) {
+    return "No task proposals found.";
+  }
+
+  const pendingCount = diagnostics.filter(
+    (d) => d.proposal.status === "pending",
+  ).length;
+  const lines: string[] = [
+    `Task proposals (${diagnostics.length} total, ${pendingCount} pending):`,
+  ];
+
+  for (const diag of diagnostics) {
+    const p = diag.proposal;
+    const admittedSuffix = p.admittedTaskId ? ` -> task ${p.admittedTaskId}` : "";
+    lines.push(
+      `  - ${p.id} [${p.status}] ${p.title} (by ${p.proposedByTaskId}#${p.proposedByAttempt}${admittedSuffix})`,
+    );
+    lines.push(
+      `    Paths: ${p.ownedPaths.length > 0 ? p.ownedPaths.join(", ") : "(none)"}`,
+    );
+    lines.push(
+      `    Deps: ${p.dependsOn.length > 0 ? p.dependsOn.join(", ") : "(none)"}`,
+    );
+
+    const hasBlocksInfo =
+      (p.blocks && p.blocks.length > 0) ||
+      diag.spliceableBlocks.length > 0 ||
+      diag.nonSpliceableBlocks.length > 0 ||
+      (diag.missingBlocks && diag.missingBlocks.length > 0);
+    if (hasBlocksInfo) {
+      const requested = p.blocks && p.blocks.length > 0 ? p.blocks.join(", ") : "(none)";
+      lines.push(`    Blocks: ${requested}`);
+    }
+    if (diag.spliceableBlocks.length > 0) {
+      lines.push(
+        `    Spliceable blocks (held): ${diag.spliceableBlocks.join(", ")}`,
+      );
+    }
+    if (diag.nonSpliceableBlocks.length > 0) {
+      const formatted = diag.nonSpliceableBlocks
+        .map((t) => `${t.taskId} (${t.status}${t.leaseHeld ? ", leased" : ""})`)
+        .join(", ");
+      lines.push(
+        `    [WARNING] Non-spliceable blocks: ${formatted} — override with --blocks/--deps when approving`,
+      );
+    }
+    if (diag.missingBlocks && diag.missingBlocks.length > 0) {
+      lines.push(
+        `    [WARNING] Missing block targets: ${diag.missingBlocks.join(", ")}`,
+      );
+    }
+
+    lines.push(`    Rationale: ${p.rationale}`);
+    if (p.acceptanceCriteria.length > 0) {
+      lines.push(`    Criteria: ${p.acceptanceCriteria.join("; ")}`);
+    }
+    if (p.status === "rejected" && p.rejectionReason) {
+      lines.push(`    Rejection reason: ${p.rejectionReason}`);
+    } else if (p.status === "discarded" && p.rejectionReason) {
+      lines.push(`    Discard reason: ${p.rejectionReason}`);
+    }
+  }
+
+  if (pendingCount > 0) {
+    lines.push(
+      "",
+      "Actions: /troop proposals approve <id> [--deps <csv>] [--blocks <csv>] [--paths <csv>]  |  /troop proposals reject <id> [reason...]",
+    );
+  }
+
+  return lines.join("\n");
+}
+
+const MAX_AMENDMENT_DIFF_DISPLAY_CHARS = 8192;
+
+export function formatAmendmentDraft(
+  draft: ContractAmendmentDraft,
+  staleTaskIds: readonly string[],
+): string {
+  const lines: string[] = [
+    "Contract Amendment Draft",
+    `Summary: ${draft.summary}`,
+    `Amended contracts.md: ${Buffer.byteLength(draft.amendedContractsMarkdown, "utf8")} bytes`,
+  ];
+
+  if (draft.contractsUnifiedDiff && draft.contractsUnifiedDiff.trim().length > 0) {
+    const rawDiff = draft.contractsUnifiedDiff.trimEnd();
+    const displayDiff =
+      rawDiff.length > MAX_AMENDMENT_DIFF_DISPLAY_CHARS
+        ? `${rawDiff.slice(0, MAX_AMENDMENT_DIFF_DISPLAY_CHARS)}\n... [diff truncated]`
+        : rawDiff;
+    lines.push("", "Contract diff:", displayDiff);
+  }
+
+  if (draft.reconciliationTasks.length > 0) {
+    lines.push("", `Reconciliation tasks (${draft.reconciliationTasks.length}):`);
+    for (const t of draft.reconciliationTasks) {
+      const deps =
+        t.dependsOn.length > 0 ? `deps: ${t.dependsOn.join(",")}` : "wave-0";
+      lines.push(
+        `  - ${t.id}: ${t.title} (${deps}) -> ${t.ownedPaths.join(", ")}`,
+      );
+    }
+  } else {
+    lines.push("", "Reconciliation tasks: (none)");
+  }
+
+  const dispByTask = new Map(
+    draft.staleTaskDispositions.map((d) => [d.taskId, d]),
+  );
+  const orderedStaleIds: string[] = [];
+  const seen = new Set<string>();
+  for (const id of staleTaskIds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      orderedStaleIds.push(id);
+    }
+  }
+  for (const disp of draft.staleTaskDispositions) {
+    if (!seen.has(disp.taskId)) {
+      seen.add(disp.taskId);
+      orderedStaleIds.push(disp.taskId);
+    }
+  }
+
+  if (orderedStaleIds.length > 0) {
+    lines.push("", `Stale in-progress tasks (${orderedStaleIds.length}):`);
+    for (const taskId of orderedStaleIds) {
+      const disp = dispByTask.get(taskId);
+      if (disp) {
+        lines.push(`  - ${taskId}: [${disp.action}] ${disp.rationale}`);
+      } else {
+        lines.push(
+          `  - ${taskId}: [reset (default)] not whitelisted — will reset cleanly to amended integration`,
+        );
+      }
+    }
+  } else {
+    lines.push("", "Stale in-progress tasks: (none)");
+  }
+
+  return lines.join("\n");
+}
+
+export function formatAmendmentApplied(result: ApplyAmendmentResult): string {
+  const lines: string[] = [
+    `Applied contract amendment for run ${result.run.id}: now at Contract v${result.run.contractVersion} (${shortSha(result.run.contractSha256)}).`,
+    `Resolved contract blockers: ${result.resolvedBlockersCount}`,
+    `Added reconciliation tasks (${result.addedTasks.length}): ${result.addedTasks.length > 0 ? result.addedTasks.map((t) => `${t.id} (${t.title})`).join(", ") : "(none)"}`,
+    `Whitelisted stale tasks (${result.whitelistedTaskIds.length}): ${result.whitelistedTaskIds.length > 0 ? result.whitelistedTaskIds.join(", ") : "(none)"}`,
+    `Reset stale tasks (${result.resetTaskIds.length}): ${result.resetTaskIds.length > 0 ? result.resetTaskIds.join(", ") : "(none)"}`,
+    "Next: /troop status  |  /troop resume",
+  ];
+  return lines.join("\n");
+}
+
+const AMENDMENT_SUMMARY_START_MARKER =
+  "<!-- pi-troop:amendment:summary:start -->";
+const AMENDMENT_SUMMARY_END_MARKER = "<!-- pi-troop:amendment:summary:end -->";
+const AMENDMENT_CONTRACTS_START_MARKER =
+  "<!-- pi-troop:amendment:contracts:start -->";
+const AMENDMENT_CONTRACTS_END_MARKER =
+  "<!-- pi-troop:amendment:contracts:end -->";
+const AMENDMENT_TASKS_START_MARKER =
+  "<!-- pi-troop:amendment:tasks:json:start -->";
+const AMENDMENT_TASKS_END_MARKER = "<!-- pi-troop:amendment:tasks:json:end -->";
+
+export function serializeAmendmentForEditor(
+  draft: ContractAmendmentDraft,
+): string {
+  return [
+    AMENDMENT_SUMMARY_START_MARKER,
+    draft.summary.trimEnd(),
+    AMENDMENT_SUMMARY_END_MARKER,
+    "",
+    AMENDMENT_CONTRACTS_START_MARKER,
+    draft.amendedContractsMarkdown.trimEnd(),
+    AMENDMENT_CONTRACTS_END_MARKER,
+    "",
+    AMENDMENT_TASKS_START_MARKER,
+    JSON.stringify(draft.reconciliationTasks, null, 2),
+    AMENDMENT_TASKS_END_MARKER,
+    "",
+  ].join("\n");
+}
+
+export function parseAmendmentFromEditor(
+  text: string,
+  baseDraft: ContractAmendmentDraft,
+): { ok: true; draft: ContractAmendmentDraft } | { ok: false; error: string } {
+  const sStart = text.indexOf(AMENDMENT_SUMMARY_START_MARKER);
+  const sEnd = text.indexOf(AMENDMENT_SUMMARY_END_MARKER);
+  const cStart = text.indexOf(AMENDMENT_CONTRACTS_START_MARKER);
+  const cEnd = text.indexOf(AMENDMENT_CONTRACTS_END_MARKER);
+  const tStart = text.indexOf(AMENDMENT_TASKS_START_MARKER);
+  const tEnd = text.indexOf(AMENDMENT_TASKS_END_MARKER);
+
+  // If all markers are absent (e.g. --manual raw contracts.md edit), update contracts markdown only
+  if (
+    sStart === -1 &&
+    sEnd === -1 &&
+    cStart === -1 &&
+    cEnd === -1 &&
+    tStart === -1 &&
+    tEnd === -1
+  ) {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return {
+        ok: false,
+        error: "Edited contracts.md cannot be empty",
+      };
+    }
+    const nextDraft: ContractAmendmentDraft = {
+      ...baseDraft,
+      amendedContractsMarkdown: trimmed,
+    };
+    if (trimmed !== baseDraft.amendedContractsMarkdown.trim()) {
+      delete nextDraft.contractsUnifiedDiff;
+    }
+    return { ok: true, draft: nextDraft };
+  }
+
+  if (sStart === -1 || sEnd === -1 || sEnd < sStart) {
+    return {
+      ok: false,
+      error: `Missing or malformed ${AMENDMENT_SUMMARY_START_MARKER} / ${AMENDMENT_SUMMARY_END_MARKER} markers`,
+    };
+  }
+  if (cStart === -1 || cEnd === -1 || cEnd < cStart) {
+    return {
+      ok: false,
+      error: `Missing or malformed ${AMENDMENT_CONTRACTS_START_MARKER} / ${AMENDMENT_CONTRACTS_END_MARKER} markers`,
+    };
+  }
+  if (tStart === -1 || tEnd === -1 || tEnd < tStart) {
+    return {
+      ok: false,
+      error: `Missing or malformed ${AMENDMENT_TASKS_START_MARKER} / ${AMENDMENT_TASKS_END_MARKER} markers`,
+    };
+  }
+
+  const summary =
+    text
+      .slice(sStart + AMENDMENT_SUMMARY_START_MARKER.length, sEnd)
+      .trim() || baseDraft.summary;
+  const amendedContractsMarkdown = text
+    .slice(cStart + AMENDMENT_CONTRACTS_START_MARKER.length, cEnd)
+    .trim();
+  if (!amendedContractsMarkdown) {
+    return {
+      ok: false,
+      error: "amendedContractsMarkdown section cannot be empty",
+    };
+  }
+
+  const tasksJson = text
+    .slice(tStart + AMENDMENT_TASKS_START_MARKER.length, tEnd)
+    .trim();
+  let parsedTasks: unknown;
+  try {
+    parsedTasks = JSON.parse(tasksJson);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Invalid reconciliation tasks JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!Array.isArray(parsedTasks)) {
+    return {
+      ok: false,
+      error: "Reconciliation tasks section must be a JSON array",
+    };
+  }
+
+  const nextDraft: ContractAmendmentDraft = {
+    ...baseDraft,
+    summary,
+    amendedContractsMarkdown,
+    reconciliationTasks: parsedTasks as ScoutTaskDraft[],
+  };
+  if (amendedContractsMarkdown !== baseDraft.amendedContractsMarkdown.trim()) {
+    delete nextDraft.contractsUnifiedDiff;
+  }
+
+  return { ok: true, draft: nextDraft };
 }
