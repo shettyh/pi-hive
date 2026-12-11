@@ -1,4 +1,5 @@
 import { DEFAULT_PROTECTED_PATHS, VALID_ID_REGEX } from "./config.ts";
+import { computeUnifiedDiff } from "./diff-util.ts";
 import {
   isPathOwned,
   validateOwnedPaths,
@@ -7,8 +8,12 @@ import {
 } from "./paths.ts";
 import type {
   BlackboardEntry,
+  ContractAmendmentDraft,
+  ProposedTask,
   ScoutDraft,
   ScoutTaskDraft,
+  StaleTaskAction,
+  StaleTaskDisposition,
   SwarmRun,
   TaskAttempt,
   TaskNode,
@@ -43,6 +48,47 @@ const FAILED_ATTEMPT_OUTCOMES = new Set<TaskAttempt["outcome"]>([
 const MAX_PROMPT_BLACKBOARD_ENTRIES = 20;
 const MAX_PROMPT_DIFF_CHARS = 64_000;
 const MAX_PROMPT_SNIPPET_CHARS = 8_000;
+const MAX_PROPOSALS_PER_ATTEMPT = 4;
+
+const VALID_STALE_TASK_ACTIONS = new Set<StaleTaskAction>([
+  "whitelist",
+  "reset",
+]);
+
+const SCOUT_TASK_DRAFT_ITEM_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "id",
+    "title",
+    "description",
+    "dependsOn",
+    "ownedPaths",
+    "acceptanceCriteria",
+  ],
+  properties: {
+    id: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]*$" },
+    title: { type: "string", minLength: 1 },
+    description: { type: "string", minLength: 1 },
+    dependsOn: { type: "array", items: { type: "string", minLength: 1 } },
+    ownedPaths: {
+      type: "array",
+      minItems: 1,
+      items: { type: "string", minLength: 1 },
+    },
+    acceptanceCriteria: {
+      type: "array",
+      minItems: 1,
+      items: { type: "string", minLength: 1 },
+    },
+    verifyCommands: {
+      type: "array",
+      items: { type: "string", minLength: 1 },
+    },
+    skipPerMergeVerify: { type: "boolean" },
+    skipVerifier: { type: "boolean" },
+  },
+};
 
 export const SCOUT_DRAFT_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
@@ -69,40 +115,7 @@ export const SCOUT_DRAFT_JSON_SCHEMA: Record<string, unknown> = {
     contractsMarkdown: { type: "string", minLength: 1 },
     tasks: {
       type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: [
-          "id",
-          "title",
-          "description",
-          "dependsOn",
-          "ownedPaths",
-          "acceptanceCriteria",
-        ],
-        properties: {
-          id: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]*$" },
-          title: { type: "string", minLength: 1 },
-          description: { type: "string", minLength: 1 },
-          dependsOn: { type: "array", items: { type: "string", minLength: 1 } },
-          ownedPaths: {
-            type: "array",
-            minItems: 1,
-            items: { type: "string", minLength: 1 },
-          },
-          acceptanceCriteria: {
-            type: "array",
-            minItems: 1,
-            items: { type: "string", minLength: 1 },
-          },
-          verifyCommands: {
-            type: "array",
-            items: { type: "string", minLength: 1 },
-          },
-          skipPerMergeVerify: { type: "boolean" },
-          skipVerifier: { type: "boolean" },
-        },
-      },
+      items: SCOUT_TASK_DRAFT_ITEM_SCHEMA,
     },
     suggestedPerMergeVerifyCommands: {
       type: "array",
@@ -119,6 +132,38 @@ export const SCOUT_DRAFT_JSON_SCHEMA: Record<string, unknown> = {
     },
     assumptions: { type: "array", items: { type: "string" } },
     risks: { type: "array", items: { type: "string" } },
+  },
+};
+
+export const CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "summary",
+    "amendedContractsMarkdown",
+    "reconciliationTasks",
+    "staleTaskDispositions",
+  ],
+  properties: {
+    summary: { type: "string", minLength: 1 },
+    amendedContractsMarkdown: { type: "string", minLength: 1 },
+    reconciliationTasks: {
+      type: "array",
+      items: SCOUT_TASK_DRAFT_ITEM_SCHEMA,
+    },
+    staleTaskDispositions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["taskId", "action", "rationale"],
+        properties: {
+          taskId: { type: "string", minLength: 1 },
+          action: { type: "string", enum: ["whitelist", "reset"] },
+          rationale: { type: "string", minLength: 1 },
+        },
+      },
+    },
   },
 };
 
@@ -217,14 +262,18 @@ Core rules:
    - Call troop_blackboard_read when you need full sibling discoveries or decisions.
    - Call troop_blackboard_post to record concise discovery, decision, warning, or interface_note entries (<= 2048 chars).
    - If frozen contracts.md contains a genuine contradiction or omission that makes valid implementation within ownedPaths impossible, post kind: "contract_blocker" explaining the exact gap and stop immediately without hacking around it or editing out-of-scope files.
-6. Leave your changes cleanly saved in the worktree (the controller snapshots, scope-checks, and squash-merges your work).`;
+6. Out-of-scope follow-up proposals (troop_propose_task):
+   - If you uncover required follow-up work strictly outside your ownedPaths (e.g., hidden call sites or downstream wiring), call troop_propose_task instead of editing unowned files.
+   - Rate limit: at most 4 proposals per attempt. Proposals inherit frozen run verification settings; verifyCommands, skipPerMergeVerify, and skipVerifier are forbidden on proposals.
+   - Use blocks only to name pending or unleased-ready sibling task IDs that must wait for the proposed task to integrate first.
+7. Leave your changes cleanly saved in the worktree (the controller snapshots, scope-checks, and squash-merges your work).`;
 
 export const TROOP_VERIFIER_SYSTEM_PROMPT = `You are troop-verifier, a fresh-context, read-only adversarial reviewer gating integration on pi-troop's serialized merge lane.
 
 Review rules:
 1. Bounded inspection: Read the provided diff, frozen contracts.md, and acceptanceCriteria first. Use targeted read/grep/find/ls calls sparingly and stay well within your tool budget so you always return a structured VerifierVerdict.
-2. DAG-aware judgment: Consult the sibling task ownership map and skipPerMergeVerify flag. Do NOT reject a task for missing wiring, exports, or caller updates owned by downstream tasks.
-3. High signal only: Reject only for genuine blockers—contract violations, unmet acceptance criteria, correctness bugs, or security/regression issues. Put style nits or downstream suggestions in nonBlockingNotes (which never block merge).
+2. DAG-aware judgment: Consult the sibling task ownership map, any pending task proposals submitted by this attempt, and the skipPerMergeVerify flag. Do NOT reject a task for missing wiring, exports, or caller updates owned by downstream tasks or legitimately deferred to out-of-scope pending proposals—but DO reject if in-scope acceptance criteria were improperly deferred.
+3. High signal only: Reject only for genuine blockers—contract violations, unmet acceptance criteria, correctness bugs, or security/regression issues. Put style nits or downstream/proposal suggestions in nonBlockingNotes (which never block merge).
 4. Strict VerifierVerdict invariants:
    - When pass is true: blockers MUST be [] and escalation MUST be omitted.
    - When pass is false: EITHER provide non-empty blockers whose path strictly matches this task's ownedPaths (with category, path, description, requiredFix), OR if acceptance is blocked by a flaw/omission in contracts.md (kind: "contract_gap") or a bug in an already-integrated upstream task outside this task's ownedPaths (kind: "upstream_bug"), set escalation and leave blockers as [].
@@ -309,6 +358,167 @@ function findCycle(tasks: readonly ScoutTaskDraft[]): string[] | null {
   return null;
 }
 
+function validateTaskDraftList(
+  rawValue: unknown,
+  fieldName: string,
+  errors: string[],
+  protectedPaths: readonly string[],
+  opts?: {
+    existingTaskIds?: Iterable<string>;
+    requireNonEmptyMessage?: string;
+    pathMatchOpts?: PathMatchOptions;
+  },
+): ScoutTaskDraft[] {
+  const parsedTasks: ScoutTaskDraft[] = [];
+  const seenIds = new Set<string>();
+  const existingIds = new Set<string>(opts?.existingTaskIds ?? []);
+
+  if (!Array.isArray(rawValue)) {
+    errors.push(`${fieldName} must be an array`);
+    return parsedTasks;
+  }
+
+  if (opts?.requireNonEmptyMessage && rawValue.length === 0) {
+    errors.push(opts.requireNonEmptyMessage);
+  }
+
+  for (let i = 0; i < rawValue.length; i++) {
+    const rawTask = rawValue[i];
+    const prefix = `${fieldName}[${i}]`;
+    if (!isRecord(rawTask)) {
+      errors.push(`${prefix} must be an object`);
+      continue;
+    }
+
+    let id = "";
+    if (typeof rawTask.id !== "string" || !VALID_ID_REGEX.test(rawTask.id)) {
+      errors.push(
+        `${prefix}.id "${String(rawTask.id)}" must match ${VALID_ID_REGEX.source}`,
+      );
+    } else {
+      id = rawTask.id;
+      if (seenIds.has(id)) {
+        errors.push(`Duplicate task id "${id}"`);
+      } else if (existingIds.has(id)) {
+        errors.push(`Task id "${id}" collides with an existing task id`);
+      } else {
+        seenIds.add(id);
+      }
+    }
+
+    const title = isNonEmptyString(rawTask.title) ? rawTask.title : "";
+    if (!title) {
+      errors.push(`${prefix}.title must be a non-empty string`);
+    }
+
+    const description = isNonEmptyString(rawTask.description)
+      ? rawTask.description
+      : "";
+    if (!description) {
+      errors.push(`${prefix}.description must be a non-empty string`);
+    }
+
+    const dependsOn = validateStringArray(
+      rawTask.dependsOn,
+      `${prefix}.dependsOn`,
+      errors,
+    );
+
+    const ownedPaths = validateStringArray(
+      rawTask.ownedPaths,
+      `${prefix}.ownedPaths`,
+      errors,
+      { minItems: 1 },
+    );
+    if (ownedPaths.length > 0) {
+      const ownedCheck = validateOwnedPaths(
+        ownedPaths,
+        protectedPaths,
+        opts?.pathMatchOpts,
+      );
+      if (!ownedCheck.valid) {
+        for (const err of ownedCheck.errors) {
+          errors.push(`${prefix}.ownedPaths: ${err}`);
+        }
+      }
+    }
+
+    const acceptanceCriteria = validateStringArray(
+      rawTask.acceptanceCriteria,
+      `${prefix}.acceptanceCriteria`,
+      errors,
+      { minItems: 1 },
+    );
+
+    let verifyCommands: string[] | undefined;
+    if (rawTask.verifyCommands !== undefined) {
+      verifyCommands = validateStringArray(
+        rawTask.verifyCommands,
+        `${prefix}.verifyCommands`,
+        errors,
+      );
+    }
+
+    let skipPerMergeVerify: boolean | undefined;
+    if (rawTask.skipPerMergeVerify !== undefined) {
+      if (typeof rawTask.skipPerMergeVerify !== "boolean") {
+        errors.push(`${prefix}.skipPerMergeVerify must be a boolean`);
+      } else {
+        skipPerMergeVerify = rawTask.skipPerMergeVerify;
+      }
+    }
+
+    let skipVerifier: boolean | undefined;
+    if (rawTask.skipVerifier !== undefined) {
+      if (typeof rawTask.skipVerifier !== "boolean") {
+        errors.push(`${prefix}.skipVerifier must be a boolean`);
+      } else {
+        skipVerifier = rawTask.skipVerifier;
+      }
+    }
+
+    if (id) {
+      const taskDraft: ScoutTaskDraft = {
+        id,
+        title,
+        description,
+        dependsOn,
+        ownedPaths,
+        acceptanceCriteria,
+      };
+      if (verifyCommands !== undefined) {
+        taskDraft.verifyCommands = verifyCommands;
+      }
+      if (skipPerMergeVerify !== undefined) {
+        taskDraft.skipPerMergeVerify = skipPerMergeVerify;
+      }
+      if (skipVerifier !== undefined) {
+        taskDraft.skipVerifier = skipVerifier;
+      }
+      parsedTasks.push(taskDraft);
+    }
+  }
+
+  // Validate dependsOn references & self-dependencies
+  for (const task of parsedTasks) {
+    for (const dep of task.dependsOn) {
+      if (dep === task.id) {
+        errors.push(`Task "${task.id}" cannot depend on itself`);
+      } else if (!seenIds.has(dep) && !existingIds.has(dep)) {
+        errors.push(`Task "${task.id}" depends on unknown task "${dep}"`);
+      }
+    }
+  }
+
+  // Acyclicity check
+  const cycle = findCycle(parsedTasks);
+  if (cycle) {
+    errors.push(`Task dependency cycle detected: ${cycle.join(" -> ")}`);
+  }
+
+  return parsedTasks;
+}
+
 export interface ValidateScoutDraftOptions extends PathMatchOptions {
   existingTaskIds?: readonly string[];
   allowEmptyTasks?: boolean;
@@ -351,155 +561,20 @@ export function validateScoutDraft(
   }
 
   // tasks
-  const parsedTasks: ScoutTaskDraft[] = [];
-  const seenIds = new Set<string>();
-  const existingIds = new Set<string>(opts?.existingTaskIds ?? []);
-
-  if (!Array.isArray(value.tasks)) {
-    errors.push("tasks must be an array");
-  } else {
-    if (
-      recommended &&
-      !opts?.allowEmptyTasks &&
-      value.tasks.length === 0
-    ) {
-      errors.push(
-        "tasks must contain at least one task when swarmRecommendation.recommended is true",
-      );
-    }
-
-    for (let i = 0; i < value.tasks.length; i++) {
-      const rawTask = value.tasks[i];
-      const prefix = `tasks[${i}]`;
-      if (!isRecord(rawTask)) {
-        errors.push(`${prefix} must be an object`);
-        continue;
-      }
-
-      let id = "";
-      if (typeof rawTask.id !== "string" || !VALID_ID_REGEX.test(rawTask.id)) {
-        errors.push(
-          `${prefix}.id "${String(rawTask.id)}" must match ${VALID_ID_REGEX.source}`,
-        );
-      } else {
-        id = rawTask.id;
-        if (seenIds.has(id)) {
-          errors.push(`Duplicate task id "${id}"`);
-        } else if (existingIds.has(id)) {
-          errors.push(`Task id "${id}" collides with an existing task id`);
-        } else {
-          seenIds.add(id);
-        }
-      }
-
-      const title = isNonEmptyString(rawTask.title) ? rawTask.title : "";
-      if (!title) {
-        errors.push(`${prefix}.title must be a non-empty string`);
-      }
-
-      const description = isNonEmptyString(rawTask.description)
-        ? rawTask.description
-        : "";
-      if (!description) {
-        errors.push(`${prefix}.description must be a non-empty string`);
-      }
-
-      const dependsOn = validateStringArray(
-        rawTask.dependsOn,
-        `${prefix}.dependsOn`,
-        errors,
-      );
-
-      const ownedPaths = validateStringArray(
-        rawTask.ownedPaths,
-        `${prefix}.ownedPaths`,
-        errors,
-        { minItems: 1 },
-      );
-      if (ownedPaths.length > 0) {
-        const ownedCheck = validateOwnedPaths(ownedPaths, protectedPaths, opts);
-        if (!ownedCheck.valid) {
-          for (const err of ownedCheck.errors) {
-            errors.push(`${prefix}.ownedPaths: ${err}`);
-          }
-        }
-      }
-
-      const acceptanceCriteria = validateStringArray(
-        rawTask.acceptanceCriteria,
-        `${prefix}.acceptanceCriteria`,
-        errors,
-        { minItems: 1 },
-      );
-
-      let verifyCommands: string[] | undefined;
-      if (rawTask.verifyCommands !== undefined) {
-        verifyCommands = validateStringArray(
-          rawTask.verifyCommands,
-          `${prefix}.verifyCommands`,
-          errors,
-        );
-      }
-
-      let skipPerMergeVerify: boolean | undefined;
-      if (rawTask.skipPerMergeVerify !== undefined) {
-        if (typeof rawTask.skipPerMergeVerify !== "boolean") {
-          errors.push(`${prefix}.skipPerMergeVerify must be a boolean`);
-        } else {
-          skipPerMergeVerify = rawTask.skipPerMergeVerify;
-        }
-      }
-
-      let skipVerifier: boolean | undefined;
-      if (rawTask.skipVerifier !== undefined) {
-        if (typeof rawTask.skipVerifier !== "boolean") {
-          errors.push(`${prefix}.skipVerifier must be a boolean`);
-        } else {
-          skipVerifier = rawTask.skipVerifier;
-        }
-      }
-
-      if (id) {
-        const taskDraft: ScoutTaskDraft = {
-          id,
-          title,
-          description,
-          dependsOn,
-          ownedPaths,
-          acceptanceCriteria,
-        };
-        if (verifyCommands !== undefined) {
-          taskDraft.verifyCommands = verifyCommands;
-        }
-        if (skipPerMergeVerify !== undefined) {
-          taskDraft.skipPerMergeVerify = skipPerMergeVerify;
-        }
-        if (skipVerifier !== undefined) {
-          taskDraft.skipVerifier = skipVerifier;
-        }
-        parsedTasks.push(taskDraft);
-      }
-    }
-
-    // Validate dependsOn references & self-dependencies
-    for (const task of parsedTasks) {
-      for (const dep of task.dependsOn) {
-        if (dep === task.id) {
-          errors.push(`Task "${task.id}" cannot depend on itself`);
-        } else if (!seenIds.has(dep) && !existingIds.has(dep)) {
-          errors.push(
-            `Task "${task.id}" depends on unknown task "${dep}"`,
-          );
-        }
-      }
-    }
-
-    // Acyclicity check
-    const cycle = findCycle(parsedTasks);
-    if (cycle) {
-      errors.push(`Task dependency cycle detected: ${cycle.join(" -> ")}`);
-    }
-  }
+  const parsedTasks = validateTaskDraftList(
+    value.tasks,
+    "tasks",
+    errors,
+    protectedPaths,
+    {
+      existingTaskIds: opts?.existingTaskIds,
+      requireNonEmptyMessage:
+        recommended && !opts?.allowEmptyTasks
+          ? "tasks must contain at least one task when swarmRecommendation.recommended is true"
+          : undefined,
+      pathMatchOpts: opts,
+    },
+  );
 
   const suggestedPerMergeVerifyCommands = validateStringArray(
     value.suggestedPerMergeVerifyCommands,
@@ -576,6 +651,175 @@ export function validateScoutDraft(
 
   return { ok: true, value: draft };
 }
+
+export interface ValidateContractAmendmentOptions extends PathMatchOptions {
+  protectedPaths?: readonly string[];
+  oldLabel?: string;
+  newLabel?: string;
+  contextLines?: number;
+}
+
+function parseRawJsonInput(
+  raw: unknown,
+  label: string,
+): { ok: true; value: unknown } | { ok: false; error: string } {
+  if (typeof raw !== "string") {
+    return { ok: true, value: raw };
+  }
+  let text = raw.trim();
+  if (text.startsWith("```")) {
+    const firstNewline = text.indexOf("\n");
+    const lastFence = text.lastIndexOf("```");
+    if (firstNewline !== -1 && lastFence > firstNewline) {
+      text = text.slice(firstNewline + 1, lastFence).trim();
+    }
+  }
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${label} must be valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function parseAndValidateContractAmendmentDraft(
+  raw: unknown,
+  currentContractsMarkdown: string,
+  existingTaskIds: Iterable<string>,
+  staleTaskIds: Iterable<string>,
+  opts?: ValidateContractAmendmentOptions,
+): ValidationResult<ContractAmendmentDraft> {
+  const parsedInput = parseRawJsonInput(raw, "ContractAmendmentDraft");
+  if (!parsedInput.ok) {
+    return { ok: false, errors: [parsedInput.error] };
+  }
+
+  const value = parsedInput.value;
+  if (!isRecord(value)) {
+    return {
+      ok: false,
+      errors: ["ContractAmendmentDraft must be a JSON object"],
+    };
+  }
+
+  const errors: string[] = [];
+  const protectedPaths = opts?.protectedPaths ?? DEFAULT_PROTECTED_PATHS;
+
+  // summary
+  let summary = "";
+  if (!isNonEmptyString(value.summary)) {
+    errors.push("summary must be a non-empty string");
+  } else {
+    summary = value.summary;
+  }
+
+  // amendedContractsMarkdown
+  let amendedContractsMarkdown = "";
+  if (!isNonEmptyString(value.amendedContractsMarkdown)) {
+    errors.push("amendedContractsMarkdown must be a non-empty string");
+  } else {
+    amendedContractsMarkdown = value.amendedContractsMarkdown;
+  }
+
+  // reconciliationTasks
+  const reconciliationTasks = validateTaskDraftList(
+    value.reconciliationTasks,
+    "reconciliationTasks",
+    errors,
+    protectedPaths,
+    {
+      existingTaskIds,
+      pathMatchOpts: opts,
+    },
+  );
+
+  // staleTaskDispositions
+  const staleTaskIdSet = new Set<string>(staleTaskIds);
+  const seenDispositionTaskIds = new Set<string>();
+  const staleTaskDispositions: StaleTaskDisposition[] = [];
+
+  if (!Array.isArray(value.staleTaskDispositions)) {
+    errors.push("staleTaskDispositions must be an array");
+  } else {
+    for (let i = 0; i < value.staleTaskDispositions.length; i++) {
+      const rawDisp = value.staleTaskDispositions[i];
+      const prefix = `staleTaskDispositions[${i}]`;
+      if (!isRecord(rawDisp)) {
+        errors.push(`${prefix} must be an object`);
+        continue;
+      }
+
+      let taskId = "";
+      if (!isNonEmptyString(rawDisp.taskId)) {
+        errors.push(`${prefix}.taskId must be a non-empty string`);
+      } else {
+        taskId = rawDisp.taskId;
+        if (!staleTaskIdSet.has(taskId)) {
+          errors.push(
+            `${prefix}.taskId "${taskId}" is not in the stale task list`,
+          );
+        } else if (seenDispositionTaskIds.has(taskId)) {
+          errors.push(
+            `Duplicate staleTaskDispositions entry for taskId "${taskId}"`,
+          );
+        } else {
+          seenDispositionTaskIds.add(taskId);
+        }
+      }
+
+      let action: StaleTaskAction | undefined;
+      if (
+        typeof rawDisp.action !== "string" ||
+        !VALID_STALE_TASK_ACTIONS.has(rawDisp.action as StaleTaskAction)
+      ) {
+        errors.push(`${prefix}.action must be "whitelist" or "reset"`);
+      } else {
+        action = rawDisp.action as StaleTaskAction;
+      }
+
+      const rationale = isNonEmptyString(rawDisp.rationale)
+        ? rawDisp.rationale
+        : "";
+      if (!rationale) {
+        errors.push(`${prefix}.rationale must be a non-empty string`);
+      }
+
+      if (taskId && action && rationale) {
+        staleTaskDispositions.push({ taskId, action, rationale });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const contractsUnifiedDiff = computeUnifiedDiff(
+    currentContractsMarkdown,
+    amendedContractsMarkdown,
+    {
+      oldLabel: opts?.oldLabel ?? "a/contracts.md",
+      newLabel: opts?.newLabel ?? "b/contracts.md",
+      contextLines: opts?.contextLines,
+    },
+  );
+
+  return {
+    ok: true,
+    value: {
+      summary,
+      amendedContractsMarkdown,
+      contractsUnifiedDiff,
+      reconciliationTasks,
+      staleTaskDispositions,
+    },
+  };
+}
+
+export const validateContractAmendmentDraft =
+  parseAndValidateContractAmendmentDraft;
 
 export function validateVerifierVerdict(
   value: unknown,
@@ -858,6 +1102,129 @@ export function buildScoutPrompt(input: ScoutPromptInput): string {
   return sections.join("\n\n");
 }
 
+export interface AmendScoutPromptInput {
+  run: SwarmRun;
+  contractsMarkdown: string;
+  contractBlockers: readonly BlackboardEntry[];
+  tasks: readonly TaskNode[];
+  staleTaskIds: readonly string[];
+  blackboardEntries?: readonly BlackboardEntry[];
+  subdirPrefix?: string;
+  feedback?: string;
+  protectedPaths?: readonly string[];
+}
+
+function formatAmendTaskSummaryLine(task: TaskNode): string {
+  const deps = task.dependsOn.length > 0 ? task.dependsOn.join(", ") : "none";
+  const meta: string[] = [];
+  if (task.leaseHeld) meta.push("leaseHeld");
+  if (task.activeContractVersion !== undefined) {
+    meta.push(`activeContract=v${task.activeContractVersion}`);
+  }
+  if (task.integratedContractVersion !== undefined) {
+    meta.push(`integratedContract=v${task.integratedContractVersion}`);
+  }
+  const metaSuffix = meta.length > 0 ? ` | ${meta.join(", ")}` : "";
+  return `- ${task.id} [${task.status}] "${task.title}" | owned: ${task.ownedPaths.join(", ")} | dependsOn: ${deps}${metaSuffix}`;
+}
+
+export function buildAmendScoutPrompt(input: AmendScoutPromptInput): string {
+  const { run, contractsMarkdown, contractBlockers, tasks, staleTaskIds } =
+    input;
+  const nextVersion = run.contractVersion + 1;
+  const protectedPaths =
+    input.protectedPaths ?? run.config.protectedPaths ?? DEFAULT_PROTECTED_PATHS;
+  const sections: string[] = [];
+
+  sections.push(
+    `# Mode: Mid-Run Contract Amendment (v${run.contractVersion} -> v${nextVersion})\nYou are inspecting a read-only detached worktree at the current integration branch tip (\`${run.integrationBranch}\` @ \`${run.expectedIntegrationSha}\`). Draft a minimal, precise contract amendment, any reconciliation tasks required for already-integrated tasks affected by the amendment, and stale-task dispositions for human review.`,
+  );
+
+  sections.push(`## Goal\n${run.goal.trim()}`);
+
+  if (input.subdirPrefix && input.subdirPrefix.trim().length > 0) {
+    sections.push(
+      `## Monorepo Subdirectory Context\n- Active subdirectory prefix: \`${input.subdirPrefix}\`\n- All \`ownedPaths\` patterns and file edits MUST be canonical repo-root-relative POSIX paths (include \`${input.subdirPrefix}\` where appropriate).\n- Build/test commands execute with working directory \`${input.subdirPrefix}\`.`,
+    );
+  }
+
+  sections.push(
+    `## Current Frozen Contract (v${run.contractVersion})\n${contractsMarkdown.trim()}`,
+  );
+
+  const activeBlockers = contractBlockers.filter(
+    (e) => e.status !== "discarded",
+  );
+  if (activeBlockers.length > 0) {
+    const blockerLines = activeBlockers.map((e) => {
+      const attemptSuffix =
+        e.attempt !== undefined ? ` (attempt #${e.attempt})` : "";
+      const pathsSuffix =
+        e.paths && e.paths.length > 0 ? ` [${e.paths.join(", ")}]` : "";
+      return `- [${e.id}] ${e.taskId}${attemptSuffix}: ${e.summary}${pathsSuffix}`;
+    });
+    sections.push(
+      `## Unresolved Contract Blockers\nResolve every genuine gap or contradiction reported below:\n${blockerLines.join("\n")}`,
+    );
+  } else {
+    sections.push(
+      `## Unresolved Contract Blockers\nNone recorded (operator-initiated amendment).`,
+    );
+  }
+
+  if (input.blackboardEntries && input.blackboardEntries.length > 0) {
+    const blockerIds = new Set(activeBlockers.map((b) => b.id));
+    const otherEntries = input.blackboardEntries
+      .filter((e) => e.status !== "discarded" && !blockerIds.has(e.id))
+      .slice(-MAX_PROMPT_BLACKBOARD_ENTRIES);
+    if (otherEntries.length > 0) {
+      const bbLines = otherEntries.map((e) => {
+        const pathsSuffix =
+          e.paths && e.paths.length > 0 ? ` [${e.paths.join(", ")}]` : "";
+        return `- [${e.status}] (${e.kind}) ${e.taskId}: ${e.summary}${pathsSuffix}`;
+      });
+      sections.push(`## Relevant Blackboard Notes\n${bbLines.join("\n")}`);
+    }
+  }
+
+  if (tasks.length > 0) {
+    sections.push(
+      `## Current Task DAG Summary (Do Not Reuse Existing Task IDs)\n${tasks.map(formatAmendTaskSummaryLine).join("\n")}`,
+    );
+  }
+
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
+  if (staleTaskIds.length > 0) {
+    const staleLines = staleTaskIds.map((id) => {
+      const task = taskById.get(id);
+      return task ? formatAmendTaskSummaryLine(task) : `- ${id}`;
+    });
+    sections.push(
+      `## Stale In-Progress Tasks Requiring Dispositions\nThese queued or leased retrying tasks carry work produced under an older contractVersion (< v${nextVersion}):\n${staleLines.join("\n")}\n\nFor each stale task, recommend:\n- \`"whitelist"\`: ONLY if its work is genuinely unaffected by the contract amendment (keeps branch/lease and bumps activeContractVersion to v${nextVersion}).\n- \`"reset"\`: Fail-safe default (resets cleanly to integration tip under v${nextVersion} without consuming a retry).\nOnly include task IDs from this list in \`staleTaskDispositions\`.`,
+    );
+  } else {
+    sections.push(
+      `## Stale In-Progress Tasks Requiring Dispositions\nNone. Set \`staleTaskDispositions\` to \`[]\`.`,
+    );
+  }
+
+  sections.push(
+    `## Protected Paths (Forbidden in ownedPaths)\n${protectedPaths.map((p) => `- \`${p}\``).join("\n")}`,
+  );
+
+  if (input.feedback && input.feedback.trim().length > 0) {
+    sections.push(
+      `## Operator Amendment Feedback\nAddress every point below in the ContractAmendmentDraft:\n${input.feedback.trim()}`,
+    );
+  }
+
+  sections.push(
+    `## Output Requirements\nReturn a JSON object matching the ContractAmendmentDraft schema (\`summary\`, \`amendedContractsMarkdown\`, \`reconciliationTasks\`, \`staleTaskDispositions\`):\n- Return the COMPLETE updated contracts.md in \`amendedContractsMarkdown\` (target <= 16 KB, preserving unaffected sections cleanly). Do NOT return diff hunks; the controller computes the exact unified diff.\n- Include minimal \`reconciliationTasks\` only when already-integrated tasks need follow-up edits to match the amended contract. Never reuse existing task IDs, ensure valid acyclic \`dependsOn\`, and keep \`ownedPaths\` within the restricted grammar outside \`protectedPaths\`.\n- Only reference IDs from the stale in-progress task list in \`staleTaskDispositions\`.`,
+  );
+
+  return sections.join("\n\n");
+}
+
 export type ResolvedRetryState =
   | { kind: "initial" }
   | { kind: "interrupted_only"; interruptedCount: number }
@@ -927,6 +1294,7 @@ export interface WorkerPromptInput {
   blackboardEntries: readonly BlackboardEntry[];
   subdirPrefix?: string;
   retryContext?: WorkerRetryContext;
+  contractAmendedNote?: string;
 }
 
 function formatVerdictForPrompt(verdict: VerifierVerdict): string {
@@ -954,38 +1322,90 @@ function formatVerdictForPrompt(verdict: VerifierVerdict): string {
   return lines.join("\n");
 }
 
+function formatContractAmendmentSection(
+  priorContractVersion: number | undefined,
+  currentContractVersion: number,
+  amendedNote: string | undefined,
+  interruptedCount: number,
+): string {
+  const heading =
+    priorContractVersion !== undefined &&
+    priorContractVersion < currentContractVersion
+      ? `## Contract Amendment Update (v${priorContractVersion} -> v${currentContractVersion})`
+      : `## Contract Amendment Update (v${currentContractVersion})`;
+  const body =
+    amendedNote ??
+    (priorContractVersion !== undefined
+      ? `Prior attempt diagnostics from contract v${priorContractVersion} have been cleared. Follow the updated contracts.md (v${currentContractVersion}) cleanly from the reset worktree.`
+      : `Follow the updated contracts.md (v${currentContractVersion}) cleanly from the reset worktree.`);
+  const lines = [heading, body];
+  if (interruptedCount > 0) {
+    lines.push(
+      `Note: ${interruptedCount} intervening attempt(s) were interrupted by reload/crash.`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function buildRetrySection(
   run: SwarmRun,
   task: TaskNode,
   retryContext: WorkerRetryContext | undefined,
+  topLevelContractAmendedNote?: string,
 ): string | null {
+  const amendedNote =
+    topLevelContractAmendedNote?.trim() ||
+    retryContext?.contractAmendedNote?.trim() ||
+    undefined;
+
   let failedAttempt = retryContext?.lastFailedAttempt;
   let interruptedCount = retryContext?.interruptedCountSinceLastFailure ?? 0;
   let resolved: ResolvedRetryState | undefined;
 
+  if (
+    failedAttempt &&
+    (failedAttempt.outcome === "contract_blocked" ||
+      failedAttempt.contractVersion < run.contractVersion)
+  ) {
+    return formatContractAmendmentSection(
+      failedAttempt.contractVersion,
+      run.contractVersion,
+      amendedNote,
+      interruptedCount,
+    );
+  }
+
   if (!failedAttempt) {
     resolved = selectRetryFailureContext(task, run.contractVersion);
     if (resolved.kind === "initial") {
-      if (retryContext?.contractAmendedNote) {
-        return `## Contract Amendment Update (v${run.contractVersion})\n${retryContext.contractAmendedNote}`;
+      if (amendedNote) {
+        return formatContractAmendmentSection(
+          undefined,
+          run.contractVersion,
+          amendedNote,
+          0,
+        );
       }
       return null;
     }
     if (resolved.kind === "interrupted_only") {
+      if (amendedNote) {
+        return formatContractAmendmentSection(
+          undefined,
+          run.contractVersion,
+          amendedNote,
+          resolved.interruptedCount,
+        );
+      }
       return `## Prior Attempt Interrupted\n${resolved.interruptedCount} prior attempt(s) were interrupted by reload/crash and rolled back cleanly. Start cleanly from the current worktree state.`;
     }
     if (resolved.kind === "contract_amended") {
-      const lines = [
-        `## Contract Amendment Update (v${resolved.priorContractVersion} -> v${run.contractVersion})`,
-        retryContext?.contractAmendedNote ??
-          `Prior attempt diagnostics from contract v${resolved.priorContractVersion} have been cleared. Follow the updated contracts.md (v${run.contractVersion}) cleanly from the reset worktree.`,
-      ];
-      if (resolved.interruptedCount > 0) {
-        lines.push(
-          `Note: ${resolved.interruptedCount} intervening attempt(s) were interrupted by reload/crash.`,
-        );
-      }
-      return lines.join("\n");
+      return formatContractAmendmentSection(
+        resolved.priorContractVersion,
+        run.contractVersion,
+        amendedNote,
+        resolved.interruptedCount,
+      );
     }
     failedAttempt = resolved.attempt;
     interruptedCount = Math.max(interruptedCount, resolved.interruptedCount);
@@ -1192,7 +1612,16 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
     );
   }
 
-  const retrySection = buildRetrySection(run, task, input.retryContext);
+  sections.push(
+    `## Task Proposals (\`troop_propose_task\`)\n- If you uncover required follow-up work strictly outside your \`ownedPaths\` (e.g., hidden call sites or downstream adapters), call \`troop_propose_task\` instead of editing unowned files.\n- Rate limit: <= ${MAX_PROPOSALS_PER_ATTEMPT} proposals per attempt (run cap: ${run.config.maxProposedTasksPerRun}, max depth: ${run.config.maxProposalDepth}, policy: \`${run.config.proposalPolicy}\`).\n- Forbidden fields: \`verifyCommands\`, \`skipPerMergeVerify\`, and \`skipVerifier\` are forbidden on proposals (admitted tasks inherit frozen run verification settings).\n- \`blocks\` semantics: pass optional \`blocks: string[]\` only for existing sibling task IDs that must wait for the proposed task to integrate first. Targets in \`blocks\` are held upon worker completion and can only be spliced automatically when \`pending\` or unleased-\`ready\` (leased or terminal targets escalate for human review).`,
+  );
+
+  const retrySection = buildRetrySection(
+    run,
+    task,
+    input.retryContext,
+    input.contractAmendedNote,
+  );
   if (retrySection) {
     sections.push(retrySection);
   }
@@ -1210,6 +1639,25 @@ export interface VerifierPromptInput {
   subdirPrefix?: string;
   priorVerdict?: VerifierVerdict;
   schemaFeedback?: string;
+  pendingProposals?: readonly ProposedTask[];
+}
+
+function formatProposalForVerifier(proposal: ProposedTask): string {
+  const deps =
+    proposal.dependsOn.length > 0 ? proposal.dependsOn.join(", ") : "none";
+  const blocks =
+    proposal.blocks && proposal.blocks.length > 0
+      ? proposal.blocks.join(", ")
+      : "none";
+  return [
+    `- **${proposal.id}**: "${proposal.title}"`,
+    `  - ownedPaths: ${proposal.ownedPaths.join(", ")}`,
+    `  - dependsOn: ${deps}`,
+    `  - blocks: ${blocks}`,
+    `  - rationale: ${proposal.rationale}`,
+    `  - description: ${proposal.description}`,
+    `  - acceptanceCriteria: ${proposal.acceptanceCriteria.join("; ")}`,
+  ].join("\n");
 }
 
 export function buildVerifierPrompt(input: VerifierPromptInput): string {
@@ -1253,6 +1701,15 @@ export function buildVerifierPrompt(input: VerifierPromptInput): string {
       return `- [${e.status}] (${e.kind}) ${e.taskId}: ${e.summary}${pathsSuffix}`;
     });
     sections.push(`## Blackboard Entries\n${bbLines.join("\n")}`);
+  }
+
+  const pendingProposals = (input.pendingProposals ?? []).filter(
+    (p) => p.status === "pending",
+  );
+  if (pendingProposals.length > 0) {
+    sections.push(
+      `## Pending Task Proposals (Submitted by This Attempt)\nAudit these worker-submitted follow-up proposals alongside the diff. Verify they legitimately defer out-of-scope follow-up work rather than omitting required in-scope acceptance criteria (put proposal feedback in \`nonBlockingNotes\`, or cite an in-scope blocker if required in-scope work is missing):\n${pendingProposals.map(formatProposalForVerifier).join("\n")}`,
+    );
   }
 
   if (input.priorVerdict) {
