@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/shettyh/pi-troop/compare/v0.3.0...v0.4.0) (2026-12-11)
+
+
+### Features
+
+* add one-command /troop "&lt;goal&gt;" default with auto-apply and streamline docs ([97b778c](https://github.com/shettyh/pi-troop/commit/97b778cb04cd9a7c2238cb2fdb1cdf37bc6f6de2))
+
 ## [0.3.0](https://github.com/shettyh/pi-troop/compare/v0.2.0...v0.3.0) (2026-12-11)
 
 
