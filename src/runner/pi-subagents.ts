@@ -1,16 +1,16 @@
 import { fileURLToPath } from "node:url";
 import {
-  HIVE_SCOUT_SYSTEM_PROMPT,
-  HIVE_VERIFIER_SYSTEM_PROMPT,
-  HIVE_WORKER_SYSTEM_PROMPT,
+  TROOP_SCOUT_SYSTEM_PROMPT,
+  TROOP_VERIFIER_SYSTEM_PROMPT,
+  TROOP_WORKER_SYSTEM_PROMPT,
 } from "../prompts.ts";
 import type {
-  HiveRole,
   RunUsage,
   RunnerAdapter,
   RunnerEvent,
   RunnerStatusSnapshot,
   SpawnRequest,
+  TroopRole,
 } from "../types.ts";
 
 export const SUBAGENT_DELEGATION_REQUEST_EVENT =
@@ -90,7 +90,7 @@ export interface RuntimeAgentDefinition {
 
 export interface RuntimeAgentRegisterPayload {
   version: 1;
-  name: HiveRole;
+  name: TroopRole;
   definition: RuntimeAgentDefinition;
   result?:
     | { ok: true; registration: { dispose(): void } }
@@ -103,27 +103,27 @@ export interface RuntimeRolesRegistrationResult {
   error?: Error;
 }
 
-export interface RegisterHiveRuntimeRolesOptions {
+export interface RegisterTroopRuntimeRolesOptions {
   workerToolsExtensionPath?: string;
 }
 
-export function resolveHiveWorkerToolsPath(): string {
+export function resolveTroopWorkerToolsPath(): string {
   return fileURLToPath(
-    new URL("../../extensions/hive-worker-tools.ts", import.meta.url),
+    new URL("../../extensions/troop-worker-tools.ts", import.meta.url),
   );
 }
 
-export function buildHiveRuntimeRoleDefinitions(
-  options?: RegisterHiveRuntimeRolesOptions,
-): Record<HiveRole, RuntimeAgentDefinition> {
+export function buildTroopRuntimeRoleDefinitions(
+  options?: RegisterTroopRuntimeRolesOptions,
+): Record<TroopRole, RuntimeAgentDefinition> {
   const workerToolsPath =
-    options?.workerToolsExtensionPath ?? resolveHiveWorkerToolsPath();
+    options?.workerToolsExtensionPath ?? resolveTroopWorkerToolsPath();
 
   return {
-    "hive-scout": {
+    "troop-scout": {
       description:
-        "Read-only pi-hive codebase scout that drafts frozen contracts and task DAGs",
-      systemPrompt: HIVE_SCOUT_SYSTEM_PROMPT,
+        "Read-only pi-troop codebase scout that drafts frozen contracts and task DAGs",
+      systemPrompt: TROOP_SCOUT_SYSTEM_PROMPT,
       tools: ["read", "grep", "find", "ls"],
       subagentOnlyExtensions: [],
       allowNestedSubagents: false,
@@ -135,10 +135,10 @@ export function buildHiveRuntimeRoleDefinitions(
       inheritGlobalContext: false,
       inheritSkills: false,
     },
-    "hive-verifier": {
+    "troop-verifier": {
       description:
-        "Fresh-context read-only pi-hive adversarial code verifier on the merge lane",
-      systemPrompt: HIVE_VERIFIER_SYSTEM_PROMPT,
+        "Fresh-context read-only pi-troop adversarial code verifier on the merge lane",
+      systemPrompt: TROOP_VERIFIER_SYSTEM_PROMPT,
       tools: ["read", "grep", "find", "ls"],
       subagentOnlyExtensions: [],
       allowNestedSubagents: false,
@@ -150,11 +150,11 @@ export function buildHiveRuntimeRoleDefinitions(
       inheritGlobalContext: false,
       inheritSkills: false,
     },
-    "hive-worker": {
+    "troop-worker": {
       description:
-        "Scoped pi-hive implementation worker executing a single DAG task in an isolated worktree",
-      systemPrompt: HIVE_WORKER_SYSTEM_PROMPT,
-      // Phase 1 MVP omits "hive_propose_task" because proposals are Phase 2 (M3b)
+        "Scoped pi-troop implementation worker executing a single DAG task in an isolated worktree",
+      systemPrompt: TROOP_WORKER_SYSTEM_PROMPT,
+      // Phase 1 MVP omits "troop_propose_task" because proposals are Phase 2 (M3b)
       // and pi-subagents fails closed if a listed tool is not registered.
       tools: [
         "read",
@@ -164,8 +164,8 @@ export function buildHiveRuntimeRoleDefinitions(
         "grep",
         "find",
         "ls",
-        "hive_blackboard_read",
-        "hive_blackboard_post",
+        "troop_blackboard_read",
+        "troop_blackboard_post",
       ],
       subagentOnlyExtensions: [workerToolsPath],
       allowNestedSubagents: false,
@@ -180,11 +180,11 @@ export function buildHiveRuntimeRoleDefinitions(
   };
 }
 
-export function registerHiveRuntimeRoles(
+export function registerTroopRuntimeRoles(
   pi: PiLike,
-  options?: RegisterHiveRuntimeRolesOptions,
+  options?: RegisterTroopRuntimeRolesOptions,
 ): RuntimeRolesRegistrationResult {
-  const defs = buildHiveRuntimeRoleDefinitions(options);
+  const defs = buildTroopRuntimeRoleDefinitions(options);
   const disposers: Array<() => void> = [];
   let disposed = false;
 
@@ -201,10 +201,10 @@ export function registerHiveRuntimeRoles(
     }
   };
 
-  const roles: readonly HiveRole[] = [
-    "hive-scout",
-    "hive-verifier",
-    "hive-worker",
+  const roles: readonly TroopRole[] = [
+    "troop-scout",
+    "troop-verifier",
+    "troop-worker",
   ];
 
   for (const name of roles) {
@@ -343,10 +343,10 @@ export class FleetRunsPublisher {
   readonly source: string;
   private readonly ownedIds = new Set<string>();
 
-  constructor(sessionId: string, source = "pi-hive") {
+  constructor(sessionId: string, source = "pi-troop") {
     this.sessionId = sanitizeIdentity(sessionId, MAX_EXTERNAL_SESSION_ID_LEN);
     this.source =
-      sanitizeSingleLineText(source, MAX_EXTERNAL_TEXT_LEN) || "pi-hive";
+      sanitizeSingleLineText(source, MAX_EXTERNAL_TEXT_LEN) || "pi-troop";
   }
 
   register(
@@ -740,7 +740,7 @@ interface ActiveDelegationEntry {
   requestId: string;
   ownerRunId: string;
   nodeId: string;
-  agent: HiveRole;
+  agent: TroopRole;
   label: string;
   state: RunnerStatusSnapshot["state"];
   usage?: RunUsage;

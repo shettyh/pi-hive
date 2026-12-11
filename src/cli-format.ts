@@ -7,7 +7,7 @@ import type {
 } from "./types.ts";
 import type { ApplyIntegrationMode } from "./worktree.ts";
 
-export interface HiveStatusSnapshotLike {
+export interface TroopStatusSnapshotLike {
   run: SwarmRun;
   tasks: TaskNode[];
   blackboardCount: number;
@@ -22,88 +22,88 @@ export interface SubcommandSpec {
   description: string;
 }
 
-export const HIVE_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
+export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "plan",
     usage:
-      "/hive plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]",
+      "/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]",
     description: "Scout repo, review/edit contracts, and start swarm on approval",
   },
   {
     name: "run",
     usage:
-      "/hive run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]",
+      "/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]",
     description: "Scout, review/freeze contracts, and run swarm to completion",
   },
   {
     name: "status",
-    usage: "/hive status",
+    usage: "/troop status",
     description: "Show current swarm run status, tasks, and budget",
   },
   {
     name: "diff",
-    usage: "/hive diff [taskId]",
+    usage: "/troop diff [taskId]",
     description: "Show diff for the integration branch or a specific task",
   },
   {
     name: "apply",
-    usage: "/hive apply [ff|merge|cherry-pick|branch] [branchName]",
+    usage: "/troop apply [ff|merge|cherry-pick|branch] [branchName]",
     description: "Land a completed run's integration branch",
   },
   {
     name: "pause",
-    usage: "/hive pause [--stop-active]",
+    usage: "/troop pause [--stop-active]",
     description: "Pause dispatching (drains active workers unless --stop-active)",
   },
   {
     name: "resume",
-    usage: "/hive resume [--max-budget <usd>] [--max-spawns <n>]",
+    usage: "/troop resume [--max-budget <usd>] [--max-spawns <n>]",
     description: "Resume a paused swarm run (optionally raising budget/spawn caps)",
   },
   {
     name: "retry",
-    usage: "/hive retry <taskId>",
+    usage: "/troop retry <taskId>",
     description: "Reset retry budget and re-queue a failed or paused task",
   },
   {
     name: "skip",
-    usage: "/hive skip <taskId> [--unblock-dependents]",
+    usage: "/troop skip <taskId> [--unblock-dependents]",
     description: "Skip a task (blocks dependents unless --unblock-dependents)",
   },
   {
     name: "add-task",
     usage:
-      '/hive add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]',
+      '/troop add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]',
     description: "Inject a new task into the active run's DAG",
   },
   {
     name: "diagnose",
-    usage: "/hive diagnose",
+    usage: "/troop diagnose",
     description: "Run read-only scout diagnosis on final_verify_failed or verifier_escalation",
   },
   {
     name: "fail",
-    usage: "/hive fail [reason]",
+    usage: "/troop fail [reason]",
     description: "Mark a paused run as failed",
   },
   {
     name: "abort",
-    usage: "/hive abort",
+    usage: "/troop abort",
     description: "Abort the active swarm run",
   },
   {
     name: "clean",
-    usage: "/hive clean [--delete-branches]",
+    usage: "/troop clean [--delete-branches]",
     description: "Clean up worktrees and temporary refs for the run",
   },
   {
     name: "help",
-    usage: "/hive help",
-    description: "Show /hive command help",
+    usage: "/troop help",
+    description: "Show /troop command help",
   },
 ]);
 
-export type HiveCommand =
+export type TroopCommand =
   | { kind: "help" }
   | {
       kind: "plan";
@@ -235,7 +235,7 @@ function splitList(raw: string, delimiter: string): string[] {
 function parsePlanOrRun(
   sub: "plan" | "run",
   rest: readonly string[],
-): HiveCommand {
+): TroopCommand {
   const configOverrides: Partial<RunConfig> = {};
   const goalParts: string[] = [];
   let yes = false;
@@ -259,7 +259,7 @@ function parsePlanOrRun(
     } else if (sub === "run" && (tok === "--yes" || tok === "-y")) {
       yes = true;
     } else if (tok.startsWith("-")) {
-      return { kind: "error", message: `Unknown flag "${tok}" for /hive ${sub}` };
+      return { kind: "error", message: `Unknown flag "${tok}" for /troop ${sub}` };
     } else {
       goalParts.push(tok);
     }
@@ -269,7 +269,7 @@ function parsePlanOrRun(
   if (!goal) {
     return {
       kind: "error",
-      message: `Usage: /hive ${sub} <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]`,
+      message: `Usage: /troop ${sub} <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]`,
     };
   }
 
@@ -286,7 +286,7 @@ const VALID_APPLY_MODES = new Set<ApplyIntegrationMode>([
   "branch",
 ]);
 
-export function parseHiveCommand(args: string): HiveCommand {
+export function parseTroopCommand(args: string): TroopCommand {
   const tokenized = tokenizeArgs(args.trim());
   if (!tokenized.ok) {
     return { kind: "error", message: tokenized.error };
@@ -310,13 +310,13 @@ export function parseHiveCommand(args: string): HiveCommand {
 
     case "status":
       if (rest.length > 0) {
-        return { kind: "error", message: "Usage: /hive status" };
+        return { kind: "error", message: "Usage: /troop status" };
       }
       return { kind: "status" };
 
     case "diff":
       if (rest.length > 1 || (rest[0] && rest[0].startsWith("-"))) {
-        return { kind: "error", message: "Usage: /hive diff [taskId]" };
+        return { kind: "error", message: "Usage: /troop diff [taskId]" };
       }
       return rest[0] ? { kind: "diff", taskId: rest[0] } : { kind: "diff" };
 
@@ -334,7 +334,7 @@ export function parseHiveCommand(args: string): HiveCommand {
       if (rest.length > 2) {
         return {
           kind: "error",
-          message: "Usage: /hive apply [ff|merge|cherry-pick|branch] [branchName]",
+          message: "Usage: /troop apply [ff|merge|cherry-pick|branch] [branchName]",
         };
       }
       return rest[1]
@@ -350,7 +350,7 @@ export function parseHiveCommand(args: string): HiveCommand {
         } else {
           return {
             kind: "error",
-            message: `Unknown argument "${tok}" for /hive pause. Usage: /hive pause [--stop-active]`,
+            message: `Unknown argument "${tok}" for /troop pause. Usage: /troop pause [--stop-active]`,
           };
         }
       }
@@ -373,11 +373,11 @@ export function parseHiveCommand(args: string): HiveCommand {
         } else {
           return {
             kind: "error",
-            message: `Unknown argument "${tok}" for /hive resume`,
+            message: `Unknown argument "${tok}" for /troop resume`,
           };
         }
       }
-      const cmd: HiveCommand = { kind: "resume" };
+      const cmd: TroopCommand = { kind: "resume" };
       if (maxBudgetUsd !== undefined) cmd.maxBudgetUsd = maxBudgetUsd;
       if (maxTotalSpawns !== undefined) cmd.maxTotalSpawns = maxTotalSpawns;
       return cmd;
@@ -385,7 +385,7 @@ export function parseHiveCommand(args: string): HiveCommand {
 
     case "retry":
       if (rest.length !== 1 || rest[0].startsWith("-")) {
-        return { kind: "error", message: "Usage: /hive retry <taskId>" };
+        return { kind: "error", message: "Usage: /troop retry <taskId>" };
       }
       return { kind: "retry", taskId: rest[0] };
 
@@ -398,21 +398,21 @@ export function parseHiveCommand(args: string): HiveCommand {
         } else if (tok.startsWith("-")) {
           return {
             kind: "error",
-            message: `Unknown flag "${tok}" for /hive skip`,
+            message: `Unknown flag "${tok}" for /troop skip`,
           };
         } else if (!taskId) {
           taskId = tok;
         } else {
           return {
             kind: "error",
-            message: "Usage: /hive skip <taskId> [--unblock-dependents]",
+            message: "Usage: /troop skip <taskId> [--unblock-dependents]",
           };
         }
       }
       if (!taskId) {
         return {
           kind: "error",
-          message: "Usage: /hive skip <taskId> [--unblock-dependents]",
+          message: "Usage: /troop skip <taskId> [--unblock-dependents]",
         };
       }
       return { kind: "skip", taskId, unblockDependents };
@@ -465,7 +465,7 @@ export function parseHiveCommand(args: string): HiveCommand {
         } else {
           return {
             kind: "error",
-            message: `Unknown argument "${tok}" for /hive add-task`,
+            message: `Unknown argument "${tok}" for /troop add-task`,
           };
         }
       }
@@ -474,11 +474,11 @@ export function parseHiveCommand(args: string): HiveCommand {
         return {
           kind: "error",
           message:
-            'Usage: /hive add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]',
+            'Usage: /troop add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]',
         };
       }
 
-      const cmd: Extract<HiveCommand, { kind: "add-task" }> = {
+      const cmd: Extract<TroopCommand, { kind: "add-task" }> = {
         kind: "add-task",
         title,
         description: description ?? title,
@@ -494,7 +494,7 @@ export function parseHiveCommand(args: string): HiveCommand {
 
     case "diagnose":
       if (rest.length > 0) {
-        return { kind: "error", message: "Usage: /hive diagnose" };
+        return { kind: "error", message: "Usage: /troop diagnose" };
       }
       return { kind: "diagnose" };
 
@@ -505,7 +505,7 @@ export function parseHiveCommand(args: string): HiveCommand {
 
     case "abort":
       if (rest.length > 0) {
-        return { kind: "error", message: "Usage: /hive abort" };
+        return { kind: "error", message: "Usage: /troop abort" };
       }
       return { kind: "abort" };
 
@@ -517,7 +517,7 @@ export function parseHiveCommand(args: string): HiveCommand {
         } else {
           return {
             kind: "error",
-            message: `Unknown argument "${tok}" for /hive clean. Usage: /hive clean [--delete-branches]`,
+            message: `Unknown argument "${tok}" for /troop clean. Usage: /troop clean [--delete-branches]`,
           };
         }
       }
@@ -527,14 +527,14 @@ export function parseHiveCommand(args: string): HiveCommand {
     default:
       return {
         kind: "error",
-        message: `Unknown /hive subcommand "${sub}". Run /hive help for available commands.`,
+        message: `Unknown /troop subcommand "${sub}". Run /troop help for available commands.`,
       };
   }
 }
 
 export function formatHelpText(): string {
-  const lines = ["pi-hive commands:"];
-  for (const spec of HIVE_SUBCOMMAND_SPECS) {
+  const lines = ["pi-troop commands:"];
+  for (const spec of TROOP_SUBCOMMAND_SPECS) {
     lines.push(`  ${spec.usage}`);
     lines.push(`    ${spec.description}`);
   }
@@ -600,51 +600,51 @@ function countTasksByStatus(tasks: readonly TaskNode[]): {
   };
 }
 
-function buildNextCommandHints(snapshot: HiveStatusSnapshotLike): string[] {
+function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
   const { run, tasks } = snapshot;
   const hints: string[] = [];
 
   if (run.status === "completed") {
-    hints.push("/hive diff", "/hive apply [ff|merge|cherry-pick|branch]", "/hive clean");
+    hints.push("/troop diff", "/troop apply [ff|merge|cherry-pick|branch]", "/troop clean");
     return hints;
   }
   if (run.status === "contract_review") {
-    hints.push("/hive status", "/hive abort");
+    hints.push("/troop status", "/troop abort");
     return hints;
   }
   if (run.status === "running") {
-    hints.push("/hive pause", "/hive diff", "/hive abort");
+    hints.push("/troop pause", "/troop diff", "/troop abort");
     return hints;
   }
   if (run.status === "paused") {
     switch (run.pauseReason) {
       case "budget_exceeded":
-        hints.push("/hive resume --max-budget <usd>");
+        hints.push("/troop resume --max-budget <usd>");
         break;
       case "spawn_ceiling":
-        hints.push("/hive resume --max-spawns <n>");
+        hints.push("/troop resume --max-spawns <n>");
         break;
       case "final_verify_failed":
       case "verifier_escalation":
-        hints.push("/hive diagnose", "/hive add-task --before <taskId> ...", "/hive resume");
+        hints.push("/troop diagnose", "/troop add-task --before <taskId> ...", "/troop resume");
         break;
       case "task_failed": {
         const firstFailed = tasks.find((t) => t.status === "failed");
         if (firstFailed) {
-          hints.push(`/hive retry ${firstFailed.id}`, `/hive skip ${firstFailed.id}`);
+          hints.push(`/troop retry ${firstFailed.id}`, `/troop skip ${firstFailed.id}`);
         }
-        hints.push("/hive resume");
+        hints.push("/troop resume");
         break;
       }
       default:
-        hints.push("/hive resume", "/hive diff", "/hive abort");
+        hints.push("/troop resume", "/troop diff", "/troop abort");
         break;
     }
   }
   return hints;
 }
 
-export function formatStatusReport(snapshot: HiveStatusSnapshotLike): string {
+export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
   const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
     snapshot;
   const statusLabel =
@@ -653,7 +653,7 @@ export function formatStatusReport(snapshot: HiveStatusSnapshotLike): string {
       : run.status;
 
   const lines: string[] = [
-    `pi-hive run ${run.id}`,
+    `pi-troop run ${run.id}`,
     `Goal: ${run.goal}`,
     `Status: ${statusLabel} | Contract: v${run.contractVersion}`,
     `Integration: ${run.integrationBranch} @ ${shortSha(run.expectedIntegrationSha)} (base ${shortSha(run.baseCommit)})`,
@@ -686,7 +686,7 @@ export function formatStatusReport(snapshot: HiveStatusSnapshotLike): string {
 }
 
 export function formatWidgetLines(
-  snapshot: HiveStatusSnapshotLike | null,
+  snapshot: TroopStatusSnapshotLike | null,
 ): string[] {
   if (!snapshot) return [];
   const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
@@ -696,17 +696,17 @@ export function formatWidgetLines(
     run.status === "paused" && run.pauseReason ? ` (${run.pauseReason})` : "";
 
   const lines: string[] = [
-    `pi-hive [${run.id}] ${run.status}${pauseTag} · v${run.contractVersion}`,
+    `pi-troop [${run.id}] ${run.status}${pauseTag} · v${run.contractVersion}`,
     `tasks: ${counts.integrated}/${counts.total} done · ${activeWorkers} active · ${mergeQueueDepth} merge-q · ${counts.failed} failed${counts.blocked > 0 ? ` · ${counts.blocked} blocked` : ""}`,
     `budget: ${formatUsd(run.budget.estimatedCostUsd)} · spawns ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns} · bb ${blackboardCount}`,
   ];
 
   if (run.status === "paused") {
     lines.push(
-      `paused (${run.pauseReason ?? "user"}) — /hive status or /hive resume`,
+      `paused (${run.pauseReason ?? "user"}) — /troop status or /troop resume`,
     );
   } else if (run.status === "completed") {
-    lines.push("completed — /hive diff or /hive apply");
+    lines.push("completed — /troop diff or /troop apply");
   }
 
   return lines;
@@ -769,10 +769,10 @@ export function formatContractReviewSummary(draft: ScoutDraft): string {
   return lines.join("\n");
 }
 
-const CONTRACTS_START_MARKER = "<!-- pi-hive:contracts:start -->";
-const CONTRACTS_END_MARKER = "<!-- pi-hive:contracts:end -->";
-const TASKS_START_MARKER = "<!-- pi-hive:tasks:json:start -->";
-const TASKS_END_MARKER = "<!-- pi-hive:tasks:json:end -->";
+const CONTRACTS_START_MARKER = "<!-- pi-troop:contracts:start -->";
+const CONTRACTS_END_MARKER = "<!-- pi-troop:contracts:end -->";
+const TASKS_START_MARKER = "<!-- pi-troop:tasks:json:start -->";
+const TASKS_END_MARKER = "<!-- pi-troop:tasks:json:end -->";
 
 export function serializeContractReviewForEditor(draft: ScoutDraft): string {
   return [

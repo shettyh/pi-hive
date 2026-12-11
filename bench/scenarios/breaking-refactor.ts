@@ -449,10 +449,10 @@ describe("grade: Result-type error refactor", () => {
       assert.equal(divRes.value.numericValue, 10);
     }
 
-    const echoRes = runPipeline("echo hive swarm");
+    const echoRes = runPipeline("echo troop swarm");
     assert.equal(echoRes.ok, true);
     if (echoRes.ok) {
-      assert.equal(echoRes.value.output, "hive swarm");
+      assert.equal(echoRes.value.output, "troop swarm");
     }
   });
 

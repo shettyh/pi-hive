@@ -1,4 +1,4 @@
-# pi-hive RFC Title
+# pi-troop RFC Title
 
 <!-- Replace "RFC Title" with your RFC's short, descriptive title. -->
 
@@ -52,7 +52,7 @@ Authors:
 
 ## Impact Analysis
 
-pi-hive features and components that this RFC interacts with. Check all that apply.
+pi-troop features and components that this RFC interacts with. Check all that apply.
 
 ### Planning & Contracts
 
@@ -94,7 +94,7 @@ pi-hive features and components that this RFC interacts with. Check all that app
 
 ### Pi Extension & UX
 
-- [ ] Commands (`/hive ...`) & LLM tools
+- [ ] Commands (`/troop ...`) & LLM tools
 - [ ] TUI widgets & live status views
 - [ ] Configuration & budgets
 

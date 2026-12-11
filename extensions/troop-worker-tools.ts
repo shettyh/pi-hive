@@ -8,7 +8,7 @@ import {
   readWorkerBinding,
   type BridgeHandler,
 } from "../src/bridge.ts";
-import type { BlackboardEntryKind, HiveExtensionBinding } from "../src/types.ts";
+import type { BlackboardEntryKind, TroopExtensionBinding } from "../src/types.ts";
 
 const BLACKBOARD_KINDS = [
   "discovery",
@@ -18,10 +18,10 @@ const BLACKBOARD_KINDS = [
   "contract_blocker",
 ] as const;
 
-export default function hiveWorkerTools(pi: ExtensionAPI): void {
+export default function troopWorkerTools(pi: ExtensionAPI): void {
   // Strictly per-session closure state (never module-level globals) so
   // concurrent in-process delegation workers never collide.
-  let binding: Readonly<HiveExtensionBinding> | undefined;
+  let binding: Readonly<TroopExtensionBinding> | undefined;
   let bindingError: string | undefined;
 
   pi.on("session_start", (_event, ctx: ExtensionContext) => {
@@ -43,32 +43,32 @@ export default function hiveWorkerTools(pi: ExtensionAPI): void {
   });
 
   function requireBridge(): {
-    binding: Readonly<HiveExtensionBinding>;
+    binding: Readonly<TroopExtensionBinding>;
     bridge: BridgeHandler;
   } {
     if (!binding) {
       throw new Error(
         bindingError ??
-          "pi-hive worker binding was not initialized during session_start",
+          "pi-troop worker binding was not initialized during session_start",
       );
     }
     if (binding.transport !== "in_process") {
       throw new Error(
-        `Unsupported pi-hive worker bridge transport "${binding.transport}"`,
+        `Unsupported pi-troop worker bridge transport "${binding.transport}"`,
       );
     }
     const bridge = getRunBridge(binding.runId);
     if (!bridge) {
       throw new Error(
-        `pi-hive controller bridge is unavailable for run "${binding.runId}"`,
+        `pi-troop controller bridge is unavailable for run "${binding.runId}"`,
       );
     }
     return { binding, bridge };
   }
 
   pi.registerTool({
-    name: "hive_blackboard_read",
-    label: "Hive Blackboard Read",
+    name: "troop_blackboard_read",
+    label: "Troop Blackboard Read",
     description:
       "Read shared swarm blackboard entries and current contractVersion. Always excludes discarded entries; by default returns committed entries plus this attempt's own provisional entries.",
     promptSnippet:
@@ -106,8 +106,8 @@ export default function hiveWorkerTools(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
-    name: "hive_blackboard_post",
-    label: "Hive Blackboard Post",
+    name: "troop_blackboard_post",
+    label: "Troop Blackboard Post",
     description:
       "Post a provisional discovery, decision, warning, interface_note, or contract_blocker to the swarm blackboard. Entries commit automatically when your task integrates.",
     promptSnippet:

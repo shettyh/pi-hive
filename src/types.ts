@@ -31,7 +31,7 @@ export type TaskStatus =
   | "blocked"
   | "skipped";
 
-export type HiveRole = "hive-scout" | "hive-worker" | "hive-verifier";
+export type TroopRole = "troop-scout" | "troop-worker" | "troop-verifier";
 
 export interface ToolBudget {
   soft: number;
@@ -79,7 +79,7 @@ export interface RunConfig {
   maxProposalDepth?: number;
   onTaskFailure: TaskFailurePolicy;
   workerExecutionMode: WorkerExecutionMode;
-  roleModels?: Partial<Record<HiveRole, RoleModelOverride>>;
+  roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
 }
 
 export interface BudgetState {
@@ -263,7 +263,7 @@ export interface ScoutDraft {
   risks: string[];
 }
 
-export interface HiveExtensionBinding {
+export interface TroopExtensionBinding {
   runId: string;
   taskId: string;
   attempt: number;
@@ -276,7 +276,7 @@ export interface SpawnRequest {
   ownerRunId: string;
   nodeId: string;
   requestId: string;
-  agent: HiveRole;
+  agent: TroopRole;
   task: string;
   cwd: string;
   context: "fresh";
@@ -285,7 +285,7 @@ export interface SpawnRequest {
   thinking?: string;
   outputSchema?: Record<string, unknown>;
   toolBudget?: { soft?: number; hard: number; block?: string[] | "*" };
-  hiveBinding?: HiveExtensionBinding;
+  troopBinding?: TroopExtensionBinding;
 }
 
 export interface RunUsage {
@@ -325,64 +325,64 @@ export interface RunnerAdapter {
   onEvent(handler: (event: RunnerEvent) => void): () => void;
 }
 
-export interface HiveEventBase {
+export interface TroopEventBase {
   schemaVersion: 1;
   timestamp: string;
   runId: string;
 }
 
-export type HiveEvent =
-  | (HiveEventBase & {
+export type TroopEvent =
+  | (TroopEventBase & {
       type: "run_created";
       goal: string;
       baseCommit: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "run_status_changed";
       from: RunStatus;
       to: RunStatus;
       pauseReason?: PauseReason;
       reason?: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "contract_frozen";
       contractVersion: number;
       contractSha256: string;
       taskCount: number;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "task_status_changed";
       taskId: string;
       from: TaskStatus;
       to: TaskStatus;
       reason?: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "task_added";
       taskId: string;
       title: string;
       beforeTaskId?: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "lease_acquired";
       taskId: string;
       ownedPaths: string[];
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "lease_released";
       taskId: string;
       ownedPaths: string[];
       reason: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "worker_spawned";
       taskId: string;
       attempt: number;
       requestId: string;
       runnerRunId: string;
-      agent: HiveRole;
+      agent: TroopRole;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "attempt_recorded";
       taskId: string;
       attempt: number;
@@ -391,7 +391,7 @@ export type HiveEvent =
       workerHeadSha?: string;
       verifiedIntegrationSha?: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "verify_command_finished";
       phase: "per_merge" | "final";
       taskId?: string;
@@ -401,20 +401,20 @@ export type HiveEvent =
       outputSnippet?: string;
       dirtyPaths?: string[];
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "verifier_verdict";
       taskId: string;
       attempt: number;
       verdict: VerifierVerdict;
       verifierRetry: number;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "integration_advanced";
       taskId: string;
       previousSha: string;
       newSha: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "blackboard_posted";
       entryId: string;
       taskId: string;
@@ -422,7 +422,7 @@ export type HiveEvent =
       kind: BlackboardEntryKind;
       status: BlackboardEntryStatus;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "blackboard_status_changed";
       taskId: string;
       attempt: number;
@@ -430,28 +430,28 @@ export type HiveEvent =
       to: BlackboardEntryStatus;
       count: number;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "budget_updated";
-      role: HiveRole;
+      role: TroopRole;
       runnerRunId: string;
       usage: RunUsage;
       totalBudget: BudgetState;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "recovery_action";
       action: string;
       taskId?: string;
       details?: string;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "stall_detected";
-      role: HiveRole;
+      role: TroopRole;
       taskId?: string;
       requestId: string;
       runnerRunId?: string;
       idleMs: number;
     })
-  | (HiveEventBase & {
+  | (TroopEventBase & {
       type: "error";
       scope: string;
       taskId?: string;

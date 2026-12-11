@@ -54,7 +54,7 @@ async function createTempRepo(
     "other/secret.ts": "export const secret = 42;\n",
   },
 ): Promise<TempRepo> {
-  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-hive-wt-test-"));
+  const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-troop-wt-test-"));
   const root = path.join(baseDir, "repo");
   const cacheRoot = path.join(baseDir, "cache");
   await fs.mkdir(root, { recursive: true });
@@ -86,13 +86,13 @@ async function createTempRepo(
 
 describe("Worktree ref & cache root helpers", () => {
   it("formats canonical ref names and validates IDs", () => {
-    assert.equal(integrationBranch("run-1"), "hive/run-1/integration");
-    assert.equal(integrationRef("run-1"), "refs/heads/hive/run-1/integration");
-    assert.equal(taskBranch("run-1", "t1"), "hive/run-1/tasks/t1");
-    assert.equal(taskRef("run-1", "t1"), "refs/heads/hive/run-1/tasks/t1");
+    assert.equal(integrationBranch("run-1"), "troop/run-1/integration");
+    assert.equal(integrationRef("run-1"), "refs/heads/troop/run-1/integration");
+    assert.equal(taskBranch("run-1", "t1"), "troop/run-1/tasks/t1");
+    assert.equal(taskRef("run-1", "t1"), "refs/heads/troop/run-1/tasks/t1");
     assert.equal(
       attemptRef("run-1", "t1", 2),
-      "refs/hive/run-1/attempts/t1/2",
+      "refs/troop/run-1/attempts/t1/2",
     );
 
     assert.throws(() => integrationRef("BadUpper"));
@@ -104,7 +104,7 @@ describe("Worktree ref & cache root helpers", () => {
   it("resolves persistent cache root per env & platform", () => {
     assert.equal(
       resolveWorktreeCacheRoot(
-        { PI_HIVE_WORKTREE_ROOT: "/custom/worktrees" },
+        { PI_TROOP_WORKTREE_ROOT: "/custom/worktrees" },
         "darwin",
         "/Users/alice",
       ),
@@ -112,7 +112,7 @@ describe("Worktree ref & cache root helpers", () => {
     );
     assert.equal(
       resolveWorktreeCacheRoot({}, "darwin", "/Users/alice"),
-      path.join("/Users/alice", "Library", "Caches", "pi-hive", "worktrees"),
+      path.join("/Users/alice", "Library", "Caches", "pi-troop", "worktrees"),
     );
     assert.equal(
       resolveWorktreeCacheRoot(
@@ -120,11 +120,11 @@ describe("Worktree ref & cache root helpers", () => {
         "linux",
         "/home/alice",
       ),
-      path.join("/var/cache/alice", "pi-hive", "worktrees"),
+      path.join("/var/cache/alice", "pi-troop", "worktrees"),
     );
     assert.equal(
       resolveWorktreeCacheRoot({}, "linux", "/home/alice"),
-      path.join("/home/alice", ".cache", "pi-hive", "worktrees"),
+      path.join("/home/alice", ".cache", "pi-troop", "worktrees"),
     );
   });
 
@@ -184,15 +184,15 @@ describe("WorktreeManager repo setup, exclude, scout parity & lifecycle", () => 
       const excludeContent = await fs.readFile(excludePath, "utf8");
       const matches = excludeContent
         .split(/\r?\n/)
-        .filter((line) => line.trim() === ".pi/hive/");
+        .filter((line) => line.trim() === ".pi/troop/");
       assert.equal(matches.length, 1);
 
-      // Files under .pi/hive/ are ignored by git status
-      await fs.mkdir(path.join(repo.root, ".pi", "hive", "r1"), {
+      // Files under .pi/troop/ are ignored by git status
+      await fs.mkdir(path.join(repo.root, ".pi", "troop", "r1"), {
         recursive: true,
       });
       await fs.writeFile(
-        path.join(repo.root, ".pi", "hive", "r1", "state.sqlite"),
+        path.join(repo.root, ".pi", "troop", "r1", "state.sqlite"),
         "dummy",
       );
       assert.equal((await git(repo.root, ["status", "--porcelain"])).trim(), "");
@@ -202,7 +202,7 @@ describe("WorktreeManager repo setup, exclude, scout parity & lifecycle", () => 
       assert.equal(wm.commandCwd(wtPath), path.join(wtPath, "packages/app"));
       const bindingGitDir = await wm.getWorktreeGitDir(wtPath);
       const bindingPath = await wm.getWorktreeBindingPath(wtPath);
-      assert.equal(bindingPath, path.join(bindingGitDir, "pi-hive-binding.json"));
+      assert.equal(bindingPath, path.join(bindingGitDir, "pi-troop-binding.json"));
       assert.ok(bindingPath.startsWith(wm.gitCommonDir));
       await fs.writeFile(bindingPath, JSON.stringify({ runId: "r1" }), "utf8");
       assert.equal((await git(wtPath, ["status", "--porcelain"])).trim(), "");
@@ -470,7 +470,7 @@ describe("Step 0: snapshotWorkerWorktree", () => {
         const author = (
           await git(wt, ["log", "-1", "--format=%an <%ae>", dirtySnap.workerHeadSha])
         ).trim();
-        assert.equal(author, "pi-hive <pi-hive@local>");
+        assert.equal(author, "pi-troop <pi-troop@local>");
 
         const filesInCommit = (
           await git(wt, [
@@ -708,7 +708,7 @@ describe("Step 1: checkScope, attempt ref pinning & in-scope pre-restoration", (
       const fallbackRes = await wm.restoreInScopeEdits(
         wt,
         repo.baseCommit,
-        "refs/hive/r-restore/attempts/t1/999",
+        "refs/troop/r-restore/attempts/t1/999",
         scope.inScopeEntries,
       );
       assert.equal(fallbackRes.restored, false);
@@ -1193,7 +1193,7 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       const config = resolveRunConfig();
       await wm.initIntegrationBranch("r-apply", repo.baseCommit);
 
-      // Integrate 1 commit onto hive/r-apply/integration
+      // Integrate 1 commit onto troop/r-apply/integration
       const wt = await wm.ensureWorkerWorktree("r-apply", "t1", repo.baseCommit);
       await fs.writeFile(path.join(wt, "src/a.ts"), "export const a = 777;\n");
       await git(wt, ["add", "src/a.ts"]);
@@ -1238,12 +1238,12 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
         repo.root,
         intRefName,
         "branch",
-        "review/hive-r-apply",
+        "review/troop-r-apply",
       );
       assert.equal(branchRes.ok, true);
       assert.equal(branchRes.headSha, cand.candidateCommitSha);
       assert.equal(
-        await wm.resolveRef("refs/heads/review/hive-r-apply"),
+        await wm.resolveRef("refs/heads/review/troop-r-apply"),
         cand.candidateCommitSha,
       );
       // HEAD stayed on main at baseCommit

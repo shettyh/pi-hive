@@ -365,7 +365,7 @@ describe("pathMatchesPattern, isPathOwned, and isPathProtected", () => {
       true,
     );
     assert.equal(
-      isPathProtected(".PI/hive/state.sqlite", DEFAULT_PROTECTED_PATHS, {
+      isPathProtected(".PI/troop/state.sqlite", DEFAULT_PROTECTED_PATHS, {
         caseInsensitive: true,
       }),
       true,
@@ -388,7 +388,7 @@ describe("pathMatchesPattern, isPathOwned, and isPathProtected", () => {
     );
 
     const protectedExamples = [
-      ".pi/hive/state.sqlite",
+      ".pi/troop/state.sqlite",
       ".pi",
       ".git/config",
       ".git",
@@ -545,7 +545,7 @@ describe("config defaults, IDs, and hashing", () => {
     const cfg2 = resolveRunConfig({
       maxConcurrency: 6,
       perMergeVerifyCommands: ["npm test"],
-      roleModels: { "hive-worker": { model: "sonnet" } },
+      roleModels: { "troop-worker": { model: "sonnet" } },
     });
 
     assert.equal(cfg1.maxConcurrency, DEFAULT_RUN_CONFIG.maxConcurrency);
@@ -567,7 +567,7 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(cfg2.maxConcurrency, 6);
     assert.equal(cfg2.maxQueuedForMerge, 6);
     assert.deepEqual(cfg2.perMergeVerifyCommands, ["npm test"]);
-    assert.deepEqual(cfg2.roleModels, { "hive-worker": { model: "sonnet" } });
+    assert.deepEqual(cfg2.roleModels, { "troop-worker": { model: "sonnet" } });
 
     // Mutation isolation
     cfg1.protectedPaths.push("custom/**");

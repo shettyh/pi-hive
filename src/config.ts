@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { HiveRole, RoleModelOverride, RunConfig } from "./types.ts";
+import type { RoleModelOverride, RunConfig, TroopRole } from "./types.ts";
 
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
   ".pi/**",
@@ -63,11 +63,11 @@ export function sha256(text: string): string {
 }
 
 function cloneRoleModels(
-  roleModels: Partial<Record<HiveRole, RoleModelOverride>> | undefined,
-): Partial<Record<HiveRole, RoleModelOverride>> | undefined {
+  roleModels: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
+): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
   if (!roleModels) return undefined;
-  const result: Partial<Record<HiveRole, RoleModelOverride>> = {};
-  for (const role of ["hive-scout", "hive-worker", "hive-verifier"] as const) {
+  const result: Partial<Record<TroopRole, RoleModelOverride>> = {};
+  for (const role of ["troop-scout", "troop-worker", "troop-verifier"] as const) {
     const override = roleModels[role];
     if (override) {
       result[role] = { ...override };

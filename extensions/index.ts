@@ -5,27 +5,27 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  HIVE_SUBCOMMAND_SPECS,
+  TROOP_SUBCOMMAND_SPECS,
   formatContractReviewSummary,
   formatHelpText,
   formatStatusReport,
   formatWidgetLines,
   parseContractReviewFromEditor,
-  parseHiveCommand,
+  parseTroopCommand,
   serializeContractReviewForEditor,
-  type HiveStatusSnapshotLike,
+  type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import {
-  HiveController,
+  TroopController,
   type AddTaskInput,
-  type HiveControllerOptions,
-  type HiveStatusSnapshot,
+  type TroopControllerOptions,
+  type TroopStatusSnapshot,
 } from "../src/controller.ts";
 import { listRuns } from "../src/store.ts";
 import {
   FleetRunsPublisher,
   PiSubagentsAdapter,
-  registerHiveRuntimeRoles,
+  registerTroopRuntimeRoles,
   resolveFleetSessionId,
   type PiLike,
   type RuntimeRolesRegistrationResult,
@@ -44,7 +44,7 @@ import type {
   DiffStatAndPatchResult,
 } from "../src/worktree.ts";
 
-export interface HiveControllerLike {
+export interface TroopControllerLike {
   rescout(feedback: string): Promise<ScoutDraft>;
   approveAndFreeze(
     draft: ScoutDraft,
@@ -75,12 +75,12 @@ export interface HiveControllerLike {
   failRun(reason?: string): Promise<unknown>;
   abort(): Promise<unknown>;
   clean(opts?: { deleteBranches?: boolean }): Promise<void>;
-  getSnapshot(): HiveStatusSnapshot;
+  getSnapshot(): TroopStatusSnapshot;
   getLastDiagnostic(): string | undefined;
   shutdown(): Promise<void>;
 }
 
-export interface PiHiveExtensionDeps {
+export interface PiTroopExtensionDeps {
   resolveRepoRoot(cwd: string): string | null;
   registerRoles(pi: PiLike): RuntimeRolesRegistrationResult;
   createFleetPublisher(sessionId: string): FleetRunsPublisher;
@@ -93,17 +93,17 @@ export interface PiHiveExtensionDeps {
   ): RunnerAdapter & { dispose?: () => void };
   startScout(
     goal: string,
-    opts: HiveControllerOptions & { config?: Partial<RunConfig> },
-  ): Promise<{ controller: HiveControllerLike; draft: ScoutDraft }>;
+    opts: TroopControllerOptions & { config?: Partial<RunConfig> },
+  ): Promise<{ controller: TroopControllerLike; draft: ScoutDraft }>;
   openActive(
-    opts: HiveControllerOptions,
-  ): Promise<HiveControllerLike | null>;
+    opts: TroopControllerOptions,
+  ): Promise<TroopControllerLike | null>;
   openLatestRun(
-    opts: HiveControllerOptions,
-  ): Promise<HiveControllerLike | null>;
+    opts: TroopControllerOptions,
+  ): Promise<TroopControllerLike | null>;
 }
 
-const WIDGET_KEY = "pi-hive";
+const WIDGET_KEY = "pi-troop";
 
 function cleanGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
@@ -128,18 +128,18 @@ function defaultResolveRepoRoot(cwd: string): string | null {
   }
 }
 
-function createDefaultDeps(): PiHiveExtensionDeps {
+function createDefaultDeps(): PiTroopExtensionDeps {
   return {
     resolveRepoRoot: defaultResolveRepoRoot,
-    registerRoles: (pi) => registerHiveRuntimeRoles(pi),
+    registerRoles: (pi) => registerTroopRuntimeRoles(pi),
     createFleetPublisher: (sessionId) => new FleetRunsPublisher(sessionId),
     createRunner: (pi, opts) => new PiSubagentsAdapter(pi, opts),
-    startScout: (goal, opts) => HiveController.startScout(goal, opts),
-    openActive: (opts) => HiveController.openActive(opts),
+    startScout: (goal, opts) => TroopController.startScout(goal, opts),
+    openActive: (opts) => TroopController.openActive(opts),
     openLatestRun: async (opts) => {
       const runs = listRuns(opts.repoRoot);
       if (runs.length === 0) return null;
-      return HiveController.openRun(runs[0].id, opts);
+      return TroopController.openRun(runs[0].id, opts);
     },
   };
 }
@@ -167,15 +167,15 @@ function formatApplyResult(res: ApplyIntegrationResult): string {
   return `Applied integration branch via ${res.mode}${suffix}.`;
 }
 
-export function createPiHiveExtension(
-  overrides?: Partial<PiHiveExtensionDeps>,
+export function createPiTroopExtension(
+  overrides?: Partial<PiTroopExtensionDeps>,
 ): (pi: ExtensionAPI) => void {
-  const deps: PiHiveExtensionDeps = {
+  const deps: PiTroopExtensionDeps = {
     ...createDefaultDeps(),
     ...overrides,
   };
 
-  return function piHive(pi: ExtensionAPI): void {
+  return function piTroop(pi: ExtensionAPI): void {
     // Detached pi-subagents children load ambient package extensions; exit immediately.
     if (process.env.PI_SUBAGENT_CHILD === "1") {
       return;
@@ -184,12 +184,12 @@ export function createPiHiveExtension(
     let rolesReg: RuntimeRolesRegistrationResult | null = null;
     let fleetPublisher: FleetRunsPublisher | null = null;
     let runner: (RunnerAdapter & { dispose?: () => void }) | null = null;
-    let controller: HiveControllerLike | null = null;
+    let controller: TroopControllerLike | null = null;
     let activeCtx: ExtensionContext | null = null;
 
     function refreshWidget(
       ctx: ExtensionContext | null,
-      snapshot: HiveStatusSnapshotLike | null,
+      snapshot: TroopStatusSnapshotLike | null,
     ): void {
       if (!ctx || !ctx.hasUI) return;
       const lines = formatWidgetLines(snapshot);
@@ -199,7 +199,7 @@ export function createPiHiveExtension(
     }
 
     function makeControllerCallbacks(): Pick<
-      HiveControllerOptions,
+      TroopControllerOptions,
       "onStateChange" | "onAlert"
     > {
       return {
@@ -277,18 +277,18 @@ export function createPiHiveExtension(
     async function ensureController(
       ctx: ExtensionCommandContext,
       opts?: { allowTerminal?: boolean },
-    ): Promise<HiveControllerLike | null> {
+    ): Promise<TroopControllerLike | null> {
       if (controller) return controller;
       ensureSessionServices(ctx);
       const repoRoot = deps.resolveRepoRoot(ctx.cwd);
       if (!repoRoot || !runner) {
         ctx.ui.notify(
-          "No active pi-hive run (not inside a Git repository).",
+          "No active pi-troop run (not inside a Git repository).",
           "warning",
         );
         return null;
       }
-      const openOpts: HiveControllerOptions = {
+      const openOpts: TroopControllerOptions = {
         repoRoot,
         cwd: ctx.cwd,
         runner,
@@ -301,8 +301,8 @@ export function createPiHiveExtension(
       if (!opened) {
         ctx.ui.notify(
           opts?.allowTerminal
-            ? "No pi-hive runs found in this repository. Start one with /hive plan <goal> or /hive run <goal>."
-            : "No active pi-hive run. Start one with /hive plan <goal> or /hive run <goal>.",
+            ? "No pi-troop runs found in this repository. Start one with /troop plan <goal> or /troop run <goal>."
+            : "No active pi-troop run. Start one with /troop plan <goal> or /troop run <goal>.",
           "warning",
         );
         return null;
@@ -317,7 +317,7 @@ export function createPiHiveExtension(
 
     async function runContractReviewGate(
       ctx: ExtensionCommandContext,
-      ctrl: HiveControllerLike,
+      ctrl: TroopControllerLike,
       initialDraft: ScoutDraft,
       opts: { mode: "plan" | "run"; yes: boolean },
     ): Promise<void> {
@@ -339,7 +339,7 @@ export function createPiHiveExtension(
 
       if (!ctx.hasUI) {
         ctx.ui.notify(
-          "Run is in contract_review (non-interactive session). Use /hive run --yes <goal> to auto-approve in headless mode, or run interactively.",
+          "Run is in contract_review (non-interactive session). Use /troop run --yes <goal> to auto-approve in headless mode, or run interactively.",
           "info",
         );
         return;
@@ -363,7 +363,7 @@ export function createPiHiveExtension(
       }
 
       while (true) {
-        const choice = await ctx.ui.select("pi-hive Contract Review", [
+        const choice = await ctx.ui.select("pi-troop Contract Review", [
           "Approve & start swarm",
           "Edit contracts.md",
           "Re-scout with feedback",
@@ -395,7 +395,7 @@ export function createPiHiveExtension(
             );
           } else {
             ctx.ui.notify(
-              `Swarm ${ctrl.getSnapshot().run.id} approved and running. Use /hive status or /hive pause to monitor.`,
+              `Swarm ${ctrl.getSnapshot().run.id} approved and running. Use /troop status or /troop pause to monitor.`,
               "info",
             );
           }
@@ -467,14 +467,14 @@ export function createPiHiveExtension(
             snap.run.pauseReason === "recovered"
           ) {
             ctx.ui.notify(
-              `Recovered pi-hive run ${snap.run.id} (paused). Run /hive status or /hive resume.`,
+              `Recovered pi-troop run ${snap.run.id} (paused). Run /troop status or /troop resume.`,
               "info",
             );
           }
         }
       } catch (err) {
         ctx.ui.notify(
-          `pi-hive failed to reconcile active run: ${formatError(err)}`,
+          `pi-troop failed to reconcile active run: ${formatError(err)}`,
           "error",
         );
       }
@@ -484,14 +484,14 @@ export function createPiHiveExtension(
       await teardownSession(ctx);
     });
 
-    pi.registerCommand("hive", {
-      description: "Orchestrate and inspect pi-hive contract-first swarms",
+    pi.registerCommand("troop", {
+      description: "Orchestrate and inspect pi-troop contract-first swarms",
       getArgumentCompletions(argumentPrefix: string) {
         if (/\s/.test(argumentPrefix.trimStart())) {
           return null;
         }
         const prefix = argumentPrefix.trim().toLowerCase();
-        return HIVE_SUBCOMMAND_SPECS.filter((spec) =>
+        return TROOP_SUBCOMMAND_SPECS.filter((spec) =>
           spec.name.startsWith(prefix),
         ).map((spec) => ({
           value: spec.name,
@@ -501,7 +501,7 @@ export function createPiHiveExtension(
       },
       async handler(args: string, ctx: ExtensionCommandContext) {
         activeCtx = ctx;
-        const cmd = parseHiveCommand(args);
+        const cmd = parseTroopCommand(args);
 
         if (cmd.kind === "error") {
           ctx.ui.notify(cmd.message, "error");
@@ -520,14 +520,14 @@ export function createPiHiveExtension(
             const repoRoot = deps.resolveRepoRoot(ctx.cwd);
             if (!repoRoot) {
               ctx.ui.notify(
-                "pi-hive requires a Git repository (could not resolve repo root from cwd).",
+                "pi-troop requires a Git repository (could not resolve repo root from cwd).",
                 "error",
               );
               return;
             }
             if (!rolesReg?.ok || !runner) {
               ctx.ui.notify(
-                `pi-hive cannot start: ${rolesReg?.error?.message ?? "pi-subagents runtime roles unavailable"}`,
+                `pi-troop cannot start: ${rolesReg?.error?.message ?? "pi-subagents runtime roles unavailable"}`,
                 "error",
               );
               return;
@@ -606,7 +606,7 @@ export function createPiHiveExtension(
               if (mode === "branch" && !branchName && ctx.hasUI) {
                 const entered = await ctx.ui.input(
                   "Target branch name",
-                  "review/hive-result",
+                  "review/troop-result",
                 );
                 if (!entered || !entered.trim()) return;
                 branchName = entered.trim();
@@ -699,13 +699,13 @@ export function createPiHiveExtension(
                   const added = await ctrl.applyDiagnosis(draft);
                   refreshWidget(ctx, ctrl.getSnapshot());
                   ctx.ui.notify(
-                    `Added ${added.length} remediation task(s). Run /hive resume to execute.`,
+                    `Added ${added.length} remediation task(s). Run /troop resume to execute.`,
                     "info",
                   );
                 }
               } else {
                 ctx.ui.notify(
-                  "Diagnosis drafted. Apply interactively or inject tasks via /hive add-task, then /hive resume.",
+                  "Diagnosis drafted. Apply interactively or inject tasks via /troop add-task, then /troop resume.",
                   "info",
                 );
               }
@@ -727,7 +727,7 @@ export function createPiHiveExtension(
               if (ctx.hasUI) {
                 const ok = await ctx.ui.confirm(
                   "Abort swarm run?",
-                  `Abort pi-hive run ${ctrl.getSnapshot().run.id}?`,
+                  `Abort pi-troop run ${ctrl.getSnapshot().run.id}?`,
                 );
                 if (!ok) return;
               }
@@ -750,13 +750,13 @@ export function createPiHiveExtension(
             }
           }
         } catch (err) {
-          ctx.ui.notify(`pi-hive error: ${formatError(err)}`, "error");
+          ctx.ui.notify(`pi-troop error: ${formatError(err)}`, "error");
         }
       },
     });
   };
 }
 
-export default function piHive(pi: ExtensionAPI): void {
-  createPiHiveExtension()(pi);
+export default function piTroop(pi: ExtensionAPI): void {
+  createPiTroopExtension()(pi);
 }

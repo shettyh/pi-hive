@@ -11,9 +11,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { readWorkerBinding } from "../src/bridge.ts";
-import { HiveController } from "../src/controller.ts";
+import { TroopController } from "../src/controller.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
-import { HiveStore, getRunDir, listRuns } from "../src/store.ts";
+import { TroopStore, getRunDir, listRuns } from "../src/store.ts";
 import type { RunConfig, VerifierVerdict } from "../src/types.ts";
 import { WorktreeManager } from "../src/worktree.ts";
 import type {
@@ -250,7 +250,7 @@ async function runCommandsOnExportedRef(
   ref: string,
   commands: readonly string[],
   overlayFiles?: Record<string, string>,
-  tempPrefix = "pi-hive-grade-",
+  tempPrefix = "pi-troop-grade-",
 ): Promise<{
   commitSha: string;
   passed: boolean;
@@ -310,7 +310,7 @@ export async function materializeScenarioRepo(
       mkdirSync(repoRoot, { recursive: true });
     }
   } else {
-    repoRoot = mkdtempSync(path.join(tmpdir(), `pi-hive-bench-${scenario.id}-`));
+    repoRoot = mkdtempSync(path.join(tmpdir(), `pi-troop-bench-${scenario.id}-`));
   }
 
   await gitExec(repoRoot, ["init", "-b", "main"]);
@@ -318,9 +318,9 @@ export async function materializeScenarioRepo(
   await gitExec(repoRoot, ["add", "-A"]);
   await gitExec(repoRoot, [
     "-c",
-    "user.name=pi-hive",
+    "user.name=pi-troop",
     "-c",
-    "user.email=pi-hive@local",
+    "user.email=pi-troop@local",
     "-c",
     "commit.gpgsign=false",
     "commit",
@@ -346,7 +346,7 @@ export async function gradeScenarioRepo(
     ref,
     scenario.gradeCommands,
     scenario.acceptanceTests,
-    `pi-hive-grade-${scenario.id}-`,
+    `pi-troop-grade-${scenario.id}-`,
   );
 
   return {
@@ -375,7 +375,7 @@ export function extractRunMetrics(
     throw new Error(`Run "${runId}" does not exist in ${resolvedRoot}`);
   }
 
-  const store = new HiveStore(resolvedRoot, runId);
+  const store = new TroopStore(resolvedRoot, runId);
   try {
     const run = store.getRun();
     if (!run) {
@@ -444,10 +444,10 @@ export async function runReferenceSmoke(
 ): Promise<ReferenceSmokeResult> {
   const { repoRoot, baseCommit } = await materializeScenarioRepo(scenario);
   const cacheRoot = mkdtempSync(
-    path.join(tmpdir(), `pi-hive-bench-cache-${scenario.id}-`),
+    path.join(tmpdir(), `pi-troop-bench-cache-${scenario.id}-`),
   );
 
-  let controller: HiveController | undefined;
+  let controller: TroopController | undefined;
 
   try {
     const baselineCommands =
@@ -460,7 +460,7 @@ export async function runReferenceSmoke(
       baseCommit,
       baselineCommands,
       undefined,
-      `pi-hive-baseline-${scenario.id}-`,
+      `pi-troop-baseline-${scenario.id}-`,
     );
     const baselinePassed = baselineRes.passed;
 
@@ -481,14 +481,14 @@ export async function runReferenceSmoke(
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({
             structuredOutput: scenario.reference.draft,
             usage: { inputTokens: 1000, outputTokens: 400, costUsd: 0.01 },
           });
           return;
         }
-        if (req.agent === "hive-verifier") {
+        if (req.agent === "troop-verifier") {
           handle.complete({
             structuredOutput: passVerdict,
             usage: { inputTokens: 600, outputTokens: 150, costUsd: 0.005 },
@@ -522,7 +522,7 @@ export async function runReferenceSmoke(
     });
 
     const { controller: startedController, draft: scouted } =
-      await HiveController.startScout(scenario.goal, {
+      await TroopController.startScout(scenario.goal, {
         repoRoot,
         runner,
         worktreeManager: wm,

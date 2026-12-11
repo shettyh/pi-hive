@@ -234,7 +234,7 @@ describe("baseline repo materialization vs hidden acceptance grading", () => {
   }
 
   it("refuses to overwrite a non-empty target directory", async () => {
-    const dir = makeTempDir("pi-hive-bench-nonempty-");
+    const dir = makeTempDir("pi-troop-bench-nonempty-");
     writeFileSync(path.join(dir, "existing.txt"), "keep", "utf8");
 
     await assert.rejects(
@@ -246,7 +246,7 @@ describe("baseline repo materialization vs hidden acceptance grading", () => {
 
 describe("end-to-end deterministic reference smoke", () => {
   for (const scenario of DOGFOOD_SCENARIOS) {
-    it(`completes full HiveController swarm run and passes hidden grading for "${scenario.id}"`, async () => {
+    it(`completes full TroopController swarm run and passes hidden grading for "${scenario.id}"`, async () => {
       const result = await runReferenceSmoke(scenario);
       const expectedTaskCount = scenario.reference.draft.tasks.length;
 
@@ -256,7 +256,7 @@ describe("end-to-end deterministic reference smoke", () => {
       assert.equal(result.runStatus, "completed");
 
       assert.equal(result.postGrade.scenarioId, scenario.id);
-      assert.equal(result.postGrade.ref, `hive/${result.metrics.runId}/integration`);
+      assert.equal(result.postGrade.ref, `troop/${result.metrics.runId}/integration`);
       assert.match(result.postGrade.commitSha, /^[0-9a-f]{40}$/);
       assert.equal(
         result.postGrade.passed,
@@ -311,14 +311,14 @@ describe("benchmark CLI smoke (runCli)", () => {
   });
 
   it("initializes wave-fanout into --dir and grades baseline with --json exit 1", async () => {
-    const parent = makeTempDir("pi-hive-bench-cli-");
+    const parent = makeTempDir("pi-troop-bench-cli-");
     const targetDir = path.join(parent, "wave-fanout-repo");
 
     const initRes = await captureCli(["init", "wave-fanout", "--dir", targetDir]);
     assert.equal(initRes.exitCode, 0, initRes.stderr);
     assert.equal(initRes.stderr, "");
     assert.ok(initRes.stdout.includes(targetDir));
-    assert.ok(initRes.stdout.includes("/hive run"));
+    assert.ok(initRes.stdout.includes("/troop run"));
     assert.ok(existsSync(path.join(targetDir, ".git")));
 
     const headSha = (await gitOutput(targetDir, ["rev-parse", "HEAD"])).trim();
@@ -348,7 +348,7 @@ describe("benchmark CLI smoke (runCli)", () => {
   });
 
   it("returns non-zero exit code with clear error message for unknown scenario IDs", async () => {
-    const dummyDir = makeTempDir("pi-hive-bench-unknown-");
+    const dummyDir = makeTempDir("pi-troop-bench-unknown-");
 
     const cases: Array<{ label: string; argv: string[] }> = [
       { label: "init", argv: ["init", "unknown-scenario"] },

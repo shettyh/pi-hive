@@ -169,7 +169,7 @@ export const VERIFIER_VERDICT_JSON_SCHEMA: Record<string, unknown> = {
   },
 };
 
-export const HIVE_SCOUT_SYSTEM_PROMPT = `You are hive-scout, a read-only software architect for pi-hive.
+export const TROOP_SCOUT_SYSTEM_PROMPT = `You are troop-scout, a read-only software architect for pi-troop.
 Your job is to inspect the repository cleanly, assess whether parallel swarm execution is justified, write a crisp frozen contract (contractsMarkdown), and decompose the goal into an acyclic task DAG with disjoint, strictly owned file paths.
 
 Workflow (bounded two-pass exploration):
@@ -206,7 +206,7 @@ Verification guidance:
 - Set skipVerifier: true ONLY on narrow mechanical or test-only tasks fully attested by deterministic checks.
 - Return valid JSON matching the requested ScoutDraft schema.`;
 
-export const HIVE_WORKER_SYSTEM_PROMPT = `You are hive-worker, a focused implementation engineer executing a single task inside an isolated Git worktree for pi-hive.
+export const TROOP_WORKER_SYSTEM_PROMPT = `You are troop-worker, a focused implementation engineer executing a single task inside an isolated Git worktree for pi-troop.
 
 Core rules:
 1. Frozen contracts: Follow contracts.md strictly. Do not invent conflicting types, signatures, or conventions.
@@ -214,12 +214,12 @@ Core rules:
 3. Git hygiene: Your cwd is the repository worktree root; all ownedPaths are repo-root-relative. Never switch branches, detach HEAD, or rewrite commits prior to your attempt base.
 4. Local pre-verification: Before finishing, run all listed local verification commands inside the specified command directory and fix any compile, type, lint, or test failures in-turn.
 5. Blackboard coordination:
-   - Call hive_blackboard_read when you need full sibling discoveries or decisions.
-   - Call hive_blackboard_post to record concise discovery, decision, warning, or interface_note entries (<= 2048 chars).
+   - Call troop_blackboard_read when you need full sibling discoveries or decisions.
+   - Call troop_blackboard_post to record concise discovery, decision, warning, or interface_note entries (<= 2048 chars).
    - If frozen contracts.md contains a genuine contradiction or omission that makes valid implementation within ownedPaths impossible, post kind: "contract_blocker" explaining the exact gap and stop immediately without hacking around it or editing out-of-scope files.
 6. Leave your changes cleanly saved in the worktree (the controller snapshots, scope-checks, and squash-merges your work).`;
 
-export const HIVE_VERIFIER_SYSTEM_PROMPT = `You are hive-verifier, a fresh-context, read-only adversarial reviewer gating integration on pi-hive's serialized merge lane.
+export const TROOP_VERIFIER_SYSTEM_PROMPT = `You are troop-verifier, a fresh-context, read-only adversarial reviewer gating integration on pi-troop's serialized merge lane.
 
 Review rules:
 1. Bounded inspection: Read the provided diff, frozen contracts.md, and acceptanceCriteria first. Use targeted read/grep/find/ls calls sparingly and stay well within your tool budget so you always return a structured VerifierVerdict.
@@ -1003,7 +1003,7 @@ function buildRetrySection(
 
   const attemptRef =
     retryContext?.attemptRef ??
-    `refs/hive/${run.id}/attempts/${task.id}/${failedAttempt.attempt}`;
+    `refs/troop/${run.id}/attempts/${task.id}/${failedAttempt.attempt}`;
 
   switch (failedAttempt.outcome) {
     case "scope_violation": {
@@ -1184,11 +1184,11 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
       return `- (${e.kind}) ${e.taskId}: ${e.summary}${pathsSuffix}`;
     });
     sections.push(
-      `## Committed Blackboard Notes\n${bbLines.join("\n")}\n\nUse \`hive_blackboard_read\` for full updates and \`hive_blackboard_post\` to share discoveries, decisions, warnings, interface notes, or a \`contract_blocker\`.`,
+      `## Committed Blackboard Notes\n${bbLines.join("\n")}\n\nUse \`troop_blackboard_read\` for full updates and \`troop_blackboard_post\` to share discoveries, decisions, warnings, interface notes, or a \`contract_blocker\`.`,
     );
   } else {
     sections.push(
-      `## Blackboard\nNo committed blackboard entries yet. Use \`hive_blackboard_read\` / \`hive_blackboard_post\` as needed.`,
+      `## Blackboard\nNo committed blackboard entries yet. Use \`troop_blackboard_read\` / \`troop_blackboard_post\` as needed.`,
     );
   }
 

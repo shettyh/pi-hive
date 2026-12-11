@@ -16,9 +16,9 @@ import {
 } from "../src/bridge.ts";
 import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
 import {
-  HIVE_SCOUT_SYSTEM_PROMPT,
-  HIVE_VERIFIER_SYSTEM_PROMPT,
-  HIVE_WORKER_SYSTEM_PROMPT,
+  TROOP_SCOUT_SYSTEM_PROMPT,
+  TROOP_VERIFIER_SYSTEM_PROMPT,
+  TROOP_WORKER_SYSTEM_PROMPT,
   SCOUT_DRAFT_JSON_SCHEMA,
   VERIFIER_VERDICT_JSON_SCHEMA,
   buildScoutPrompt,
@@ -40,15 +40,15 @@ import {
   SUBAGENT_DELEGATION_STARTED_EVENT,
   SUBAGENT_DELEGATION_UPDATE_EVENT,
   buildDelegationRequest,
-  registerHiveRuntimeRoles,
+  registerTroopRuntimeRoles,
   resolveFleetSessionId,
-  resolveHiveWorkerToolsPath,
+  resolveTroopWorkerToolsPath,
   type PiEventBus,
   type RuntimeAgentRegisterPayload,
 } from "../src/runner/pi-subagents.ts";
 import type {
   BlackboardEntry,
-  HiveExtensionBinding,
+  TroopExtensionBinding,
   RunnerEvent,
   ScoutDraft,
   SpawnRequest,
@@ -113,7 +113,7 @@ function makeSampleRun(overrides?: Partial<SwarmRun>): SwarmRun {
     id: "20261210-120000-abc123",
     goal: "Split auth module into parser and token validator",
     baseCommit: "1111111111111111111111111111111111111111",
-    integrationBranch: "hive/20261210-120000-abc123/integration",
+    integrationBranch: "troop/20261210-120000-abc123/integration",
     expectedIntegrationSha: "2222222222222222222222222222222222222222",
     contractVersion: 1,
     contractSha256: "deadbeef",
@@ -206,12 +206,12 @@ describe("JSON schemas & system prompts", () => {
   });
 
   it("includes key RFC-0001 guardrails in role system prompts", () => {
-    assert.match(HIVE_SCOUT_SYSTEM_PROMPT, /Wave-0/i);
-    assert.match(HIVE_SCOUT_SYSTEM_PROMPT, /swarmRecommendation/);
-    assert.match(HIVE_WORKER_SYSTEM_PROMPT, /ownedPaths/);
-    assert.match(HIVE_WORKER_SYSTEM_PROMPT, /contract_blocker/);
-    assert.match(HIVE_VERIFIER_SYSTEM_PROMPT, /escalation/);
-    assert.match(HIVE_VERIFIER_SYSTEM_PROMPT, /nonBlockingNotes/);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Wave-0/i);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /swarmRecommendation/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /ownedPaths/);
+    assert.match(TROOP_WORKER_SYSTEM_PROMPT, /contract_blocker/);
+    assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /escalation/);
+    assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /nonBlockingNotes/);
   });
 });
 
@@ -324,7 +324,7 @@ describe("validateScoutDraft", () => {
           title: "Bad paths",
           description: "desc",
           dependsOn: [],
-          ownedPaths: [".pi/hive/state.sqlite", "**"],
+          ownedPaths: [".pi/troop/state.sqlite", "**"],
           acceptanceCriteria: [],
         },
       ],
@@ -701,7 +701,7 @@ describe("Prompt builders & retry packet preservation", () => {
     assert.match(prompt, /Prior Attempt #1: scope_violation/);
     assert.match(prompt, /2 intervening attempt\(s\) were interrupted/);
     assert.match(prompt, /pre-restored into this worktree/);
-    assert.match(prompt, /refs\/hive\/20261210-120000-abc123\/attempts\/t1\/1/);
+    assert.match(prompt, /refs\/troop\/20261210-120000-abc123\/attempts\/t1\/1/);
     assert.match(prompt, /src\/index\.ts/);
   });
 
@@ -812,7 +812,7 @@ describe("Prompt builders & retry packet preservation", () => {
           baseIntegrationSha: run.baseCommit,
           attemptBaseSha: run.baseCommit,
           outcome: "worker_error",
-          summary: "HEAD is detached; expected refs/heads/hive/.../tasks/t1",
+          summary: "HEAD is detached; expected refs/heads/troop/.../tasks/t1",
           startedAt: "2026-12-10T12:00:00Z",
           endedAt: "2026-12-10T12:01:00Z",
         },
@@ -936,7 +936,7 @@ describe("bridge.ts global registry & git worktree binding", () => {
 
     registerRunBridge("bridge-test-run", handler);
 
-    // Verify stored on globalThis[Symbol.for("pi-hive.controller-bridge.v1")]
+    // Verify stored on globalThis[Symbol.for("pi-troop.controller-bridge.v1")]
     const globalReg = (globalThis as Record<PropertyKey, unknown>)[
       CONTROLLER_BRIDGE_SYMBOL
     ] as Map<string, BridgeHandler>;
@@ -964,8 +964,8 @@ describe("bridge.ts global registry & git worktree binding", () => {
     assert.equal(getRunBridge("bridge-test-run"), undefined);
   });
 
-  it("writes and reads pi-hive-binding.json inside linked git worktree gitdir without dirtying working tree", () => {
-    const tmpBase = mkdtempSync(path.join(os.tmpdir(), "pi-hive-bridge-"));
+  it("writes and reads pi-troop-binding.json inside linked git worktree gitdir without dirtying working tree", () => {
+    const tmpBase = mkdtempSync(path.join(os.tmpdir(), "pi-troop-bridge-"));
     tempDirs.push(tmpBase);
 
     const repoDir = path.join(tmpBase, "repo");
@@ -992,7 +992,7 @@ describe("bridge.ts global registry & git worktree binding", () => {
     );
     execFileSync(
       "git",
-      ["-C", repoDir, "worktree", "add", "-b", "hive/r1/tasks/t1", wtDir],
+      ["-C", repoDir, "worktree", "add", "-b", "troop/r1/tasks/t1", wtDir],
       { stdio: "ignore" },
     );
 
@@ -1003,7 +1003,7 @@ describe("bridge.ts global registry & git worktree binding", () => {
     );
     assert.ok(!bindingPath.startsWith(wtDir + path.sep));
 
-    const binding: HiveExtensionBinding = {
+    const binding: TroopExtensionBinding = {
       runId: "r1",
       taskId: "t1",
       attempt: 2,
@@ -1059,7 +1059,7 @@ describe("FakeRunnerAdapter", () => {
       ownerRunId: "run-1",
       nodeId: "t1:work:1",
       requestId: "req-1",
-      agent: "hive-worker",
+      agent: "troop-worker",
       task: "Implement t1",
       cwd: "/tmp/wt1",
       context: "fresh",
@@ -1100,13 +1100,13 @@ describe("FakeRunnerAdapter", () => {
         structuredOutput: verdict,
         usage: { inputTokens: 50, outputTokens: 10, costUsd: 0.005 },
       },
-      "hive-verifier",
+      "troop-verifier",
     );
     const { runId: r2 } = await adapter.spawn({
       ownerRunId: "run-1",
       nodeId: "t1:verify:1",
       requestId: "req-2",
-      agent: "hive-verifier",
+      agent: "troop-verifier",
       task: "Review t1",
       cwd: "/tmp/verify",
       context: "fresh",
@@ -1120,7 +1120,7 @@ describe("FakeRunnerAdapter", () => {
       ownerRunId: "run-1",
       nodeId: "t2:work:1",
       requestId: "req-3",
-      agent: "hive-worker",
+      agent: "troop-worker",
       task: "Implement t2",
       cwd: "/tmp/wt2",
       context: "fresh",
@@ -1136,7 +1136,7 @@ describe("FakeRunnerAdapter", () => {
   });
 });
 
-describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", () => {
+describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", () => {
   afterEach(() => {
     const reg = (globalThis as Record<PropertyKey, unknown>)[
       EXTERNAL_RUNS_REGISTRY_SYMBOL
@@ -1162,24 +1162,24 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
       };
     });
 
-    const res = registerHiveRuntimeRoles({ events: bus });
+    const res = registerTroopRuntimeRoles({ events: bus });
     assert.equal(res.ok, true);
     assert.deepEqual(
       registered.map((r) => r.name),
-      ["hive-scout", "hive-verifier", "hive-worker"],
+      ["troop-scout", "troop-verifier", "troop-worker"],
     );
 
-    const worker = registered.find((r) => r.name === "hive-worker")!;
-    assert.ok(worker.definition.tools.includes("hive_blackboard_read"));
-    assert.ok(worker.definition.tools.includes("hive_blackboard_post"));
+    const worker = registered.find((r) => r.name === "troop-worker")!;
+    assert.ok(worker.definition.tools.includes("troop_blackboard_read"));
+    assert.ok(worker.definition.tools.includes("troop_blackboard_post"));
     assert.ok(
-      !worker.definition.tools.includes("hive_propose_task"),
-      "Phase 1 MVP must omit hive_propose_task",
+      !worker.definition.tools.includes("troop_propose_task"),
+      "Phase 1 MVP must omit troop_propose_task",
     );
     assert.equal(worker.definition.subagentOnlyExtensions.length, 1);
     const workerExtPath = worker.definition.subagentOnlyExtensions[0];
     assert.equal(path.isAbsolute(workerExtPath), true);
-    assert.equal(workerExtPath, resolveHiveWorkerToolsPath());
+    assert.equal(workerExtPath, resolveTroopWorkerToolsPath());
     assert.equal(existsSync(workerExtPath), true);
 
     for (const r of registered) {
@@ -1192,15 +1192,15 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
     res.dispose();
     res.dispose(); // idempotent
     assert.deepEqual(disposed.sort(), [
-      "hive-scout",
-      "hive-verifier",
-      "hive-worker",
+      "troop-scout",
+      "troop-verifier",
+      "troop-worker",
     ]);
   });
 
   it("rolls back partial registrations if pi-subagents is absent or rejects a role", () => {
     const { bus: emptyBus } = makeMockEventBus();
-    const missingRes = registerHiveRuntimeRoles({ events: emptyBus });
+    const missingRes = registerTroopRuntimeRoles({ events: emptyBus });
     assert.equal(missingRes.ok, false);
     assert.match(missingRes.error?.message ?? "", /pi-subagents/);
 
@@ -1208,7 +1208,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
     const disposed: string[] = [];
     failingBus.on(RUNTIME_AGENT_REGISTER_EVENT, (raw) => {
       const req = raw as RuntimeAgentRegisterPayload;
-      if (req.name === "hive-worker") {
+      if (req.name === "troop-worker") {
         req.result = { ok: false, error: new Error("collision") };
       } else {
         req.result = {
@@ -1221,10 +1221,10 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
         };
       }
     });
-    const failRes = registerHiveRuntimeRoles({ events: failingBus });
+    const failRes = registerTroopRuntimeRoles({ events: failingBus });
     assert.equal(failRes.ok, false);
     assert.match(failRes.error?.message ?? "", /collision/);
-    assert.deepEqual(disposed.sort(), ["hive-scout", "hive-verifier"]);
+    assert.deepEqual(disposed.sort(), ["troop-scout", "troop-verifier"]);
   });
 
   it("emits strict 15-key SubagentDelegationRequest, maps lifecycle/usage/statuses, cancels cleanly, and updates FleetRunsPublisher", async () => {
@@ -1251,7 +1251,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
       ownerRunId: "run-42",
       nodeId: "t1:verify:1",
       requestId: "req-verify-1",
-      agent: "hive-verifier",
+      agent: "troop-verifier",
       task: "Review diff",
       cwd: "/tmp/verify-wt",
       context: "fresh",
@@ -1260,7 +1260,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
       thinking: "high",
       outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
       toolBudget: { soft: 12, hard: 20, block: ["read", "grep", "find", "ls"] },
-      hiveBinding: {
+      troopBinding: {
         runId: "run-42",
         taskId: "t1",
         attempt: 1,
@@ -1284,7 +1284,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
       );
     }
     assert.equal("label" in payload, false);
-    assert.equal("hiveBinding" in payload, false);
+    assert.equal("troopBinding" in payload, false);
     assert.equal("extensionBindings" in payload, false);
     assert.equal(payload.context, "fresh");
     assert.deepEqual(payload.intercomBridge, { mode: "off" });
@@ -1370,7 +1370,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
       ownerRunId: "run-42",
       nodeId: "scout:1",
       requestId: "req-budget",
-      agent: "hive-scout",
+      agent: "troop-scout",
       task: "Scout",
       cwd: "/tmp/scout",
       context: "fresh",
@@ -1391,7 +1391,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
       ownerRunId: "run-42",
       nodeId: "t2:work:1",
       requestId: "req-cancel",
-      agent: "hive-worker",
+      agent: "troop-worker",
       task: "Work",
       cwd: "/tmp/wt2",
       context: "fresh",
@@ -1422,7 +1422,7 @@ describe("PiSubagentsAdapter, registerHiveRuntimeRoles & FleetRunsPublisher", ()
           ownerRunId: "run-42",
           nodeId: "big",
           requestId: "req-big",
-          agent: "hive-scout",
+          agent: "troop-scout",
           task: "Scout",
           cwd: "/tmp",
           context: "fresh",

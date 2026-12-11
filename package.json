@@ -1,5 +1,5 @@
 {
-  "name": "pi-hive",
+  "name": "pi-troop",
   "version": "0.0.1",
   "description": "Contract-first DAG + blackboard swarm orchestration extension for Pi",
   "type": "module",

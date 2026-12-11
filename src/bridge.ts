@@ -5,14 +5,14 @@ import path from "node:path";
 import type {
   BlackboardEntry,
   BlackboardEntryKind,
-  HiveExtensionBinding,
+  TroopExtensionBinding,
 } from "./types.ts";
 
 export const CONTROLLER_BRIDGE_SYMBOL = Symbol.for(
-  "pi-hive.controller-bridge.v1",
+  "pi-troop.controller-bridge.v1",
 );
 
-export const WORKER_BINDING_FILENAME = "pi-hive-binding.json";
+export const WORKER_BINDING_FILENAME = "pi-troop-binding.json";
 
 export interface BridgeBlackboardReadParams {
   sinceId?: string;
@@ -72,30 +72,30 @@ export function getRunBridge(runId: string): BridgeHandler | undefined {
   return getBridgeRegistry().get(runId);
 }
 
-export function validateWorkerBinding(value: unknown): HiveExtensionBinding {
+export function validateWorkerBinding(value: unknown): TroopExtensionBinding {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error("Invalid HiveExtensionBinding: expected a JSON object");
+    throw new Error("Invalid TroopExtensionBinding: expected a JSON object");
   }
   const rec = value as Record<string, unknown>;
   if (typeof rec.runId !== "string" || rec.runId.trim().length === 0) {
-    throw new Error("Invalid HiveExtensionBinding: runId must be a non-empty string");
+    throw new Error("Invalid TroopExtensionBinding: runId must be a non-empty string");
   }
   if (typeof rec.taskId !== "string" || rec.taskId.trim().length === 0) {
-    throw new Error("Invalid HiveExtensionBinding: taskId must be a non-empty string");
+    throw new Error("Invalid TroopExtensionBinding: taskId must be a non-empty string");
   }
   if (
     typeof rec.attempt !== "number" ||
     !Number.isInteger(rec.attempt) ||
     rec.attempt < 1
   ) {
-    throw new Error("Invalid HiveExtensionBinding: attempt must be a positive integer");
+    throw new Error("Invalid TroopExtensionBinding: attempt must be a positive integer");
   }
   if (typeof rec.token !== "string" || rec.token.trim().length === 0) {
-    throw new Error("Invalid HiveExtensionBinding: token must be a non-empty string");
+    throw new Error("Invalid TroopExtensionBinding: token must be a non-empty string");
   }
   if (rec.transport !== "in_process" && rec.transport !== "unix_socket") {
     throw new Error(
-      `Invalid HiveExtensionBinding: transport must be "in_process" or "unix_socket"`,
+      `Invalid TroopExtensionBinding: transport must be "in_process" or "unix_socket"`,
     );
   }
   if (
@@ -103,11 +103,11 @@ export function validateWorkerBinding(value: unknown): HiveExtensionBinding {
     (typeof rec.socketPath !== "string" || rec.socketPath.trim().length === 0)
   ) {
     throw new Error(
-      "Invalid HiveExtensionBinding: socketPath must be a non-empty string when provided",
+      "Invalid TroopExtensionBinding: socketPath must be a non-empty string when provided",
     );
   }
 
-  const binding: HiveExtensionBinding = {
+  const binding: TroopExtensionBinding = {
     runId: rec.runId,
     taskId: rec.taskId,
     attempt: rec.attempt,
@@ -130,7 +130,7 @@ function cleanGitEnv(): NodeJS.ProcessEnv {
 }
 
 /**
- * Resolves `<worktreeGitDir>/pi-hive-binding.json` strictly using `worktreePath`
+ * Resolves `<worktreeGitDir>/pi-troop-binding.json` strictly using `worktreePath`
  * as git's `cwd` (never `process.cwd()` or inherited `GIT_*` env vars).
  */
 export function resolveWorkerBindingPath(worktreePath: string): string {
@@ -157,7 +157,7 @@ export function resolveWorkerBindingPath(worktreePath: string): string {
 
 export function writeWorkerBinding(
   bindingFilePath: string,
-  binding: HiveExtensionBinding,
+  binding: TroopExtensionBinding,
 ): void {
   const validated = validateWorkerBinding(binding);
   const dir = path.dirname(bindingFilePath);
@@ -176,14 +176,14 @@ export function writeWorkerBinding(
 
 export function readWorkerBinding(
   worktreePath: string,
-): Readonly<HiveExtensionBinding> {
+): Readonly<TroopExtensionBinding> {
   const bindingFilePath = resolveWorkerBindingPath(worktreePath);
   let rawText: string;
   try {
     rawText = readFileSync(bindingFilePath, "utf8");
   } catch (err) {
     throw new Error(
-      `Failed to read pi-hive worker binding at "${bindingFilePath}": ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to read pi-troop worker binding at "${bindingFilePath}": ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 
@@ -192,7 +192,7 @@ export function readWorkerBinding(
     parsed = JSON.parse(rawText);
   } catch (err) {
     throw new Error(
-      `Failed to parse pi-hive worker binding JSON at "${bindingFilePath}": ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to parse pi-troop worker binding JSON at "${bindingFilePath}": ${err instanceof Error ? err.message : String(err)}`,
     );
   }
 

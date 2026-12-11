@@ -1,9 +1,9 @@
-# pi-hive Dogfood Benchmark Harness
+# pi-troop Dogfood Benchmark Harness
 
-`bench/` provides self-contained, zero-dependency synthetic TypeScript repositories for evaluating `pi-hive` end to end:
+`bench/` provides self-contained, zero-dependency synthetic TypeScript repositories for evaluating `pi-troop` end to end:
 
-- **Fast deterministic CI smoke runs (runs anywhere, including CI)** — `npm run bench:smoke` and `test/bench.test.ts` replay each scenario's reference scout draft and worker steps through the real `HiveController` + `WorktreeManager` using `FakeRunnerAdapter`, proving every scenario has a passing baseline, failing pre-grade, and passing post-grade with **no `pi` CLI, `pi-subagents`, network calls, or LLM credentials required**.
-- **Live Pi dogfooding with hidden grading & objective metrics (local-only for now)** — materialize a clean Git repo (`init`), run a real-LLM `/hive plan` or `/hive run` session inside Pi (`pi -e .`), then grade the resulting integration branch (`grade`) against hidden acceptance tests while automatically extracting run metrics from `.pi/hive/<runId>/`. Live dogfooding is **local-only** and is not executed in CI because it requires a local `pi` CLI installation, `pi-subagents`, and configured model credentials.
+- **Fast deterministic CI smoke runs (runs anywhere, including CI)** — `npm run bench:smoke` and `test/bench.test.ts` replay each scenario's reference scout draft and worker steps through the real `TroopController` + `WorktreeManager` using `FakeRunnerAdapter`, proving every scenario has a passing baseline, failing pre-grade, and passing post-grade with **no `pi` CLI, `pi-subagents`, network calls, or LLM credentials required**.
+- **Live Pi dogfooding with hidden grading & objective metrics (local-only for now)** — materialize a clean Git repo (`init`), run a real-LLM `/troop plan` or `/troop run` session inside Pi (`pi -e .`), then grade the resulting integration branch (`grade`) against hidden acceptance tests while automatically extracting run metrics from `.pi/troop/<runId>/`. Live dogfooding is **local-only** and is not executed in CI because it requires a local `pi` CLI installation, `pi-subagents`, and configured model credentials.
 
 Requires **Node.js `>= 24.0.0`** (native TypeScript execution + `node:sqlite`) and `git` / `tar`.
 
@@ -24,35 +24,35 @@ npm run bench:smoke
 1. **Materialize a clean scenario repository**
 
    ```bash
-   node bench/cli.ts init wave-fanout --dir /tmp/pi-hive-wave-fanout
+   node bench/cli.ts init wave-fanout --dir /tmp/pi-troop-wave-fanout
    ```
 
    If `--dir` is omitted, a temporary directory under the OS temp folder is created. The command initializes a fresh `main` branch with the baseline files (no hidden acceptance tests) and prints copy-pasteable Pi commands, including the exact scenario goal prompt.
 
-2. **Start Pi with `pi-hive` loaded and run the swarm**
+2. **Start Pi with `pi-troop` loaded and run the swarm**
 
    ```bash
-   cd /tmp/pi-hive-wave-fanout
-   pi -e /path/to/pi-hive
+   cd /tmp/pi-troop-wave-fanout
+   pi -e /path/to/pi-troop
    ```
 
    Inside the Pi session, run either:
 
-   - `/hive plan "<goal>"` — scout the repo, inspect/edit the proposed `contracts.md` and task DAG, and approve before dispatching workers.
-   - `/hive run "<goal>"` (the exact pre-escaped command printed by `init`) — scout, review/freeze contracts (add `--yes` to skip interactive confirmation), and run the swarm to completion.
+   - `/troop plan "<goal>"` — scout the repo, inspect/edit the proposed `contracts.md` and task DAG, and approve before dispatching workers.
+   - `/troop run "<goal>"` (the exact pre-escaped command printed by `init`) — scout, review/freeze contracts (add `--yes` to skip interactive confirmation), and run the swarm to completion.
 
-   When the run finishes, note the `<runId>` (for example from `/hive status` or `.pi/hive/`).
+   When the run finishes, note the `<runId>` (for example from `/troop status` or `.pi/troop/`).
 
 3. **Grade the integration branch**
 
    ```bash
    node bench/cli.ts grade wave-fanout \
-     --repo /tmp/pi-hive-wave-fanout \
-     --ref hive/<runId>/integration
+     --repo /tmp/pi-troop-wave-fanout \
+     --ref troop/<runId>/integration
    ```
 
-   - Omit `--ref` (defaults to `HEAD`) if you already landed the integration branch via `/hive apply`.
-   - Pass `--run-id <runId>` to select a specific run's metrics when multiple runs exist in `.pi/hive/` (otherwise the latest run is auto-detected).
+   - Omit `--ref` (defaults to `HEAD`) if you already landed the integration branch via `/troop apply`.
+   - Pass `--run-id <runId>` to select a specific run's metrics when multiple runs exist in `.pi/troop/` (otherwise the latest run is auto-detected).
    - Pass `--json` to emit machine-readable JSON combining `GradeResult` and `metrics` (`SwarmRunMetrics`).
 
 ## CLI Reference
@@ -89,7 +89,7 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 
 ### Automatic Run Metrics Extraction
 
-When grading a repository that contains `.pi/hive/<runId>/state.sqlite`, `extractRunMetrics` reads both the SQLite state store and `events.jsonl` (via `HiveStore`) to produce `SwarmRunMetrics`:
+When grading a repository that contains `.pi/troop/<runId>/state.sqlite`, `extractRunMetrics` reads both the SQLite state store and `events.jsonl` (via `TroopStore`) to produce `SwarmRunMetrics`:
 
 - **Run status & timing**: `runId`, `status`, and `durationMs` (computed from `run.createdAt` to the later of `run.updatedAt` and the final event timestamp in `events.jsonl`).
 - **Task outcomes**: `tasksTotal`, `tasksIntegrated`, `tasksFailed`, `tasksSkipped`.
@@ -103,13 +103,13 @@ When grading a repository that contains `.pi/hive/<runId>/state.sqlite`, `extrac
 
 1. Materializes the scenario in a temp repo and checks that baseline verification commands pass at `baseCommit` (`Baseline: PASS`).
 2. Grades `baseCommit` with the hidden acceptance tests and asserts it fails before any work is done (`Pre-Grade: FAIL (ok)`).
-3. Runs `HiveController.startScout` -> `approveAndFreeze` -> `waitUntilSettled` against a real `WorktreeManager` and a `FakeRunnerAdapter` that replays `scenario.reference.draft` and `scenario.reference.steps` (using `readWorkerBinding` to match each worktree to its `taskId`).
-4. Grades the resulting `hive/<runId>/integration` branch with the hidden acceptance tests (`Post-Grade: PASS`) and cleans up all temporary directories.
+3. Runs `TroopController.startScout` -> `approveAndFreeze` -> `waitUntilSettled` against a real `WorktreeManager` and a `FakeRunnerAdapter` that replays `scenario.reference.draft` and `scenario.reference.steps` (using `readWorkerBinding` to match each worktree to its `taskId`).
+4. Grades the resulting `troop/<runId>/integration` branch with the hidden acceptance tests (`Post-Grade: PASS`) and cleans up all temporary directories.
 
 ## Adding a New Scenario
 
 1. Create `bench/scenarios/<scenario-id>.ts` exporting a `DogfoodScenario` (defined in [`bench/types.ts`](./types.ts)):
-   - `id`, `title`, `description`, and `goal` (the user prompt passed to `/hive plan` or `/hive run`).
+   - `id`, `title`, `description`, and `goal` (the user prompt passed to `/troop plan` or `/troop run`).
    - `files`: baseline repository files (keep them zero-dependency TypeScript runnable with `node --test`).
    - `perMergeVerifyCommands` / `finalVerifyCommands`: repo-local checks that must pass on the baseline commit and after integration.
    - `acceptanceTests` & `gradeCommands`: hidden test files (conventionally under `__grade__/`) that **fail** on the baseline commit and **pass** once the goal is satisfied.

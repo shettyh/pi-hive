@@ -6,9 +6,9 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  createPiHiveExtension,
-  type HiveControllerLike,
-  type PiHiveExtensionDeps,
+  createPiTroopExtension,
+  type TroopControllerLike,
+  type PiTroopExtensionDeps,
 } from "../extensions/index.ts";
 import {
   formatContractReviewSummary,
@@ -16,10 +16,10 @@ import {
   formatStatusReport,
   formatWidgetLines,
   parseContractReviewFromEditor,
-  parseHiveCommand,
+  parseTroopCommand,
   serializeContractReviewForEditor,
   tokenizeArgs,
-  type HiveStatusSnapshotLike,
+  type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import { resolveRunConfig } from "../src/config.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
@@ -32,7 +32,7 @@ function makeRun(overrides?: Partial<SwarmRun>): SwarmRun {
     id: "20261210-150000-abc123",
     goal: "Refactor storage layer",
     baseCommit: "1111111111111111111111111111111111111111",
-    integrationBranch: "hive/20261210-150000-abc123/integration",
+    integrationBranch: "troop/20261210-150000-abc123/integration",
     expectedIntegrationSha: "2222222222222222222222222222222222222222",
     contractVersion: 1,
     contractSha256: "abc",
@@ -66,8 +66,8 @@ function makeTask(overrides?: Partial<TaskNode>): TaskNode {
 }
 
 function makeSnapshot(
-  overrides?: Partial<HiveStatusSnapshotLike>,
-): HiveStatusSnapshotLike {
+  overrides?: Partial<TroopStatusSnapshotLike>,
+): TroopStatusSnapshotLike {
   return {
     run: makeRun(),
     tasks: [
@@ -132,7 +132,7 @@ function makeDraft(overrides?: Partial<ScoutDraft>): ScoutDraft {
   };
 }
 
-describe("tokenizeArgs & parseHiveCommand", () => {
+describe("tokenizeArgs & parseTroopCommand", () => {
   it("tokenizes quoted strings and escapes cleanly", () => {
     const res = tokenizeArgs(
       'add-task --title "Fix auth \\"bug\\"" --paths \'src/a.ts,src/b.ts\'',
@@ -153,7 +153,7 @@ describe("tokenizeArgs & parseHiveCommand", () => {
   });
 
   it("parses plan and run commands with flags", () => {
-    const plan = parseHiveCommand(
+    const plan = parseTroopCommand(
       'plan --concurrency 6 --max-budget 3.5 --max-spawns 16 --no-verifier "Split auth module"',
     );
     assert.deepEqual(plan, {
@@ -167,7 +167,7 @@ describe("tokenizeArgs & parseHiveCommand", () => {
       },
     });
 
-    const run = parseHiveCommand("run --yes Refactor parser and verifier");
+    const run = parseTroopCommand("run --yes Refactor parser and verifier");
     assert.deepEqual(run, {
       kind: "run",
       goal: "Refactor parser and verifier",
@@ -175,58 +175,58 @@ describe("tokenizeArgs & parseHiveCommand", () => {
       configOverrides: {},
     });
 
-    assert.equal(parseHiveCommand("plan --concurrency 0 foo").kind, "error");
-    assert.equal(parseHiveCommand("plan --unknown foo").kind, "error");
-    assert.equal(parseHiveCommand("plan").kind, "error");
-    assert.equal(parseHiveCommand("plan --yes foo").kind, "error");
+    assert.equal(parseTroopCommand("plan --concurrency 0 foo").kind, "error");
+    assert.equal(parseTroopCommand("plan --unknown foo").kind, "error");
+    assert.equal(parseTroopCommand("plan").kind, "error");
+    assert.equal(parseTroopCommand("plan --yes foo").kind, "error");
   });
 
   it("parses all operational subcommands accurately", () => {
-    assert.deepEqual(parseHiveCommand(""), { kind: "help" });
-    assert.deepEqual(parseHiveCommand("help"), { kind: "help" });
-    assert.deepEqual(parseHiveCommand("status"), { kind: "status" });
-    assert.deepEqual(parseHiveCommand("diff"), { kind: "diff" });
-    assert.deepEqual(parseHiveCommand("diff t1"), { kind: "diff", taskId: "t1" });
-    assert.deepEqual(parseHiveCommand("apply"), { kind: "apply" });
-    assert.deepEqual(parseHiveCommand("apply ff"), { kind: "apply", mode: "ff" });
-    assert.deepEqual(parseHiveCommand("apply branch review/hive"), {
+    assert.deepEqual(parseTroopCommand(""), { kind: "help" });
+    assert.deepEqual(parseTroopCommand("help"), { kind: "help" });
+    assert.deepEqual(parseTroopCommand("status"), { kind: "status" });
+    assert.deepEqual(parseTroopCommand("diff"), { kind: "diff" });
+    assert.deepEqual(parseTroopCommand("diff t1"), { kind: "diff", taskId: "t1" });
+    assert.deepEqual(parseTroopCommand("apply"), { kind: "apply" });
+    assert.deepEqual(parseTroopCommand("apply ff"), { kind: "apply", mode: "ff" });
+    assert.deepEqual(parseTroopCommand("apply branch review/troop"), {
       kind: "apply",
       mode: "branch",
-      branchName: "review/hive",
+      branchName: "review/troop",
     });
-    assert.equal(parseHiveCommand("apply bogus").kind, "error");
+    assert.equal(parseTroopCommand("apply bogus").kind, "error");
 
-    assert.deepEqual(parseHiveCommand("pause"), {
+    assert.deepEqual(parseTroopCommand("pause"), {
       kind: "pause",
       stopActive: false,
     });
-    assert.deepEqual(parseHiveCommand("pause --stop-active"), {
+    assert.deepEqual(parseTroopCommand("pause --stop-active"), {
       kind: "pause",
       stopActive: true,
     });
     assert.deepEqual(
-      parseHiveCommand("resume --max-budget 10 --max-spawns 50"),
+      parseTroopCommand("resume --max-budget 10 --max-spawns 50"),
       { kind: "resume", maxBudgetUsd: 10, maxTotalSpawns: 50 },
     );
-    assert.deepEqual(parseHiveCommand("retry t3"), {
+    assert.deepEqual(parseTroopCommand("retry t3"), {
       kind: "retry",
       taskId: "t3",
     });
-    assert.equal(parseHiveCommand("retry").kind, "error");
+    assert.equal(parseTroopCommand("retry").kind, "error");
 
-    assert.deepEqual(parseHiveCommand("skip t3 --unblock-dependents"), {
+    assert.deepEqual(parseTroopCommand("skip t3 --unblock-dependents"), {
       kind: "skip",
       taskId: "t3",
       unblockDependents: true,
     });
-    assert.deepEqual(parseHiveCommand("skip t3"), {
+    assert.deepEqual(parseTroopCommand("skip t3"), {
       kind: "skip",
       taskId: "t3",
       unblockDependents: false,
     });
 
     assert.deepEqual(
-      parseHiveCommand(
+      parseTroopCommand(
         'add-task --before t2 --title "Fix types" --paths "src/a.ts, src/b.ts" --deps "t0,t1" --criteria "Compiles;Tests pass" --description "Patch missing export"',
       ),
       {
@@ -239,19 +239,19 @@ describe("tokenizeArgs & parseHiveCommand", () => {
         acceptanceCriteria: ["Compiles", "Tests pass"],
       },
     );
-    assert.equal(parseHiveCommand('add-task --title "No paths"').kind, "error");
+    assert.equal(parseTroopCommand('add-task --title "No paths"').kind, "error");
 
-    assert.deepEqual(parseHiveCommand("diagnose"), { kind: "diagnose" });
-    assert.deepEqual(parseHiveCommand("fail Out of time"), {
+    assert.deepEqual(parseTroopCommand("diagnose"), { kind: "diagnose" });
+    assert.deepEqual(parseTroopCommand("fail Out of time"), {
       kind: "fail",
       reason: "Out of time",
     });
-    assert.deepEqual(parseHiveCommand("abort"), { kind: "abort" });
-    assert.deepEqual(parseHiveCommand("clean --delete-branches"), {
+    assert.deepEqual(parseTroopCommand("abort"), { kind: "abort" });
+    assert.deepEqual(parseTroopCommand("clean --delete-branches"), {
       kind: "clean",
       deleteBranches: true,
     });
-    assert.equal(parseHiveCommand("nope").kind, "error");
+    assert.equal(parseTroopCommand("nope").kind, "error");
   });
 });
 
@@ -261,7 +261,7 @@ describe("Status, widget, contract review & editor formatters", () => {
     assert.match(runningReport, /20261210-150000-abc123/);
     assert.match(runningReport, /\$0\.42 \/ \$5\.00/);
     assert.match(runningReport, /t1 \[running\]/);
-    assert.match(runningReport, /\/hive pause/);
+    assert.match(runningReport, /\/troop pause/);
 
     const pausedReport = formatStatusReport(
       makeSnapshot({
@@ -272,19 +272,19 @@ describe("Status, widget, contract review & editor formatters", () => {
       }),
     );
     assert.match(pausedReport, /paused \(verifier_escalation\)/);
-    assert.match(pausedReport, /\/hive diagnose/);
+    assert.match(pausedReport, /\/troop diagnose/);
 
     const reviewReport = formatStatusReport(
       makeSnapshot({
         run: makeRun({ status: "contract_review", contractVersion: 0 }),
       }),
     );
-    assert.match(reviewReport, /\/hive abort/);
-    assert.doesNotMatch(reviewReport, /\/hive plan/);
+    assert.match(reviewReport, /\/troop abort/);
+    assert.doesNotMatch(reviewReport, /\/troop plan/);
 
     const help = formatHelpText();
-    assert.match(help, /\/hive plan/);
-    assert.match(help, /\/hive add-task/);
+    assert.match(help, /\/troop plan/);
+    assert.match(help, /\/troop add-task/);
   });
 
   it("formats compact widget lines and returns empty array for null snapshot", () => {
@@ -458,7 +458,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     let snap = initialSnap;
     const calls: Array<{ method: string; args: unknown[] }> = [];
 
-    const ctrl: HiveControllerLike = {
+    const ctrl: TroopControllerLike = {
       async rescout(feedback) {
         calls.push({ method: "rescout", args: [feedback] });
         return makeDraft({
@@ -554,7 +554,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
   it("exits immediately when PI_SUBAGENT_CHILD=1 without registering commands or hooks", () => {
     process.env.PI_SUBAGENT_CHILD = "1";
     const { pi, events, commands } = makeFakePi();
-    createPiHiveExtension()(pi);
+    createPiTroopExtension()(pi);
     assert.equal(commands.size, 0);
     assert.equal(events.size, 0);
   });
@@ -569,7 +569,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     );
     let rolesDisposed = 0;
 
-    const deps: Partial<PiHiveExtensionDeps> = {
+    const deps: Partial<PiTroopExtensionDeps> = {
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({
         ok: true,
@@ -582,46 +582,46 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       openActive: async () => ctrl,
     };
 
-    createPiHiveExtension(deps)(pi);
-    assert.ok(commands.has("hive"));
+    createPiTroopExtension(deps)(pi);
+    assert.ok(commands.has("troop"));
 
     // Completions
-    const hiveCmd = commands.get("hive")!;
-    const comps = hiveCmd.getArgumentCompletions?.("re") as Array<{ value: string }>;
+    const troopCmd = commands.get("troop")!;
+    const comps = troopCmd.getArgumentCompletions?.("re") as Array<{ value: string }>;
     assert.deepEqual(
       comps.map((c) => c.value).sort(),
       ["resume", "retry"],
     );
-    assert.equal(hiveCmd.getArgumentCompletions?.("resume --"), null);
+    assert.equal(troopCmd.getArgumentCompletions?.("resume --"), null);
 
     // session_start reconciles active run and sets widget
     const { ctx, notifications, widgets, statuses } = makeFakeCtx({
       confirms: [true, true],
     });
     await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
-    assert.ok(widgets.some((w) => w.key === "pi-hive" && Array.isArray(w.content)));
-    assert.ok(notifications.some((n) => /Recovered pi-hive run/.test(n.message)));
+    assert.ok(widgets.some((w) => w.key === "pi-troop" && Array.isArray(w.content)));
+    assert.ok(notifications.some((n) => /Recovered pi-troop run/.test(n.message)));
 
     // Commands
-    await hiveCmd.handler("help", ctx);
-    assert.ok(notifications.some((n) => /pi-hive commands:/.test(n.message)));
+    await troopCmd.handler("help", ctx);
+    assert.ok(notifications.some((n) => /pi-troop commands:/.test(n.message)));
 
-    await hiveCmd.handler("status", ctx);
+    await troopCmd.handler("status", ctx);
     assert.ok(notifications.some((n) => /Refactor storage layer/.test(n.message)));
 
-    await hiveCmd.handler("resume --max-budget 10 --max-spawns 40", ctx);
-    await hiveCmd.handler("pause --stop-active", ctx);
-    await hiveCmd.handler("retry t1", ctx);
-    await hiveCmd.handler("skip t2 --unblock-dependents", ctx);
-    await hiveCmd.handler(
+    await troopCmd.handler("resume --max-budget 10 --max-spawns 40", ctx);
+    await troopCmd.handler("pause --stop-active", ctx);
+    await troopCmd.handler("retry t1", ctx);
+    await troopCmd.handler("skip t2 --unblock-dependents", ctx);
+    await troopCmd.handler(
       'add-task --before t2 --title "Patch" --paths "src/p.ts"',
       ctx,
     );
-    await hiveCmd.handler("diff", ctx);
-    await hiveCmd.handler("apply ff", ctx);
-    await hiveCmd.handler("diagnose", ctx);
-    await hiveCmd.handler("fail manual stop", ctx);
-    await hiveCmd.handler("clean --delete-branches", ctx);
+    await troopCmd.handler("diff", ctx);
+    await troopCmd.handler("apply ff", ctx);
+    await troopCmd.handler("diagnose", ctx);
+    await troopCmd.handler("fail manual stop", ctx);
+    await troopCmd.handler("clean --delete-branches", ctx);
 
     const methods = calls.map((c) => c.method);
     assert.ok(methods.includes("resume"));
@@ -653,7 +653,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       swarmRecommendation: { recommended: false, rationale: "Too small" },
     });
 
-    const deps: Partial<PiHiveExtensionDeps> = {
+    const deps: Partial<PiTroopExtensionDeps> = {
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({ ok: true, dispose() {} }),
       createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
@@ -662,17 +662,17 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       startScout: async () => ({ controller: ctrl, draft: nextDraft }),
     };
 
-    createPiHiveExtension(deps)(pi);
-    const hiveCmd = commands.get("hive")!;
+    createPiTroopExtension(deps)(pi);
+    const troopCmd = commands.get("troop")!;
 
     // 1. Single-agent exit when swarm is not recommended
     const ctx1 = makeFakeCtx({
       selects: ["Single-agent exit (abort swarm)"],
     });
-    await hiveCmd.handler("plan Small tweak", ctx1.ctx);
+    await troopCmd.handler("plan Small tweak", ctx1.ctx);
     assert.equal(calls[calls.length - 1].method, "abort");
 
-    // 2. Interactive edit -> re-scout -> approve on /hive run
+    // 2. Interactive edit -> re-scout -> approve on /troop run
     nextDraft = makeDraft();
     const ctx2 = makeFakeCtx({
       selects: [
@@ -683,15 +683,15 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       editors: ["# Edited Contract"],
       inputs: ["Split t1 further"],
     });
-    await hiveCmd.handler("run Big refactor", ctx2.ctx);
+    await troopCmd.handler("run Big refactor", ctx2.ctx);
     assert.ok(calls.some((c) => c.method === "rescout"));
     assert.ok(calls.some((c) => c.method === "approveAndFreeze"));
     assert.ok(calls.some((c) => c.method === "waitUntilSettled"));
 
-    // 3. Headless /hive run --yes cleanly shuts down prior completed controller and auto-approves without UI prompts
+    // 3. Headless /troop run --yes cleanly shuts down prior completed controller and auto-approves without UI prompts
     const callsBeforeHeadless = calls.length;
     const ctx3 = makeFakeCtx({ hasUI: false });
-    await hiveCmd.handler("run --yes Headless refactor", ctx3.ctx);
+    await troopCmd.handler("run --yes Headless refactor", ctx3.ctx);
     const headlessMethods = calls.slice(callsBeforeHeadless).map((c) => c.method);
     assert.deepEqual(headlessMethods, [
       "shutdown",
@@ -700,10 +700,10 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     ]);
   });
 
-  it("handles /hive status cleanly when no active run exists", async () => {
+  it("handles /troop status cleanly when no active run exists", async () => {
     delete process.env.PI_SUBAGENT_CHILD;
     const { pi, commands } = makeFakePi();
-    const deps: Partial<PiHiveExtensionDeps> = {
+    const deps: Partial<PiTroopExtensionDeps> = {
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({ ok: true, dispose() {} }),
       createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
@@ -711,22 +711,22 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       openActive: async () => null,
       openLatestRun: async () => null,
     };
-    createPiHiveExtension(deps)(pi);
+    createPiTroopExtension(deps)(pi);
 
     const { ctx, notifications } = makeFakeCtx();
-    await commands.get("hive")!.handler("status", ctx);
-    assert.ok(notifications.some((n) => /No pi-hive runs found/.test(n.message)));
+    await commands.get("troop")!.handler("status", ctx);
+    assert.ok(notifications.some((n) => /No pi-troop runs found/.test(n.message)));
   });
 
   it("supports terminal runs for status/diff/apply/clean, interactive --yes, registerRoles retry, and review-loop validation recovery", async () => {
     delete process.env.PI_SUBAGENT_CHILD;
 
-    // 1. Terminal run fallback via openLatestRun (e.g. after /hive abort or reload on completed run)
+    // 1. Terminal run fallback via openLatestRun (e.g. after /troop abort or reload on completed run)
     const { pi: pi1, commands: cmds1 } = makeFakePi();
     const { ctrl: completedCtrl, calls: completedCalls } = makeFakeController(
       makeSnapshot({ run: makeRun({ status: "completed" }) }),
     );
-    createPiHiveExtension({
+    createPiTroopExtension({
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({ ok: true, dispose() {} }),
       createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
@@ -737,25 +737,25 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const c1 = makeFakeCtx({ hasUI: true });
     // resume must NOT open a terminal run
-    await cmds1.get("hive")!.handler("resume", c1.ctx);
-    assert.ok(c1.notifications.some((n) => /No active pi-hive run/.test(n.message)));
+    await cmds1.get("troop")!.handler("resume", c1.ctx);
+    assert.ok(c1.notifications.some((n) => /No active pi-troop run/.test(n.message)));
     // status, diff, apply, clean DO open the latest terminal run
-    await cmds1.get("hive")!.handler("status", c1.ctx);
-    await cmds1.get("hive")!.handler("diff", c1.ctx);
-    await cmds1.get("hive")!.handler("apply ff", c1.ctx);
-    await cmds1.get("hive")!.handler("clean --delete-branches", c1.ctx);
+    await cmds1.get("troop")!.handler("status", c1.ctx);
+    await cmds1.get("troop")!.handler("diff", c1.ctx);
+    await cmds1.get("troop")!.handler("apply ff", c1.ctx);
+    await cmds1.get("troop")!.handler("clean --delete-branches", c1.ctx);
     assert.deepEqual(
       completedCalls.map((c) => c.method),
       ["diff", "apply", "clean"],
     );
 
-    // 2. Interactive /hive run --yes skips select prompts AND retries registerRoles after initial failure
+    // 2. Interactive /troop run --yes skips select prompts AND retries registerRoles after initial failure
     const { pi: pi2, events: ev2, commands: cmds2 } = makeFakePi();
     const { ctrl: yesCtrl, calls: yesCalls } = makeFakeController(
       makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
     );
     let regAttempts = 0;
-    createPiHiveExtension({
+    createPiTroopExtension({
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => {
         regAttempts++;
@@ -778,7 +778,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     };
     await ev2.get("session_start")?.({ type: "session_start", reason: "startup" }, c2.ctx);
     assert.equal(regAttempts, 1);
-    await cmds2.get("hive")!.handler("run --yes Interactive auto-approve", c2.ctx);
+    await cmds2.get("troop")!.handler("run --yes Interactive auto-approve", c2.ctx);
     assert.equal(regAttempts, 2);
     assert.deepEqual(
       yesCalls.map((c) => c.method),
@@ -799,7 +799,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       }
       return origFreeze(draft, overrides);
     };
-    createPiHiveExtension({
+    createPiTroopExtension({
       resolveRepoRoot: () => "/tmp/fake-repo",
       registerRoles: () => ({ ok: true, dispose() {} }),
       createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
@@ -818,7 +818,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       ],
       editors: ["# Fixed Contract"],
     });
-    await cmds3.get("hive")!.handler("plan Recover from bad edit", c3.ctx);
+    await cmds3.get("troop")!.handler("plan Recover from bad edit", c3.ctx);
     assert.equal(freezeAttempts, 2);
     assert.ok(
       c3.notifications.some((n) => /Contract validation failed: Task dependency cycle/.test(n.message)),

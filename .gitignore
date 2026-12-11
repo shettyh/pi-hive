@@ -2,7 +2,7 @@ node_modules/
 dist/
 coverage/
 .DS_Store
-.pi/hive/
+.pi/troop/
 *.log
 *.tsbuildinfo
 

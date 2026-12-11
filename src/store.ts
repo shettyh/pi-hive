@@ -25,7 +25,7 @@ import type {
   BlackboardEntryKind,
   BlackboardEntryStatus,
   BudgetState,
-  HiveEvent,
+  TroopEvent,
   PauseReason,
   RunConfig,
   RunStatus,
@@ -315,19 +315,19 @@ export function isRunTerminal(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUSES.has(status);
 }
 
-export function getHiveDir(repoRoot: string): string {
-  return path.join(repoRoot, ".pi", "hive");
+export function getTroopDir(repoRoot: string): string {
+  return path.join(repoRoot, ".pi", "troop");
 }
 
 export function getRunDir(repoRoot: string, runId: string): string {
   assertValidId(runId, "runId");
-  return path.join(getHiveDir(repoRoot), runId);
+  return path.join(getTroopDir(repoRoot), runId);
 }
 
 function rowToSwarmRun(row: RunRow): SwarmRun {
   if (row.schema_version !== 1) {
     throw new Error(
-      `Unsupported pi-hive schemaVersion ${row.schema_version} for run "${row.id}"`,
+      `Unsupported pi-troop schemaVersion ${row.schema_version} for run "${row.id}"`,
     );
   }
   const run: SwarmRun = {
@@ -445,17 +445,17 @@ function rowToBlackboardEntry(row: BlackboardRow): BlackboardEntry {
 }
 
 export function listRuns(repoRoot: string): SwarmRun[] {
-  const hiveDir = getHiveDir(repoRoot);
-  if (!existsSync(hiveDir)) return [];
+  const troopDir = getTroopDir(repoRoot);
+  if (!existsSync(troopDir)) return [];
 
-  const entries = readdirSync(hiveDir, { withFileTypes: true });
+  const entries = readdirSync(troopDir, { withFileTypes: true });
   const runs: SwarmRun[] = [];
 
   for (const dirent of entries) {
     if (!dirent.isDirectory()) continue;
     if (!VALID_ID_REGEX.test(dirent.name)) continue;
 
-    const dbPath = path.join(hiveDir, dirent.name, "state.sqlite");
+    const dbPath = path.join(troopDir, dirent.name, "state.sqlite");
     if (!existsSync(dbPath)) continue;
 
     let db: DatabaseSync | undefined;
@@ -489,13 +489,13 @@ export function findActiveRun(repoRoot: string): SwarmRun | undefined {
   const active = listRuns(repoRoot).filter((r) => !isRunTerminal(r.status));
   if (active.length > 1) {
     throw new Error(
-      `Multiple active non-terminal pi-hive runs found in ${repoRoot}: ${active.map((r) => `${r.id} (${r.status})`).join(", ")}`,
+      `Multiple active non-terminal pi-troop runs found in ${repoRoot}: ${active.map((r) => `${r.id} (${r.status})`).join(", ")}`,
     );
   }
   return active[0];
 }
 
-export class HiveStore {
+export class TroopStore {
   readonly repoRoot: string;
   readonly runId: string;
   readonly runDir: string;
@@ -584,7 +584,7 @@ export class HiveStore {
       const existingActive = findActiveRun(this.repoRoot);
       if (existingActive && existingActive.id !== this.runId) {
         throw new Error(
-          `Active pi-hive run "${existingActive.id}" (${existingActive.status}) already exists in ${this.repoRoot}. Use /hive status, /hive resume, or /hive abort first.`,
+          `Active pi-troop run "${existingActive.id}" (${existingActive.status}) already exists in ${this.repoRoot}. Use /troop status, /troop resume, or /troop abort first.`,
         );
       }
     }
@@ -603,7 +603,7 @@ export class HiveStore {
       id: this.runId,
       goal: input.goal,
       baseCommit: input.baseCommit,
-      integrationBranch: `hive/${this.runId}/integration`,
+      integrationBranch: `troop/${this.runId}/integration`,
       expectedIntegrationSha: input.expectedIntegrationSha ?? input.baseCommit,
       contractVersion: input.contractVersion ?? 0,
       contractSha256: input.contractSha256 ?? "",
@@ -1336,18 +1336,18 @@ export class HiveStore {
     return { markdown, sha256: actualSha };
   }
 
-  appendEvent(event: HiveEvent): void {
+  appendEvent(event: TroopEvent): void {
     appendFileSync(this.eventsPath, `${JSON.stringify(event)}\n`, "utf8");
   }
 
-  readEvents(): HiveEvent[] {
+  readEvents(): TroopEvent[] {
     if (!existsSync(this.eventsPath)) return [];
     const raw = readFileSync(this.eventsPath, "utf8");
-    const events: HiveEvent[] = [];
+    const events: TroopEvent[] = [];
     for (const line of raw.split("\n")) {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
-      events.push(JSON.parse(trimmed) as HiveEvent);
+      events.push(JSON.parse(trimmed) as TroopEvent);
     }
     return events;
   }

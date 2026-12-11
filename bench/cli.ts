@@ -39,7 +39,7 @@ function formatDuration(ms: number): string {
 
 function formatHelpText(): string {
   return [
-    "pi-hive synthetic dogfood benchmark CLI",
+    "pi-troop synthetic dogfood benchmark CLI",
     "",
     "Usage:",
     "  node bench/cli.ts list [--json]",
@@ -303,14 +303,14 @@ export async function runCli(
           dirArg,
         );
 
-        const piHiveRoot = getRepoPackageRoot();
-        const cliPath = path.join(piHiveRoot, "bench", "cli.ts");
+        const piTroopRoot = getRepoPackageRoot();
+        const cliPath = path.join(piTroopRoot, "bench", "cli.ts");
         const singleLineGoal = scenario.goal.replace(/\s*\n\s*/g, " ").trim();
         const escapedGoal = singleLineGoal
           .replace(/\\/g, "\\\\")
           .replace(/"/g, '\\"');
-        const hiveCommand = `/hive run "${escapedGoal}"`;
-        const gradeCommand = `node ${shellQuote(cliPath)} grade ${scenario.id} --repo ${shellQuote(repoRoot)} --ref hive/<runId>/integration`;
+        const troopCommand = `/troop run "${escapedGoal}"`;
+        const gradeCommand = `node ${shellQuote(cliPath)} grade ${scenario.id} --repo ${shellQuote(repoRoot)} --ref troop/<runId>/integration`;
 
         if (parsed.booleans.has("--json")) {
           writeOut(
@@ -321,7 +321,7 @@ export async function runCli(
                 repoRoot,
                 baseCommit,
                 goal: scenario.goal,
-                hiveCommand,
+                troopCommand,
                 gradeCommand,
               },
               null,
@@ -338,9 +338,9 @@ export async function runCli(
           "",
           "Live Pi dogfooding instructions:",
           `  1. cd ${shellQuote(repoRoot)}`,
-          `  2. pi -e ${shellQuote(piHiveRoot)}`,
-          `  3. ${hiveCommand}`,
-          "  4. Grade the integration branch (or omit --ref after /hive apply):",
+          `  2. pi -e ${shellQuote(piTroopRoot)}`,
+          `  3. ${troopCommand}`,
+          "  4. Grade the integration branch (or omit --ref after /troop apply):",
           `     ${gradeCommand}`,
           "",
         ];

@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
-import { HiveController } from "../src/controller.ts";
+import { TroopController } from "../src/controller.ts";
 import { countFailedAttempts, countInterruptedAttempts } from "../src/dag.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import type { ScoutDraft, VerifierVerdict } from "../src/types.ts";
@@ -23,7 +23,7 @@ import {
 } from "../src/worktree.ts";
 
 const tempDirs: string[] = [];
-const controllersToClose: HiveController[] = [];
+const controllersToClose: TroopController[] = [];
 
 function makeTempDir(prefix: string): string {
   const dir = mkdtempSync(path.join(tmpdir(), prefix));
@@ -47,8 +47,8 @@ function git(cwd: string, args: string[]): string {
 }
 
 function initTempGitRepo(): { repoRoot: string; cacheRoot: string; baseCommit: string } {
-  const repoRoot = makeTempDir("pi-hive-ctrl-repo-");
-  const cacheRoot = makeTempDir("pi-hive-ctrl-cache-");
+  const repoRoot = makeTempDir("pi-troop-ctrl-repo-");
+  const cacheRoot = makeTempDir("pi-troop-ctrl-cache-");
   git(repoRoot, ["init", "-b", "main"]);
   mkdirSync(path.join(repoRoot, "src"), { recursive: true });
   writeFileSync(path.join(repoRoot, "README.md"), "# Test Repo\n", "utf8");
@@ -84,7 +84,7 @@ afterEach(async () => {
   }
 });
 
-describe("HiveController end-to-end & fault-injection suite", () => {
+describe("TroopController end-to-end & fault-injection suite", () => {
   it("1. runs happy-path multi-wave DAG with blackboard visibility, verify commands, fresh verifier, diff & apply", async () => {
     const { repoRoot, cacheRoot } = initTempGitRepo();
     const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
@@ -140,14 +140,14 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: async (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({
             structuredOutput: draft,
             usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.01 },
           });
           return;
         }
-        if (req.agent === "hive-verifier") {
+        if (req.agent === "troop-verifier") {
           handle.complete({
             structuredOutput: passVerdict(),
             usage: { inputTokens: 80, outputTokens: 20, costUsd: 0.005 },
@@ -155,7 +155,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
           return;
         }
 
-        // hive-worker: verify binding file & bridge
+        // troop-worker: verify binding file & bridge
         const binding = readWorkerBinding(req.cwd);
         const bridge = getRunBridge(binding.runId)!;
         assert.ok(bridge, "in-process controller bridge should be registered");
@@ -206,7 +206,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       },
     });
 
-    const { controller, draft: scouted } = await HiveController.startScout(
+    const { controller, draft: scouted } = await TroopController.startScout(
       "Build modular feature",
       { repoRoot, runner, worktreeManager: wm },
     );
@@ -240,7 +240,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
     assert.equal(await wm.resolveRef(integrationRef(controller.runId)), null);
 
     // Regression (#21.1): openRun succeeds on cleaned terminal runs even after branches are deleted
-    const reopened = await HiveController.openRun(controller.runId, {
+    const reopened = await TroopController.openRun(controller.runId, {
       repoRoot,
       runner,
       worktreeManager: wm,
@@ -280,7 +280,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({ structuredOutput: draft });
           return;
         }
@@ -308,7 +308,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       },
     });
 
-    const { controller, draft: scouted } = await HiveController.startScout(
+    const { controller, draft: scouted } = await TroopController.startScout(
       "Scope test",
       { repoRoot, runner, worktreeManager: wm },
     );
@@ -375,11 +375,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({ structuredOutput: draft });
           return;
         }
-        if (req.agent === "hive-verifier") {
+        if (req.agent === "troop-verifier") {
           verifierRuns++;
           // t2 must NEVER invoke verifier!
           assert.match(req.nodeId, /^t1:verify:/);
@@ -429,7 +429,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       },
     });
 
-    const { controller, draft: scouted } = await HiveController.startScout(
+    const { controller, draft: scouted } = await TroopController.startScout(
       "Verify bounces test",
       { repoRoot, runner, worktreeManager: wm },
     );
@@ -477,11 +477,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({ structuredOutput: draft });
           return;
         }
-        if (req.agent === "hive-verifier") {
+        if (req.agent === "troop-verifier") {
           verifierStep++;
           // Calls 1 & 2 (initial + 1 retry): out-of-scope blocker -> triggers verifier_error!
           if (verifierStep <= 2) {
@@ -532,7 +532,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       },
     });
 
-    const { controller, draft: scouted } = await HiveController.startScout(
+    const { controller, draft: scouted } = await TroopController.startScout(
       "Verifier escalation test",
       {
         repoRoot,
@@ -626,7 +626,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({
             structuredOutput: draft,
             usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.02 },
@@ -651,7 +651,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
     });
 
     // Set maxBudgetUsd = 0.20 (enough for initial wave) and maxRetriesPerTask = 0
-    const { controller, draft: scouted } = await HiveController.startScout(
+    const { controller, draft: scouted } = await TroopController.startScout(
       "Partial failure & ceiling test",
       {
         repoRoot,
@@ -758,14 +758,14 @@ describe("HiveController end-to-end & fault-injection suite", () => {
     // First runner: never completes workers so we can simulate mid-flight crash cleanly
     const runner1 = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({ structuredOutput: draft });
         }
         // Leave workers hanging as "running"
       },
     });
 
-    const { controller: c1, draft: scouted } = await HiveController.startScout(
+    const { controller: c1, draft: scouted } = await TroopController.startScout(
       "Recovery test",
       { repoRoot, runner: runner1, worktreeManager: wm, config: { maxConcurrency: 1 } },
     );
@@ -832,7 +832,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     // Open with fresh runner (unknown previous runs -> t1 is dead/interrupted)
     const runner2 = new FakeRunnerAdapter();
-    const c2 = await HiveController.openRun(runId, {
+    const c2 = await TroopController.openRun(runId, {
       repoRoot,
       runner: runner2,
       worktreeManager: wm,
@@ -927,7 +927,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           scoutCalls++;
           if (scoutCalls === 1) {
             handle.complete({ structuredOutput: initialDraft });
@@ -950,7 +950,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       },
     });
 
-    const { controller, draft } = await HiveController.startScout(
+    const { controller, draft } = await TroopController.startScout(
       "Final verify diagnosis test",
       { repoRoot, runner, worktreeManager: wm },
     );
@@ -1003,7 +1003,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       };
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             handle.complete({ structuredOutput: draft });
             return;
           }
@@ -1012,7 +1012,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const { controller, draft: scouted } = await HiveController.startScout("Diff regression", {
+      const { controller, draft: scouted } = await TroopController.startScout("Diff regression", {
         repoRoot,
         runner,
         worktreeManager: wm,
@@ -1059,11 +1059,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             handle.complete({ structuredOutput: draft });
             return;
           }
-          if (req.agent === "hive-verifier") {
+          if (req.agent === "troop-verifier") {
             verifierSpawns++;
             resolveVerifierStarted();
             // Leave verifier running until pause({ stopActive: true }) stops it!
@@ -1074,7 +1074,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const { controller, draft: scouted } = await HiveController.startScout("Pause verifier test", {
+      const { controller, draft: scouted } = await TroopController.startScout("Pause verifier test", {
         repoRoot,
         runner,
         worktreeManager: wm,
@@ -1138,12 +1138,12 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       let verifierCalls = 0;
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             scoutCalls++;
             handle.complete({ structuredOutput: scoutCalls === 1 ? draft : diagDraft });
             return;
           }
-          if (req.agent === "hive-verifier") {
+          if (req.agent === "troop-verifier") {
             verifierCalls++;
             if (verifierCalls === 1) {
               handle.complete({
@@ -1169,7 +1169,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const { controller, draft: scouted } = await HiveController.startScout("Auto-splice diagnosis", {
+      const { controller, draft: scouted } = await TroopController.startScout("Auto-splice diagnosis", {
         repoRoot,
         runner,
         worktreeManager: wm,
@@ -1218,7 +1218,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       // Fail worktreeSetupCommand ONLY inside verify worktree to simulate unexpected Step 3 exception
       const runner = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             handle.complete({ structuredOutput: draft });
             return;
           }
@@ -1227,7 +1227,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const { controller, draft: scouted } = await HiveController.startScout("Merge lane error test", {
+      const { controller, draft: scouted } = await TroopController.startScout("Merge lane error test", {
         repoRoot,
         runner,
         worktreeManager: wm,
@@ -1278,7 +1278,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       let attemptCount = 0;
       const runner1 = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             handle.complete({ structuredOutput: draft });
             return;
           }
@@ -1288,7 +1288,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const { controller, draft: scouted } = await HiveController.startScout("Persist retry context", {
+      const { controller, draft: scouted } = await TroopController.startScout("Persist retry context", {
         repoRoot,
         runner: runner1,
         worktreeManager: wm,
@@ -1315,7 +1315,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const reloaded = await HiveController.openRun(runId, {
+      const reloaded = await TroopController.openRun(runId, {
         repoRoot,
         runner: runner2,
         worktreeManager: wm,
@@ -1388,11 +1388,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
       const runner1 = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             handle.complete({ structuredOutput: draft });
             return;
           }
-          if (req.agent === "hive-worker") {
+          if (req.agent === "troop-worker") {
             if (req.nodeId.startsWith("t1:")) {
               writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
             } else {
@@ -1422,7 +1422,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const { controller, draft: scouted } = await HiveController.startScout("Persist escalation target", {
+      const { controller, draft: scouted } = await TroopController.startScout("Persist escalation target", {
         repoRoot,
         runner: runner1,
         worktreeManager: wm,
@@ -1443,11 +1443,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
       const runner2 = new FakeRunnerAdapter({
         onSpawn: (req, handle) => {
-          if (req.agent === "hive-scout") {
+          if (req.agent === "troop-scout") {
             handle.complete({ structuredOutput: diagDraft });
             return;
           }
-          if (req.agent === "hive-worker") {
+          if (req.agent === "troop-worker") {
             writeRelFile(req.cwd, "src/other.ts", "export const other = 2;\n");
             handle.complete();
             return;
@@ -1456,7 +1456,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         },
       });
 
-      const reloaded = await HiveController.openRun(runId, {
+      const reloaded = await TroopController.openRun(runId, {
         repoRoot,
         runner: runner2,
         worktreeManager: wm,
@@ -1485,7 +1485,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         "t2 should integrate cleanly on attempt 1 after remediation without spurious rebase_conflict retries",
       );
       assert.equal(
-        runner2.getRequestsForAgent("hive-worker").length,
+        runner2.getRequestsForAgent("troop-worker").length,
         1,
         "only t_fix_reloaded should spawn a worker after reload",
       );
@@ -1522,7 +1522,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
     const runner = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
-        if (req.agent === "hive-scout") {
+        if (req.agent === "troop-scout") {
           handle.complete({ structuredOutput: draft });
           return;
         }
@@ -1531,7 +1531,7 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       },
     });
 
-    const { controller, draft: scouted } = await HiveController.startScout("Stall watchdog test", {
+    const { controller, draft: scouted } = await TroopController.startScout("Stall watchdog test", {
       repoRoot,
       runner,
       worktreeManager: wm,
@@ -1559,13 +1559,13 @@ describe("HiveController end-to-end & fault-injection suite", () => {
     assert.equal(stallAlerts.length, 1);
     assert.equal(stallAlerts[0].level, "warning");
     assert.match(stallAlerts[0].message, /task "t1"/);
-    assert.match(stallAlerts[0].message, /\/hive pause --stop-active/);
+    assert.match(stallAlerts[0].message, /\/troop pause --stop-active/);
 
     const events = controller.store.readEvents();
     const stallEvents = events.filter((e) => e.type === "stall_detected");
     assert.equal(stallEvents.length, 1);
     assert.equal(stallEvents[0].taskId, "t1");
-    assert.equal(stallEvents[0].role, "hive-worker");
+    assert.equal(stallEvents[0].role, "troop-worker");
 
     // Completing the worker clears the watchdog and finishes cleanly.
     writeRelFile(workerCwd, "src/a.ts", "export const a = 1;\n");

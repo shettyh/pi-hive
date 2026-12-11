@@ -14,11 +14,11 @@ import {
   validateDag,
 } from "../src/dag.ts";
 import {
-  HiveStore,
+  TroopStore,
   MAX_BLACKBOARD_ENTRIES_PER_ATTEMPT,
   MAX_BLACKBOARD_SUMMARY_LENGTH,
   findActiveRun,
-  getHiveDir,
+  getTroopDir,
   getRunDir,
   listRuns,
 } from "../src/store.ts";
@@ -27,7 +27,7 @@ import type { TaskAttempt, TaskNode } from "../src/types.ts";
 const tempDirs: string[] = [];
 
 function makeTempRepo(): string {
-  const dir = mkdtempSync(path.join(tmpdir(), "pi-hive-store-dag-"));
+  const dir = mkdtempSync(path.join(tmpdir(), "pi-troop-store-dag-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -71,15 +71,15 @@ function makeAttempt(
   };
 }
 
-describe("HiveStore SQLite WAL persistence & transactions", () => {
+describe("TroopStore SQLite WAL persistence & transactions", () => {
   it("creates, reads, updates runs, tracks budget, and enforces single active run per repo", () => {
     const repo = makeTempRepo();
-    assert.equal(getHiveDir(repo), path.join(repo, ".pi", "hive"));
-    assert.equal(getRunDir(repo, "run-1"), path.join(repo, ".pi", "hive", "run-1"));
+    assert.equal(getTroopDir(repo), path.join(repo, ".pi", "troop"));
+    assert.equal(getRunDir(repo, "run-1"), path.join(repo, ".pi", "troop", "run-1"));
     assert.deepEqual(listRuns(repo), []);
     assert.equal(findActiveRun(repo), undefined);
 
-    const store1 = new HiveStore(repo, "run-1");
+    const store1 = new TroopStore(repo, "run-1");
     try {
       const created = store1.createRun({
         goal: "Refactor auth",
@@ -88,7 +88,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
       });
       assert.equal(created.schemaVersion, 1);
       assert.equal(created.id, "run-1");
-      assert.equal(created.integrationBranch, "hive/run-1/integration");
+      assert.equal(created.integrationBranch, "troop/run-1/integration");
       assert.equal(created.expectedIntegrationSha, "abc123");
       assert.equal(created.status, "scouting");
       assert.equal(created.config.maxConcurrency, 3);
@@ -100,11 +100,11 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
       assert.equal(listRuns(repo).length, 1);
 
       // Second active run in same repo is rejected
-      const store2 = new HiveStore(repo, "run-2");
+      const store2 = new TroopStore(repo, "run-2");
       try {
         assert.throws(
           () => store2.createRun({ goal: "Second run", baseCommit: "abc123" }),
-          /Active pi-hive run "run-1"/,
+          /Active pi-troop run "run-1"/,
         );
       } finally {
         store2.close();
@@ -152,7 +152,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
       store1.updateRun({ status: "completed" });
       assert.equal(findActiveRun(repo), undefined);
 
-      const store2b = new HiveStore(repo, "run-2");
+      const store2b = new TroopStore(repo, "run-2");
       try {
         const run2 = store2b.createRun({
           goal: "Second run",
@@ -172,7 +172,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
 
   it("rolls back failed transactions (top-level and nested savepoints)", () => {
     const repo = makeTempRepo();
-    const store = new HiveStore(repo, "tx-test");
+    const store = new TroopStore(repo, "tx-test");
     try {
       store.createRun({ goal: "Tx test", baseCommit: "abc" });
       store.insertTasks([
@@ -219,7 +219,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
 
   it("persists tasks, attempts, contracts.md SHA-256 verification, and events.jsonl", () => {
     const repo = makeTempRepo();
-    const store = new HiveStore(repo, "artifacts-1");
+    const store = new TroopStore(repo, "artifacts-1");
     try {
       store.createRun({ goal: "Persist artifacts", baseCommit: "1111" });
       store.insertTasks([
@@ -301,7 +301,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
 
   it("issues, validates (only while task is running), and revokes attempt tokens", () => {
     const repo = makeTempRepo();
-    const store = new HiveStore(repo, "tokens-1");
+    const store = new TroopStore(repo, "tokens-1");
     try {
       store.createRun({ goal: "Tokens", baseCommit: "1111" });
       store.insertTasks([
@@ -355,7 +355,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
 
   it("enforces blackboard visibility (provisional/committed/discarded), sinceId, and rate/size caps", () => {
     const repo = makeTempRepo();
-    const store = new HiveStore(repo, "bb-1");
+    const store = new TroopStore(repo, "bb-1");
     try {
       store.createRun({ goal: "Blackboard", baseCommit: "1111" });
 
@@ -484,7 +484,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
 
   it("supports addTask({ beforeTaskId }) splicing, ready->pending demotion, and cycle rejection", () => {
     const repo = makeTempRepo();
-    const store = new HiveStore(repo, "splice-1");
+    const store = new TroopStore(repo, "splice-1");
     try {
       store.createRun({ goal: "Splice", baseCommit: "1111" });
       store.insertTasks([
@@ -582,7 +582,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
 
   it("persists task retry context and lastEscalatedTaskId in SQLite across reopens", () => {
     const repo = makeTempRepo();
-    const store = new HiveStore(repo, "run-persist-meta");
+    const store = new TroopStore(repo, "run-persist-meta");
     try {
       store.createRun({ goal: "persist meta", baseCommit: "abc123" });
       store.insertTasks([
@@ -610,7 +610,7 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
       store.close();
     }
 
-    const reopened = new HiveStore(repo, "run-persist-meta");
+    const reopened = new TroopStore(repo, "run-persist-meta");
     try {
       assert.deepEqual(reopened.getTaskRetryContext("t1"), {
         failedCommand: "npm test",
@@ -665,7 +665,7 @@ describe("DAG validation, state recomputation, and attempt accounting", () => {
     assert.ok(badRes.errors.length >= 4);
   });
 
-  it("recomputes pending<->ready, transitive blocked, /hive retry unblocking, and skip flags", () => {
+  it("recomputes pending<->ready, transitive blocked, /troop retry unblocking, and skip flags", () => {
     // 1. Initial readiness & transitive blocking when t1 fails
     const failedGraph = [
       makeTask({ id: "t0", ownedPaths: ["src/0.ts"], status: "integrated" }),
@@ -683,7 +683,7 @@ describe("DAG validation, state recomputation, and attempt accounting", () => {
     ]);
     // Running task t5 is untouched!
 
-    // 2. /hive retry t1 -> t1 becomes ready, transitive dependents unblock to pending
+    // 2. /troop retry t1 -> t1 becomes ready, transitive dependents unblock to pending
     const retriedGraph = [
       makeTask({ id: "t0", ownedPaths: ["src/0.ts"], status: "integrated" }),
       makeTask({ id: "t1", dependsOn: ["t0"], ownedPaths: ["src/1.ts"], status: "ready" }),
@@ -732,7 +732,7 @@ describe("DAG validation, state recomputation, and attempt accounting", () => {
     assert.equal(countFailedAttempts(task), 3);
     assert.equal(countInterruptedAttempts(task), 2);
 
-    // After manual /hive retry resetting budget at attempt 6:
+    // After manual /troop retry resetting budget at attempt 6:
     const resetTask: TaskNode = {
       ...task,
       retryResetAttempt: 6,

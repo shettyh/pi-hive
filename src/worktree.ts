@@ -242,24 +242,24 @@ export interface ApplyIntegrationResult {
 
 export function integrationBranch(runId: string): string {
   assertValidId(runId, "runId");
-  return `hive/${runId}/integration`;
+  return `troop/${runId}/integration`;
 }
 
 export function integrationRef(runId: string): string {
   assertValidId(runId, "runId");
-  return `refs/heads/hive/${runId}/integration`;
+  return `refs/heads/troop/${runId}/integration`;
 }
 
 export function taskBranch(runId: string, taskId: string): string {
   assertValidId(runId, "runId");
   assertValidId(taskId, "taskId");
-  return `hive/${runId}/tasks/${taskId}`;
+  return `troop/${runId}/tasks/${taskId}`;
 }
 
 export function taskRef(runId: string, taskId: string): string {
   assertValidId(runId, "runId");
   assertValidId(taskId, "taskId");
-  return `refs/heads/hive/${runId}/tasks/${taskId}`;
+  return `refs/heads/troop/${runId}/tasks/${taskId}`;
 }
 
 export function attemptRef(
@@ -272,7 +272,7 @@ export function attemptRef(
   if (!Number.isInteger(attempt) || attempt < 1) {
     throw new Error(`Invalid attempt "${String(attempt)}": must be an integer >= 1`);
   }
-  return `refs/hive/${runId}/attempts/${taskId}/${attempt}`;
+  return `refs/troop/${runId}/attempts/${taskId}/${attempt}`;
 }
 
 export function resolveWorktreeCacheRoot(
@@ -280,16 +280,16 @@ export function resolveWorktreeCacheRoot(
   platform: NodeJS.Platform = process.platform,
   homeDir: string = os.homedir(),
 ): string {
-  const override = env.PI_HIVE_WORKTREE_ROOT?.trim();
+  const override = env.PI_TROOP_WORKTREE_ROOT?.trim();
   if (override) {
     return path.resolve(override);
   }
   if (platform === "darwin") {
-    return path.join(homeDir, "Library", "Caches", "pi-hive", "worktrees");
+    return path.join(homeDir, "Library", "Caches", "pi-troop", "worktrees");
   }
   const xdg = env.XDG_CACHE_HOME?.trim();
   const cacheBase = xdg ? path.resolve(xdg) : path.join(homeDir, ".cache");
-  return path.join(cacheBase, "pi-hive", "worktrees");
+  return path.join(cacheBase, "pi-troop", "worktrees");
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +780,7 @@ async function resolveFallbackIdentityArgs(cwd: string): Promise<string[]> {
       allowFailure: true,
     });
     if (nameRes.code !== 0 || !nameRes.stdout.trim()) {
-      args.push("-c", "user.name=pi-hive");
+      args.push("-c", "user.name=pi-troop");
     }
   }
   if (!hasEmailEnv) {
@@ -788,7 +788,7 @@ async function resolveFallbackIdentityArgs(cwd: string): Promise<string[]> {
       allowFailure: true,
     });
     if (emailRes.code !== 0 || !emailRes.stdout.trim()) {
-      args.push("-c", "user.email=pi-hive@local");
+      args.push("-c", "user.email=pi-troop@local");
     }
   }
   return args;
@@ -914,11 +914,11 @@ export class WorktreeManager {
 
     const hasEntry = content
       .split(/\r?\n/)
-      .some((line) => line.trim() === ".pi/hive/");
+      .some((line) => line.trim() === ".pi/troop/");
     if (!hasEntry) {
       const prefix =
         content.length === 0 || content.endsWith("\n") ? "" : "\n";
-      await fs.writeFile(excludePath, `${content}${prefix}.pi/hive/\n`, "utf8");
+      await fs.writeFile(excludePath, `${content}${prefix}.pi/troop/\n`, "utf8");
     }
     return excludePath;
   }
@@ -928,7 +928,7 @@ export class WorktreeManager {
       await gitExec(worktreePath, [
         "rev-parse",
         "--git-path",
-        "pi-hive-binding.json",
+        "pi-troop-binding.json",
       ])
     ).stdout.trim();
     return path.resolve(worktreePath, raw);
@@ -1255,7 +1255,7 @@ export class WorktreeManager {
   async pruneTaskAttemptRefs(runId: string, taskId: string): Promise<number> {
     assertValidId(runId, "runId");
     assertValidId(taskId, "taskId");
-    const prefix = `refs/hive/${runId}/attempts/${taskId}`;
+    const prefix = `refs/troop/${runId}/attempts/${taskId}`;
     const res = await gitExec(this.repoRoot, [
       "for-each-ref",
       "--format=%(refname)",
@@ -1308,7 +1308,7 @@ export class WorktreeManager {
     const attemptRefsRes = await gitExec(this.repoRoot, [
       "for-each-ref",
       "--format=%(refname)",
-      `refs/hive/${runId}/attempts`,
+      `refs/troop/${runId}/attempts`,
     ]);
     for (const ref of attemptRefsRes.stdout
       .split("\n")
@@ -1321,7 +1321,7 @@ export class WorktreeManager {
       const taskBranchesRes = await gitExec(this.repoRoot, [
         "for-each-ref",
         "--format=%(refname)",
-        `refs/heads/hive/${runId}/tasks`,
+        `refs/heads/troop/${runId}/tasks`,
       ]);
       for (const ref of taskBranchesRes.stdout
         .split("\n")
@@ -1956,7 +1956,7 @@ export class WorktreeManager {
     const wtPath = this.workerWorktreePath(opts.runId, opts.taskId);
     const expectedRef = taskRef(opts.runId, opts.taskId);
 
-    // 1. Assert HEAD is attached to refs/heads/hive/<runId>/tasks/<taskId>.
+    // 1. Assert HEAD is attached to refs/heads/troop/<runId>/tasks/<taskId>.
     const symRes = await gitExec(wtPath, ["symbolic-ref", "-q", "HEAD"], {
       allowFailure: true,
     });
@@ -2035,7 +2035,7 @@ export class WorktreeManager {
       if (cachedQuiet.code === 1) {
         await this.commitWithHygiene(
           wtPath,
-          `pi-hive: snapshot ${opts.taskId}`,
+          `pi-troop: snapshot ${opts.taskId}`,
         );
         autoCommitted = true;
       }
@@ -2422,7 +2422,7 @@ export class WorktreeManager {
 
     await this.commitWithHygiene(
       verifyPath,
-      `pi-hive: integrate ${opts.taskId}`,
+      `pi-troop: integrate ${opts.taskId}`,
     );
     const candidateCommitSha = (
       await gitExec(verifyPath, ["rev-parse", "HEAD"])

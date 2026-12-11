@@ -36,15 +36,13 @@ import {
   type WorkerRetryContext,
 } from "./prompts.ts";
 import {
-  HiveStore,
+  TroopStore,
   findActiveRun,
   isRunTerminal,
 } from "./store.ts";
 import type {
   AttemptOutcome,
   BlackboardEntry,
-  HiveEvent,
-  HiveRole,
   PauseReason,
   RunConfig,
   RunStatus,
@@ -56,6 +54,8 @@ import type {
   SwarmRun,
   TaskAttempt,
   TaskNode,
+  TroopEvent,
+  TroopRole,
   VerifierVerdict,
 } from "./types.ts";
 import {
@@ -69,16 +69,16 @@ import {
   type DiffStatAndPatchResult,
 } from "./worktree.ts";
 
-export interface HiveControllerOptions {
+export interface TroopControllerOptions {
   repoRoot: string;
   cwd?: string;
   runner: RunnerAdapter;
   worktreeManager?: WorktreeManager;
-  onStateChange?: (snapshot: HiveStatusSnapshot) => void;
+  onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   onAlert?: (message: string, level: "info" | "warning" | "error") => void;
 }
 
-export interface HiveStatusSnapshot {
+export interface TroopStatusSnapshot {
   run: SwarmRun;
   tasks: TaskNode[];
   blackboardCount: number;
@@ -143,14 +143,14 @@ interface PinnedRunIntegrity {
 interface PendingDelegationWaiter {
   requestId: string;
   runId?: string;
-  role: HiveRole;
+  role: TroopRole;
   taskId?: string;
   resolve: (event: RunnerEvent) => void;
 }
 
 interface ChildWatchdogEntry {
   requestId: string;
-  role: HiveRole;
+  role: TroopRole;
   taskId?: string;
   runnerRunId?: string;
   label: string;
@@ -193,14 +193,14 @@ function writeFileAtomic(filePath: string, content: string): void {
   renameSync(tmpPath, filePath);
 }
 
-export class HiveController {
+export class TroopController {
   readonly runId: string;
   readonly repoRoot: string;
-  readonly store: HiveStore;
+  readonly store: TroopStore;
   readonly worktree: WorktreeManager;
   readonly runner: RunnerAdapter;
 
-  private readonly onStateChange?: (snapshot: HiveStatusSnapshot) => void;
+  private readonly onStateChange?: (snapshot: TroopStatusSnapshot) => void;
   private readonly onAlert?: (
     message: string,
     level: "info" | "warning" | "error",
@@ -232,9 +232,9 @@ export class HiveController {
 
   private constructor(
     runId: string,
-    store: HiveStore,
+    store: TroopStore,
     worktree: WorktreeManager,
-    opts: HiveControllerOptions,
+    opts: TroopControllerOptions,
   ) {
     this.runId = runId;
     this.repoRoot = worktree.repoRoot;
@@ -252,7 +252,7 @@ export class HiveController {
   // -------------------------------------------------------------------------
 
   private static async resolveWorktreeManager(
-    opts: HiveControllerOptions,
+    opts: TroopControllerOptions,
   ): Promise<WorktreeManager> {
     if (opts.worktreeManager) {
       return opts.worktreeManager;
@@ -262,25 +262,25 @@ export class HiveController {
 
   static async startScout(
     goal: string,
-    opts: HiveControllerOptions & { config?: Partial<RunConfig> },
-  ): Promise<{ controller: HiveController; draft: ScoutDraft }> {
+    opts: TroopControllerOptions & { config?: Partial<RunConfig> },
+  ): Promise<{ controller: TroopController; draft: ScoutDraft }> {
     const trimmedGoal = goal.trim();
     if (!trimmedGoal) {
       throw new Error("Goal must be a non-empty string");
     }
 
-    const worktree = await HiveController.resolveWorktreeManager(opts);
+    const worktree = await TroopController.resolveWorktreeManager(opts);
     const active = findActiveRun(worktree.repoRoot);
     if (active) {
       throw new Error(
-        `Active pi-hive run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Use /hive status, /hive resume, or /hive abort first.`,
+        `Active pi-troop run "${active.id}" (${active.status}) already exists in ${worktree.repoRoot}. Use /troop status, /troop resume, or /troop abort first.`,
       );
     }
 
     await worktree.ensureGitExclude();
     const runId = generateRunId();
-    const store = new HiveStore(worktree.repoRoot, runId);
-    const controller = new HiveController(runId, store, worktree, opts);
+    const store = new TroopStore(worktree.repoRoot, runId);
+    const controller = new TroopController(runId, store, worktree, opts);
 
     const run = store.createRun({
       goal: trimmedGoal,
@@ -333,28 +333,28 @@ export class HiveController {
   }
 
   static async openActive(
-    opts: HiveControllerOptions,
-  ): Promise<HiveController | null> {
-    const worktree = await HiveController.resolveWorktreeManager(opts);
+    opts: TroopControllerOptions,
+  ): Promise<TroopController | null> {
+    const worktree = await TroopController.resolveWorktreeManager(opts);
     const active = findActiveRun(worktree.repoRoot);
     if (!active) return null;
-    return HiveController.openRun(active.id, { ...opts, worktreeManager: worktree });
+    return TroopController.openRun(active.id, { ...opts, worktreeManager: worktree });
   }
 
   static async openRun(
     runId: string,
-    opts: HiveControllerOptions,
-  ): Promise<HiveController> {
+    opts: TroopControllerOptions,
+  ): Promise<TroopController> {
     assertValidId(runId, "runId");
-    const worktree = await HiveController.resolveWorktreeManager(opts);
-    const store = new HiveStore(worktree.repoRoot, runId);
+    const worktree = await TroopController.resolveWorktreeManager(opts);
+    const store = new TroopStore(worktree.repoRoot, runId);
     const existing = store.getRun();
     if (!existing) {
       store.close();
       throw new Error(`Run "${runId}" does not exist in ${worktree.repoRoot}`);
     }
 
-    const controller = new HiveController(runId, store, worktree, opts);
+    const controller = new TroopController(runId, store, worktree, opts);
     try {
       await controller.reconcileOnOpen();
     } catch (err) {
@@ -480,10 +480,10 @@ export class HiveController {
         }
         this.armStallWatchdog({
           requestId: meta.requestId,
-          role: "hive-worker",
+          role: "troop-worker",
           taskId: task.id,
           runnerRunId: activeRunId,
-          label: `hive ${task.id} #${nextAttempt}`,
+          label: `troop ${task.id} #${nextAttempt}`,
         });
         this.appendAudit({
           type: "recovery_action",
@@ -1204,7 +1204,7 @@ export class HiveController {
       }
     }
 
-    // 4. Issue bearer token & write <worktreeGitDir>/pi-hive-binding.json pre-spawn.
+    // 4. Issue bearer token & write <worktreeGitDir>/pi-troop-binding.json pre-spawn.
     const token = this.store.issueAttemptToken(task.id, attemptNum);
     const bindingPath = await this.worktree.getWorktreeBindingPath(wtPath);
     writeWorkerBinding(bindingPath, {
@@ -1264,19 +1264,19 @@ export class HiveController {
       retryContext,
     });
 
-    const roleModel = run.config.roleModels?.["hive-worker"];
+    const roleModel = run.config.roleModels?.["troop-worker"];
     const spawnReq: SpawnRequest = {
       ownerRunId: this.runId,
       nodeId: `${task.id}:work:${attemptNum}`,
       requestId,
-      agent: "hive-worker",
+      agent: "troop-worker",
       task: prompt,
       cwd: wtPath,
       context: "fresh",
-      label: `hive ${task.id} #${attemptNum}`,
+      label: `troop ${task.id} #${attemptNum}`,
       model: roleModel?.model,
       thinking: roleModel?.thinking,
-      hiveBinding: {
+      troopBinding: {
         runId: this.runId,
         taskId: task.id,
         attempt: attemptNum,
@@ -1297,9 +1297,9 @@ export class HiveController {
     this.activeWorkersByRequest.set(requestId, meta);
     this.armStallWatchdog({
       requestId,
-      role: "hive-worker",
+      role: "troop-worker",
       taskId: task.id,
-      label: spawnReq.label ?? `hive ${task.id} #${attemptNum}`,
+      label: spawnReq.label ?? `troop ${task.id} #${attemptNum}`,
     });
     this.emitStateChange();
 
@@ -1319,7 +1319,7 @@ export class HiveController {
         attempt: attemptNum,
         requestId,
         runnerRunId,
-        agent: "hive-worker",
+        agent: "troop-worker",
       });
     } catch (err) {
       this.clearStallWatchdog(requestId);
@@ -1366,7 +1366,7 @@ export class HiveController {
         const totalBudget = this.store.addBudgetUsage(event.usage, false);
         this.appendAudit({
           type: "budget_updated",
-          role: "hive-worker",
+          role: "troop-worker",
           runnerRunId: event.runId,
           usage: event.usage,
           totalBudget,
@@ -2346,7 +2346,7 @@ export class HiveController {
         return {
           kind: "return_to_queue_and_pause",
           pauseReason: this.pendingDrainPauseReason ?? "user",
-          diagnostic: `hive-verifier interrupted for task "${task.id}"`,
+          diagnostic: `troop-verifier interrupted for task "${task.id}"`,
         };
       }
 
@@ -2379,8 +2379,8 @@ export class HiveController {
           pauseReason: preCheck.blocked,
           diagnostic:
             preCheck.blocked === "budget_exceeded"
-              ? "Budget ceiling reached before spawning hive-verifier"
-              : "Spawn ceiling reached before spawning hive-verifier",
+              ? "Budget ceiling reached before spawning troop-verifier"
+              : "Spawn ceiling reached before spawning troop-verifier",
         };
       }
 
@@ -2396,17 +2396,17 @@ export class HiveController {
         schemaFeedback,
       });
 
-      const roleModel = preCheck.run!.config.roleModels?.["hive-verifier"];
+      const roleModel = preCheck.run!.config.roleModels?.["troop-verifier"];
       const requestId = randomUUID();
       const event = await this.spawnAndWaitDelegation({
         ownerRunId: this.runId,
         nodeId: `${task.id}:verify:${attemptNum}:${retry}`,
         requestId,
-        agent: "hive-verifier",
+        agent: "troop-verifier",
         task: prompt,
         cwd: verifyWt,
         context: "fresh",
-        label: `hive verify ${task.id} #${attemptNum}${retry > 0 ? ` (retry ${retry})` : ""}`,
+        label: `troop verify ${task.id} #${attemptNum}${retry > 0 ? ` (retry ${retry})` : ""}`,
         model: roleModel?.model,
         thinking: roleModel?.thinking,
         outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
@@ -2422,7 +2422,7 @@ export class HiveController {
           const totalBudget = this.store.addBudgetUsage(event.usage, false);
           this.appendAudit({
             type: "budget_updated",
-            role: "hive-verifier",
+            role: "troop-verifier",
             runnerRunId: event.runId,
             usage: event.usage!,
             totalBudget,
@@ -2440,7 +2440,7 @@ export class HiveController {
           return {
             kind: "return_to_queue_and_pause",
             pauseReason: this.pendingDrainPauseReason ?? "user",
-            diagnostic: `hive-verifier stopped for task "${task.id}": ${event.error ?? event.type}`,
+            diagnostic: `troop-verifier stopped for task "${task.id}": ${event.error ?? event.type}`,
           };
         }
         schemaFeedback = `Verifier run ended with "${event.type}": ${event.error ?? "unknown error"}`;
@@ -2448,7 +2448,7 @@ export class HiveController {
         return {
           kind: "return_to_queue_and_pause",
           pauseReason: "verifier_error",
-          diagnostic: `hive-verifier failed for task "${task.id}": ${schemaFeedback}`,
+          diagnostic: `troop-verifier failed for task "${task.id}": ${schemaFeedback}`,
         };
       }
 
@@ -2464,7 +2464,7 @@ export class HiveController {
         return {
           kind: "return_to_queue_and_pause",
           pauseReason: "verifier_error",
-          diagnostic: `hive-verifier returned invalid VerifierVerdict for task "${task.id}" after ${retry + 1} attempt(s):\n${schemaFeedback}`,
+          diagnostic: `troop-verifier returned invalid VerifierVerdict for task "${task.id}" after ${retry + 1} attempt(s):\n${schemaFeedback}`,
         };
       }
 
@@ -2519,7 +2519,7 @@ export class HiveController {
     return {
       kind: "return_to_queue_and_pause",
       pauseReason: "verifier_error",
-      diagnostic: `hive-verifier exhausted retries for task "${task.id}"`,
+      diagnostic: `troop-verifier exhausted retries for task "${task.id}"`,
     };
   }
 
@@ -2861,7 +2861,7 @@ export class HiveController {
         taskId: task.id,
         from: task.status,
         to: "ready",
-        reason: `Manual /hive retry (reset budget after attempt #${latestAttemptNum})`,
+        reason: `Manual /troop retry (reset budget after attempt #${latestAttemptNum})`,
       });
       this.emitStateChange();
       return updated;
@@ -3282,7 +3282,7 @@ export class HiveController {
     );
   }
 
-  getSnapshot(): HiveStatusSnapshot {
+  getSnapshot(): TroopStatusSnapshot {
     const run = this.requireRun();
     const tasks = this.store.listTasks();
     const taskMap = new Map(tasks.map((t) => [t.id, t]));
@@ -3373,17 +3373,17 @@ export class HiveController {
       });
 
       this.store.addBudgetUsage(undefined, true);
-      const roleModel = run.config.roleModels?.["hive-scout"];
+      const roleModel = run.config.roleModels?.["troop-scout"];
       const requestId = randomUUID();
       const event = await this.spawnAndWaitDelegation({
         ownerRunId: this.runId,
         nodeId: `${args.mode}:scout:${requestId.slice(0, 8)}`,
         requestId,
-        agent: "hive-scout",
+        agent: "troop-scout",
         task: prompt,
         cwd: scoutWt,
         context: "fresh",
-        label: args.mode === "diagnose" ? "hive diagnose scout" : "hive scout",
+        label: args.mode === "diagnose" ? "troop diagnose scout" : "troop scout",
         model: roleModel?.model,
         thinking: roleModel?.thinking,
         outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
@@ -3398,7 +3398,7 @@ export class HiveController {
         const totalBudget = this.store.addBudgetUsage(event.usage, false);
         this.appendAudit({
           type: "budget_updated",
-          role: "hive-scout",
+          role: "troop-scout",
           runnerRunId: event.runId,
           usage: event.usage,
           totalBudget,
@@ -3407,7 +3407,7 @@ export class HiveController {
 
       if (event.type !== "completed") {
         throw new Error(
-          `hive-scout ended with "${event.type}": ${event.error ?? "unknown error"}`,
+          `troop-scout ended with "${event.type}": ${event.error ?? "unknown error"}`,
         );
       }
 
@@ -3422,7 +3422,7 @@ export class HiveController {
       );
       if (!validated.ok) {
         throw new Error(
-          `hive-scout returned invalid ScoutDraft: ${validated.errors.join("; ")}`,
+          `troop-scout returned invalid ScoutDraft: ${validated.errors.join("; ")}`,
         );
       }
 
@@ -3442,7 +3442,7 @@ export class HiveController {
         const validated = this.store.validateAttemptToken(token);
         if (!validated) {
           throw new Error(
-            "Invalid or inactive worker token for hive_blackboard_read",
+            "Invalid or inactive worker token for troop_blackboard_read",
           );
         }
         this.touchWorkerWatchdogByTask(validated.taskId);
@@ -3463,7 +3463,7 @@ export class HiveController {
         const validated = this.store.validateAttemptToken(token);
         if (!validated) {
           throw new Error(
-            "Invalid or inactive worker token for hive_blackboard_post",
+            "Invalid or inactive worker token for troop_blackboard_post",
           );
         }
         this.touchWorkerWatchdogByTask(validated.taskId);
@@ -3558,7 +3558,7 @@ export class HiveController {
     });
 
     const taskIdFromNode =
-      req.agent === "hive-verifier" ? req.nodeId.split(":")[0] : undefined;
+      req.agent === "troop-verifier" ? req.nodeId.split(":")[0] : undefined;
     const waiter: PendingDelegationWaiter = {
       requestId: req.requestId,
       role: req.agent,
@@ -3609,7 +3609,7 @@ export class HiveController {
 
   private armStallWatchdog(entry: {
     requestId: string;
-    role: HiveRole;
+    role: TroopRole;
     taskId?: string;
     runnerRunId?: string;
     label: string;
@@ -3681,7 +3681,7 @@ export class HiveController {
 
   private touchWorkerWatchdogByTask(taskId: string): void {
     for (const record of this.watchdogsByRequest.values()) {
-      if (record.role === "hive-worker" && record.taskId === taskId) {
+      if (record.role === "troop-worker" && record.taskId === taskId) {
         this.touchStallWatchdog(record.requestId);
       }
     }
@@ -3735,7 +3735,7 @@ export class HiveController {
       idleMs,
     });
     this.onAlert?.(
-      `Stall detected: ${targetDesc} has produced no progress for ${idleSec}s. Use /hive pause --stop-active to cancel and retry, or /hive abort.`,
+      `Stall detected: ${targetDesc} has produced no progress for ${idleSec}s. Use /troop pause --stop-active to cancel and retry, or /troop abort.`,
       "warning",
     );
   }
@@ -3809,7 +3809,7 @@ export class HiveController {
   private requireRun(): SwarmRun {
     const run = this.store.getRun();
     if (!run) {
-      throw new Error(`Run "${this.runId}" not found in HiveStore`);
+      throw new Error(`Run "${this.runId}" not found in TroopStore`);
     }
     return run;
   }
@@ -3857,7 +3857,7 @@ export class HiveController {
   }
 
   private appendAudit(
-    payload: HiveEvent extends infer E
+    payload: TroopEvent extends infer E
       ? E extends { schemaVersion: 1; timestamp: string; runId: string }
         ? Omit<E, "schemaVersion" | "timestamp" | "runId">
         : never
@@ -3869,7 +3869,7 @@ export class HiveController {
       timestamp: nowIso(),
       runId: this.runId,
       ...payload,
-    } as HiveEvent;
+    } as TroopEvent;
     this.store.appendEvent(event);
   }
 

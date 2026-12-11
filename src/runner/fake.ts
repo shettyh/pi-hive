@@ -1,5 +1,5 @@
 import type {
-  HiveRole,
+  TroopRole,
   RunUsage,
   RunnerAdapter,
   RunnerEvent,
@@ -93,7 +93,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
   private readonly requestIdToRunId = new Map<string, string>();
   private readonly listeners = new Set<(event: RunnerEvent) => void>();
   private readonly scriptQueue: FakeRunScript[] = [];
-  private readonly agentScripts = new Map<HiveRole, FakeRunScript[]>();
+  private readonly agentScripts = new Map<TroopRole, FakeRunScript[]>();
 
   constructor(options?: FakeRunnerAdapterOptions) {
     this.available = options?.available ?? true;
@@ -118,7 +118,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     this.onSpawnHandler = handler;
   }
 
-  enqueueScript(script: FakeRunScript, agent?: HiveRole): void {
+  enqueueScript(script: FakeRunScript, agent?: TroopRole): void {
     if (agent) {
       const list = this.agentScripts.get(agent) ?? [];
       list.push(script);
@@ -229,7 +229,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     return this.requests[this.requests.length - 1];
   }
 
-  getRequestsForAgent(agent: HiveRole): SpawnRequest[] {
+  getRequestsForAgent(agent: TroopRole): SpawnRequest[] {
     return this.requests.filter((r) => r.agent === agent);
   }
 
@@ -371,7 +371,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     };
   }
 
-  private dequeueScript(agent: HiveRole): FakeRunScript | undefined {
+  private dequeueScript(agent: TroopRole): FakeRunScript | undefined {
     const agentQueue = this.agentScripts.get(agent);
     if (agentQueue && agentQueue.length > 0) {
       return agentQueue.shift();
