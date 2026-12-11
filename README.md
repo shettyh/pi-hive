@@ -1,25 +1,6 @@
 # pi-troop
 
-Multi-agent swarm orchestration extension for [Pi](https://pi.dev). Splits large features and cross-cutting refactors into parallel tasks with upfront interface contracts, isolated Git worktrees, and verified sequential merges onto a dedicated integration branch.
-
-## What it adds
-
-- **Slash command:** `/troop` for planning, running, monitoring, steering, configuring, and applying swarm runs.
-- **Subagent roles:** registers `troop-scout`, `troop-worker`, and `troop-verifier` with `pi-subagents`.
-- **Widget & status:** shows live swarm progress while a run is active and clears automatically when idle.
-- **Events hooked:**
-  - `session_start`: registers roles and reconciles any active run across restarts or `/reload`.
-  - `session_shutdown`: cleans up active controllers and registered roles.
-- No parent-session tools, no keybindings, no custom entry types. (Worker coordination tools are loaded only inside spawned worker subagents.)
-
-## How it works
-
-1. **Plan & review contracts** — A read-only scout inspects your repository, proposes a task plan with shared interface contracts and non-overlapping file ownership, and lets you review or edit the plan before any code changes start.
-2. **Run workers in parallel** — Independent tasks execute concurrently in isolated Git worktrees. Workers can share discoveries with each other and propose follow-up tasks when they hit unexpected work.
-3. **Verify & merge serially** — Finished tasks are merged one by one onto an integration branch, checked for file scope and test/build commands, and reviewed by a fresh-context verifier. Your working tree stays untouched until you apply the result.
-4. **Stay in control** — Pause or resume runs, amend contracts mid-flight, approve or reject proposed tasks, steer detached workers, and enforce concurrency, spawn, and budget limits.
-
-For full design and protocol details, see [RFC-0001](https://github.com/shettyh/pi-troop/blob/main/rfcs/0001-swarm-architecture.md).
+Multi-agent swarm orchestration extension for [Pi](https://pi.dev). Splits large features and cross-cutting refactors into parallel tasks with upfront interface contracts, isolated Git worktrees, and verified sequential merges.
 
 ## Install
 
@@ -30,101 +11,46 @@ pi install npm:pi-subagents
 pi install npm:pi-troop
 ```
 
-Try it for a single session without saving to Pi settings:
+Or try it for a single session without saving to Pi settings:
 
 ```bash
 pi -e npm:pi-troop
 ```
 
-Or from a local checkout:
+Requires **Node.js `>= 24`**, **Git**, **Pi `>= 1.9`**, and **`pi-subagents >= 0.90`**.
 
-```bash
-pi -e .
-```
+## Quick Start
 
-## Usage
-
-Inside a Pi session in your Git repository:
+Inside a Pi session in your Git repository, give `/troop` a goal:
 
 ```text
-/troop plan "Migrate storage layer to async API"   # scout repo, review/edit contracts, approve to start
-/troop status                                      # inspect task progress and budget usage
-/troop diff                                        # review the integration branch diff
-/troop apply                                       # apply completed changes to your branch
-/troop clean                                       # remove temporary worktrees and refs
+/troop "Migrate storage layer to async API"
 ```
 
-Use `/troop run "<goal>"` to scout and run straight through (add `--yes` to skip interactive contract confirmation).
+`pi-troop` will scout your repo, split the work across parallel workers in isolated worktrees, verify each change as it merges, and automatically apply the finished commits to your current branch. If your working tree is dirty or a check fails, your branch stays untouched and changes remain safely on an isolated integration branch.
 
-## Commands
+Two handy commands when you want more control:
 
-| Command | Description |
-| --- | --- |
-| `/troop plan <goal> [flags]` | Scout the repo, review/edit contracts, and start the swarm on approval |
-| `/troop run <goal> [--yes] [flags]` | Scout, freeze contracts, and run the swarm to completion |
-| `/troop configure [show \| set \| unset \| reset]` | Open the interactive config wizard or manage global/project settings |
-| `/troop status` | Show current run progress, task states, and budget usage |
-| `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
-| `/troop apply [ff\|merge\|cherry-pick\|branch] [name]` | Apply a completed run's integration branch to your repository |
-| `/troop pause [--stop-active]` | Pause dispatching (drains active workers unless `--stop-active`) |
-| `/troop resume [--max-budget <usd>] [--max-spawns <n>]` | Resume a paused run, optionally raising limits |
-| `/troop retry <taskId>` | Reset retry budget and re-queue a failed or paused task |
-| `/troop skip <taskId> [--unblock-dependents]` | Skip a task (blocks dependents unless `--unblock-dependents`) |
-| `/troop add-task ...` | Inject a new task into the active run |
-| `/troop proposals [approve\|reject ...]` | Review, approve, or reject follow-up tasks proposed by workers |
-| `/troop amend [--manual] [feedback...]` | Update contracts mid-run and reconcile affected tasks |
-| `/troop steer <taskId> <message...>` | Send a live steering message to a detached worker (`rpc_detached` mode) |
-| `/troop diagnose` | Run read-only scout diagnosis on verification failures or escalations |
-| `/troop fail [reason]` | Mark a paused run as failed |
-| `/troop abort` | Abort the active swarm run |
-| `/troop clean [--delete-branches]` | Clean up worktrees and temporary refs for a finished run |
-| `/troop help` | Show full command and flag reference |
+- **Review the plan first:** `/troop plan "Migrate storage layer to async API"` lets you inspect or edit contracts and tasks before any code changes start.
+- **Customize defaults:** `/troop configure` opens an interactive wizard for role models, budgets, concurrency, auto-apply, and verification commands.
 
-**Common `/troop plan` & `/troop run` flags:** `--concurrency <n>`, `--max-budget <usd>`, `--max-spawns <n>`, `--no-verifier`, `--proposal-policy <human_gate|auto_admit>`, `--worker-mode <delegation|rpc_detached>`, and per-role model/thinking overrides (`--scout-model`, `--worker-model`, `--verifier-model`, `--scout-thinking`, `--worker-thinking`, `--verifier-thinking`).
+## How it works
 
-## Configuration
+1. **Scout & lock contracts** — A read-only scout inspects your repository and designs a task DAG with shared interface contracts and non-overlapping file ownership.
+2. **Run workers in parallel** — Independent tasks execute concurrently in isolated Git worktrees. Workers can share discoveries via a controller-managed blackboard and propose follow-up tasks when needed.
+3. **Verify & merge serially** — Finished tasks merge one by one onto an integration branch, checked for strict file scope, test/build commands, and fresh-context verification.
+4. **Apply cleanly** — Once all tasks pass, the verified commits fast-forward onto your current branch and temporary worktrees are cleaned up.
 
-Settings resolve in order of increasing precedence:
+For architecture and protocol details, see [RFC-0001](https://github.com/shettyh/pi-troop/blob/main/rfcs/0001-swarm-architecture.md).
 
-1. Built-in defaults
-2. Global config — `~/.pi/agent/troop.json`
-3. Project config — `<repoRoot>/.pi/troop.json`
-4. Per-run CLI flags
+## Advanced Commands & Reference
 
-Manage configuration with `/troop configure`:
+Run `/troop help` inside Pi or see the full [Command & Configuration Reference](https://github.com/shettyh/pi-troop/blob/main/docs/reference.md) for:
 
-- `/troop configure` — interactive setup wizard (role models, guardrails, verification commands, raw JSON editor)
-- `/troop configure show` — inspect effective settings and where each value comes from
-- `/troop configure set <key> <value> [--project]` — e.g. `worker.model anthropic/claude-sonnet-4:high`, `maxConcurrency 6`
-- `/troop configure unset <key> [--project]` / `reset [--project]` — clear or reset saved settings
-
-Per-run role overrides accept `<provider/model>[:thinking]` (`off|minimal|low|medium|high|xhigh|max`):
-
-```text
-/troop run --scout-model anthropic/claude-opus-4:high --worker-model anthropic/claude-sonnet-4:medium "Refactor storage layer"
-```
-
-**Project command trust:** Shell commands configured in `.pi/troop.json` (`worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`) are never run automatically—interactive runs prompt once for approval and re-prompt if commands change; non-interactive runs ignore untrusted commands.
-
-## Persistence
-
-- **Run state:** Stored per run under `<repoRoot>/.pi/troop/<runId>/` (automatically added to `.git/info/exclude` so your working tree stays clean).
-- **Worktrees:** Isolated worker and verification worktrees live in your OS cache directory (`~/Library/Caches/pi-troop/worktrees` on macOS, `~/.cache/pi-troop/worktrees` on Linux) and are cleaned up with `/troop clean`.
-- **Config:** Saved in `~/.pi/agent/troop.json` (global) and `<repoRoot>/.pi/troop.json` (project).
-
-## Dependencies
-
-- **Node.js** `>= 24.0.0`
-- **Pi** (`@earendil-works/pi-coding-agent >= 1.9.0`)
-- **`pi-subagents`** `>= 0.90.0` loaded in your Pi session
-- **Git**
-
-## Caveats
-
-- Requires a Git repository; `/troop apply` refuses a dirty working tree (except when applying to a new `branch`).
-- Requires `pi-subagents` to be installed and loaded in your Pi session.
-- Live worker steering (`/troop steer`) and `/reload` survival for active workers require `--worker-mode rpc_detached` (default mode is `delegation`).
-- Project-configured shell commands in `.pi/troop.json` are ignored in non-interactive sessions unless previously approved interactively.
+- Mid-run controls (`status`, `pause`, `resume`, `steer`, `proposals`, `amend`, `add-task`)
+- Manual landing & cleanup (`--no-apply`, `diff`, `apply`, `clean`)
+- Failure recovery (`diagnose`, `retry`, `skip`, `fail`, `abort`)
+- Per-run flags, role model overrides, config files, command trust, and extension details
 
 ## Development
 

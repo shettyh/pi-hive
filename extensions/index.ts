@@ -35,6 +35,7 @@ import {
 import { computeUnifiedDiff } from "../src/diff-util.ts";
 import { listRuns } from "../src/store.ts";
 import {
+  DEFAULT_RUN_CONFIG,
   VALID_THINKING_LEVELS,
   getPersistedConfigValue,
   loadEffectiveConfig,
@@ -547,11 +548,43 @@ export function createPiTroopExtension(
       return controller;
     }
 
+    async function maybeAutoApplyCompletedRun(
+      ctx: ExtensionCommandContext,
+      ctrl: TroopControllerLike,
+      finalSnap: TroopStatusSnapshot,
+      shouldAutoApply: boolean,
+    ): Promise<void> {
+      if (!shouldAutoApply || finalSnap.run.status !== "completed") {
+        return;
+      }
+      const applyRes = await ctrl.apply("ff");
+      if (applyRes.ok) {
+        try {
+          await ctrl.clean({ deleteBranches: true });
+        } catch {
+          // Best-effort cleanup after a successful apply.
+        }
+        const baseShort = finalSnap.run.baseCommit.slice(0, 8);
+        const headShort = (
+          applyRes.headSha ?? finalSnap.run.expectedIntegrationSha
+        ).slice(0, 8);
+        ctx.ui.notify(
+          `Applied swarm changes to your current branch (${baseShort}..${headShort}). Run \`git diff ${baseShort}..HEAD\` to review.`,
+          "info",
+        );
+      } else {
+        ctx.ui.notify(
+          `Swarm completed, but could not auto-apply to your current branch: ${applyRes.error ?? "fast-forward failed"}. Changes remain safe on ${finalSnap.run.integrationBranch} — run /troop diff or /troop apply when ready.`,
+          "warning",
+        );
+      }
+    }
+
     async function runContractReviewGate(
       ctx: ExtensionCommandContext,
       ctrl: TroopControllerLike,
       initialDraft: ScoutDraft,
-      opts: { mode: "plan" | "run"; yes: boolean },
+      opts: { mode: "plan" | "run"; yes: boolean; autoApply: boolean },
     ): Promise<void> {
       let draft = initialDraft;
       ctx.ui.notify(formatContractReviewSummary(draft), "info");
@@ -566,6 +599,7 @@ export function createPiTroopExtension(
           formatStatusReport(finalSnap),
           finalSnap.run.status === "completed" ? "info" : "warning",
         );
+        await maybeAutoApplyCompletedRun(ctx, ctrl, finalSnap, opts.autoApply);
         return;
       }
 
@@ -625,6 +659,7 @@ export function createPiTroopExtension(
               formatStatusReport(finalSnap),
               finalSnap.run.status === "completed" ? "info" : "warning",
             );
+            await maybeAutoApplyCompletedRun(ctx, ctrl, finalSnap, opts.autoApply);
           } else {
             ctx.ui.notify(
               `Swarm ${ctrl.getSnapshot().run.id} approved and running. Use /troop status or /troop pause to monitor.`,
@@ -1383,6 +1418,11 @@ export function createPiTroopExtension(
               hint: "require fresh-context verifier before merge",
             },
             {
+              key: "autoApply",
+              choices: ["true", "false"],
+              hint: "auto-apply completed swarm changes to current branch",
+            },
+            {
               key: "stallTimeoutMs",
               hint: "positive integer milliseconds before stall detection",
             },
@@ -1822,6 +1862,7 @@ export function createPiTroopExtension(
             await runContractReviewGate(ctx, startedCtrl, draft, {
               mode: cmd.kind,
               yes: cmd.kind === "run" ? cmd.yes : false,
+              autoApply: mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
             });
             return;
           }

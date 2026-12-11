@@ -67,6 +67,7 @@ export const CONFIGURABLE_KEYS = Object.freeze([
   "maxBudgetUsd",
   "maxTotalSpawns",
   "requireFreshVerifier",
+  "autoApply",
   "stallTimeoutMs",
   "maxProposedTasksPerRun",
   "maxProposalDepth",
@@ -101,6 +102,7 @@ export interface PersistedTroopConfig {
   maxBudgetUsd?: number;
   maxTotalSpawns?: number;
   requireFreshVerifier?: boolean;
+  autoApply?: boolean;
   stallTimeoutMs?: number;
   maxProposedTasksPerRun?: number;
   maxProposalDepth?: number;
@@ -123,6 +125,7 @@ const KNOWN_PERSISTED_KEYS = new Set<string>([
   "maxBudgetUsd",
   "maxTotalSpawns",
   "requireFreshVerifier",
+  "autoApply",
   "stallTimeoutMs",
   "maxProposedTasksPerRun",
   "maxProposalDepth",
@@ -259,6 +262,9 @@ function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   }
   if (cfg.requireFreshVerifier !== undefined) {
     out.requireFreshVerifier = cfg.requireFreshVerifier;
+  }
+  if (cfg.autoApply !== undefined) {
+    out.autoApply = cfg.autoApply;
   }
   if (cfg.stallTimeoutMs !== undefined) {
     out.stallTimeoutMs = cfg.stallTimeoutMs;
@@ -467,6 +473,15 @@ export function validatePersistedConfig(
       );
     }
     out.requireFreshVerifier = raw.requireFreshVerifier;
+  }
+
+  if (raw.autoApply !== undefined) {
+    if (typeof raw.autoApply !== "boolean") {
+      throw new Error(
+        `${prefix}Invalid "autoApply": expected a boolean`,
+      );
+    }
+    out.autoApply = raw.autoApply;
   }
 
   if (raw.stallTimeoutMs !== undefined) {
@@ -925,6 +940,7 @@ export function loadEffectiveConfig(
     "maxBudgetUsd",
     "maxTotalSpawns",
     "requireFreshVerifier",
+    "autoApply",
     "stallTimeoutMs",
     "maxProposedTasksPerRun",
     "maxProposalDepth",
@@ -1305,6 +1321,9 @@ export function setPersistedConfigKey(
       break;
     case "requireFreshVerifier":
       next.requireFreshVerifier = parseBooleanValue(rawValue, validKey);
+      break;
+    case "autoApply":
+      next.autoApply = parseBooleanValue(rawValue, validKey);
       break;
     case "stallTimeoutMs":
       next.stallTimeoutMs = parseIntValue(rawValue, validKey, 1);

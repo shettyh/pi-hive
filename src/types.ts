@@ -72,6 +72,7 @@ export interface RunConfig {
   preserveVerifyCachePaths?: string[];
   worktreeNodeModulesMode: WorktreeNodeModulesMode;
   requireFreshVerifier: boolean;
+  autoApply: boolean;
   scopePolicy: "strict";
   protectedPaths: string[];
   proposalPolicy: ProposalPolicy;

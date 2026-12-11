@@ -434,7 +434,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
   });
 
   it("sets and unsets all supported CONFIGURABLE_KEYS with validation", () => {
-    assert.equal(CONFIGURABLE_KEYS.length, 21);
+    assert.equal(CONFIGURABLE_KEYS.length, 22);
 
     let cfg: PersistedTroopConfig = {};
     cfg = setPersistedConfigKey(cfg, "scout.model", "anthropic/claude-opus-4:high");
@@ -448,6 +448,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "15.5");
     cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "40");
     cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
+    cfg = setPersistedConfigKey(cfg, "autoApply", "false");
     cfg = setPersistedConfigKey(cfg, "stallTimeoutMs", "120000");
     cfg = setPersistedConfigKey(cfg, "maxProposedTasksPerRun", "10");
     cfg = setPersistedConfigKey(cfg, "maxProposalDepth", "3");
@@ -482,6 +483,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
       maxBudgetUsd: 15.5,
       maxTotalSpawns: 40,
       requireFreshVerifier: false,
+      autoApply: false,
       stallTimeoutMs: 120_000,
       maxProposedTasksPerRun: 10,
       maxProposalDepth: 3,

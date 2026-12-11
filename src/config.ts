@@ -32,6 +32,7 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
   worktreeNodeModulesMode: "auto",
   requireFreshVerifier: true,
+  autoApply: true,
   scopePolicy: "strict",
   protectedPaths: DEFAULT_PROTECTED_PATHS as unknown as string[],
   proposalPolicy: "human_gate",
@@ -175,6 +176,7 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       DEFAULT_RUN_CONFIG.worktreeNodeModulesMode,
     requireFreshVerifier:
       partial?.requireFreshVerifier ?? DEFAULT_RUN_CONFIG.requireFreshVerifier,
+    autoApply: partial?.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
     scopePolicy: "strict",
     protectedPaths: [
       ...(partial?.protectedPaths ?? DEFAULT_PROTECTED_PATHS),

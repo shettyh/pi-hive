@@ -279,6 +279,79 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(parseTroopCommand("nope").kind, "error");
   });
 
+  it("parses default /troop \"<goal>\" shorthand, flags, and single-word typo guard", () => {
+    assert.deepEqual(parseTroopCommand('"Migrate storage layer to async API"'), {
+      kind: "run",
+      goal: "Migrate storage layer to async API",
+      yes: true,
+      configOverrides: {},
+    });
+
+    // Quoted goals starting with subcommand names never collide with subcommands
+    assert.deepEqual(parseTroopCommand('"clean up the auth module"'), {
+      kind: "run",
+      goal: "clean up the auth module",
+      yes: true,
+      configOverrides: {},
+    });
+    assert.deepEqual(parseTroopCommand('"refactor"'), {
+      kind: "run",
+      goal: "refactor",
+      yes: true,
+      configOverrides: {},
+    });
+    assert.deepEqual(parseTroopCommand('"--literal-goal"'), {
+      kind: "run",
+      goal: "--literal-goal",
+      yes: true,
+      configOverrides: {},
+    });
+
+    // Unquoted multi-word goals work too
+    assert.deepEqual(parseTroopCommand("Migrate storage layer to async API"), {
+      kind: "run",
+      goal: "Migrate storage layer to async API",
+      yes: true,
+      configOverrides: {},
+    });
+
+    // Flags work before or after default goal, including --no-apply / --apply
+    assert.deepEqual(
+      parseTroopCommand('--concurrency 6 --no-apply "Migrate storage layer"'),
+      {
+        kind: "run",
+        goal: "Migrate storage layer",
+        yes: true,
+        configOverrides: { maxConcurrency: 6, autoApply: false },
+      },
+    );
+    assert.deepEqual(
+      parseTroopCommand('"Migrate storage layer" --apply --max-budget 5'),
+      {
+        kind: "run",
+        goal: "Migrate storage layer",
+        yes: true,
+        configOverrides: { autoApply: true, maxBudgetUsd: 5 },
+      },
+    );
+    assert.deepEqual(parseTroopCommand('run --no-apply "Refactor"'), {
+      kind: "run",
+      goal: "Refactor",
+      yes: false,
+      configOverrides: { autoApply: false },
+    });
+
+    // Guardrails: single unquoted unknown word, empty quotes, unknown flag, --no-apply on plan
+    const typo = parseTroopCommand("stauts");
+    assert.equal(typo.kind, "error");
+    assert.match(typo.message, /Unknown \/troop subcommand "stauts"/);
+    assert.match(typo.message, /\/troop "stauts"/);
+    assert.equal(parseTroopCommand('""').kind, "error");
+    assert.equal(parseTroopCommand("--unknown foo").kind, "error");
+    assert.equal(parseTroopCommand("--concurrency 4").kind, "error");
+    assert.equal(parseTroopCommand('plan --no-apply "Goal"').kind, "error");
+  });
+
   it("parses /troop configure subcommands and role model/thinking CLI flags", () => {
     assert.deepEqual(parseTroopCommand("configure"), {
       kind: "configure",
@@ -411,6 +484,7 @@ describe("Status, widget, contract review & editor formatters", () => {
     assert.doesNotMatch(reviewReport, /\/troop plan/);
 
     const help = formatHelpText();
+    assert.match(help, /\/troop "<goal>"/);
     assert.match(help, /\/troop plan/);
     assert.match(help, /\/troop configure/);
     assert.match(help, /--worker-model/);
@@ -1008,7 +1082,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     // Commands
     await troopCmd.handler("help", ctx);
-    assert.ok(notifications.some((n) => /pi-troop commands:/.test(n.message)));
+    assert.ok(notifications.some((n) => /\/troop "<goal>"/.test(n.message)));
 
     await troopCmd.handler("status", ctx);
     assert.ok(notifications.some((n) => /Refactor storage layer/.test(n.message)));
@@ -1101,6 +1175,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       "shutdown",
       "approveAndFreeze",
       "waitUntilSettled",
+      "apply",
+      "clean",
     ]);
   });
 
@@ -1186,7 +1262,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.equal(regAttempts, 2);
     assert.deepEqual(
       yesCalls.map((c) => c.method),
-      ["approveAndFreeze", "waitUntilSettled"],
+      ["approveAndFreeze", "waitUntilSettled", "apply", "clean"],
     );
 
     // 3. Validation error in approveAndFreeze keeps user in review loop so they can edit & retry
@@ -1228,6 +1304,136 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c3.notifications.some((n) => /Contract validation failed: Task dependency cycle/.test(n.message)),
     );
     assert.equal(retryCtrl.getSnapshot().run.status, "running");
+  });
+
+  it("runs /troop \"<goal>\" straight through with auto-apply, supports --no-apply, and falls back safely on apply failure", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+
+    // 1. Default /troop "<goal>" skips contract prompts, auto-applies via ff, and cleans up branches/worktrees
+    const { pi: pi1, commands: cmds1 } = makeFakePi();
+    const { ctrl: okCtrl, calls: okCalls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    let capturedGoal = "";
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (goal) => {
+        capturedGoal = goal;
+        return { controller: okCtrl, draft: makeDraft() };
+      },
+    })(pi1);
+
+    const c1 = makeFakeCtx({ hasUI: true });
+    c1.ctx.ui.select = async () => {
+      throw new Error("select should not be called for /troop \"<goal>\"");
+    };
+    await cmds1.get("troop")!.handler('"Migrate storage layer to async API"', c1.ctx);
+    assert.equal(capturedGoal, "Migrate storage layer to async API");
+    assert.deepEqual(
+      okCalls.map((c) => c.method),
+      ["approveAndFreeze", "waitUntilSettled", "apply", "clean"],
+    );
+    assert.deepEqual(okCalls[2].args, ["ff", undefined]);
+    assert.deepEqual(okCalls[3].args, [{ deleteBranches: true }]);
+    assert.ok(
+      c1.notifications.some(
+        (n) =>
+          n.type === "info" &&
+          /Applied swarm changes to your current branch/.test(n.message) &&
+          /git diff /.test(n.message),
+      ),
+    );
+
+    // 2. Dirty working tree / failed auto-apply keeps integration branch intact (no clean call) and warns clearly
+    const { pi: pi2, commands: cmds2 } = makeFakePi();
+    const { ctrl: dirtyCtrl, calls: dirtyCalls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    dirtyCtrl.apply = async (mode, branchName) => {
+      dirtyCalls.push({ method: "apply", args: [mode, branchName] });
+      return {
+        ok: false,
+        mode,
+        error: "Working tree is dirty; commit or stash changes",
+      };
+    };
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async () => ({ controller: dirtyCtrl, draft: makeDraft() }),
+    })(pi2);
+
+    const c2 = makeFakeCtx({ hasUI: true });
+    await cmds2.get("troop")!.handler('"Refactor cache layer"', c2.ctx);
+    assert.deepEqual(
+      dirtyCalls.map((c) => c.method),
+      ["approveAndFreeze", "waitUntilSettled", "apply"],
+    );
+    assert.ok(
+      c2.notifications.some(
+        (n) =>
+          n.type === "warning" &&
+          /could not auto-apply/.test(n.message) &&
+          /\/troop diff/.test(n.message) &&
+          /\/troop apply/.test(n.message),
+      ),
+    );
+
+    // 3. --no-apply skips auto-apply and cleanup
+    const { pi: pi3, commands: cmds3 } = makeFakePi();
+    const { ctrl: noApplyCtrl, calls: noApplyCalls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async () => ({ controller: noApplyCtrl, draft: makeDraft() }),
+    })(pi3);
+
+    const c3 = makeFakeCtx({ hasUI: true });
+    await cmds3.get("troop")!.handler('--no-apply "Keep on integration branch"', c3.ctx);
+    assert.deepEqual(
+      noApplyCalls.map((c) => c.method),
+      ["approveAndFreeze", "waitUntilSettled"],
+    );
+
+    // 4. Paused/failed run never auto-applies
+    const { pi: pi4, commands: cmds4 } = makeFakePi();
+    const { ctrl: pausedCtrl, calls: pausedCalls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    pausedCtrl.waitUntilSettled = async () => {
+      pausedCalls.push({ method: "waitUntilSettled", args: [] });
+      await pausedCtrl.pause({ reason: "task_failed" });
+      return pausedCtrl.getSnapshot().run;
+    };
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async () => ({ controller: pausedCtrl, draft: makeDraft() }),
+    })(pi4);
+
+    const c4 = makeFakeCtx({ hasUI: true });
+    await cmds4.get("troop")!.handler('"Partially failing run"', c4.ctx);
+    assert.ok(!pausedCalls.some((c) => c.method === "apply"));
+    assert.ok(!pausedCalls.some((c) => c.method === "clean"));
   });
 
   it("retries registerRoles on subagents:rpc:v1:ready and unsubscribes on session_shutdown", async () => {
