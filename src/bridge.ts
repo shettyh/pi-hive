@@ -5,6 +5,7 @@ import path from "node:path";
 import type {
   BlackboardEntry,
   BlackboardEntryKind,
+  ProposedTask,
   TroopExtensionBinding,
 } from "./types.ts";
 
@@ -13,6 +14,16 @@ export const CONTROLLER_BRIDGE_SYMBOL = Symbol.for(
 );
 
 export const WORKER_BINDING_FILENAME = "pi-troop-binding.json";
+export const WORKER_BINDING_ENV_VAR = "PI_SUBAGENT_EXTENSION_BINDINGS";
+export const WORKER_BINDING_ENV_KEY = "pi-troop/1";
+
+export const FORBIDDEN_PROPOSAL_FIELDS = Object.freeze([
+  "verifyCommands",
+  "skipPerMergeVerify",
+  "skipVerifier",
+] as const);
+
+export const MAX_BRIDGE_PROPOSAL_TEXT_LENGTH = 4096;
 
 export interface BridgeBlackboardReadParams {
   sinceId?: string;
@@ -35,6 +46,20 @@ export interface BridgeBlackboardPostResult {
   entry: BlackboardEntry;
 }
 
+export interface BridgeProposeTaskParams {
+  title: string;
+  description: string;
+  dependsOn: string[];
+  blocks?: string[];
+  ownedPaths: string[];
+  acceptanceCriteria: string[];
+  rationale: string;
+}
+
+export interface BridgeProposeTaskResult {
+  proposal: ProposedTask;
+}
+
 export interface BridgeHandler {
   readBlackboard(
     token: string,
@@ -44,6 +69,111 @@ export interface BridgeHandler {
     token: string,
     params: BridgeBlackboardPostParams,
   ): BridgeBlackboardPostResult | Promise<BridgeBlackboardPostResult>;
+  proposeTask?(
+    token: string,
+    params: BridgeProposeTaskParams,
+  ): BridgeProposeTaskResult | Promise<BridgeProposeTaskResult>;
+}
+
+/**
+ * Throws if `value` specifies any verification/review bypass field forbidden
+ * on worker task proposals (`verifyCommands`, `skipPerMergeVerify`, `skipVerifier`).
+ */
+export function assertNoForbiddenProposalFields(value: unknown): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return;
+  }
+  const rec = value as Record<string, unknown>;
+  for (const field of FORBIDDEN_PROPOSAL_FIELDS) {
+    if (rec[field] !== undefined) {
+      throw new Error(
+        `troop_propose_task forbids "${field}" (proposed tasks inherit frozen run-level verification policy only)`,
+      );
+    }
+  }
+}
+
+function validateNonEmptyStringArray(
+  value: unknown,
+  fieldName: string,
+  requireNonEmpty: boolean,
+): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`Invalid troop_propose_task.${fieldName}: expected an array of strings`);
+  }
+  if (requireNonEmpty && value.length === 0) {
+    throw new Error(`Invalid troop_propose_task.${fieldName}: must be a non-empty array`);
+  }
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const item = value[i];
+    if (typeof item !== "string" || item.trim().length === 0) {
+      throw new Error(
+        `Invalid troop_propose_task.${fieldName}[${i}]: expected a non-empty string`,
+      );
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Validates and normalizes `troop_propose_task` parameters, strictly forbidding
+ * `verifyCommands`, `skipPerMergeVerify`, and `skipVerifier` and returning a
+ * clean object containing only permitted fields.
+ */
+export function validateBridgeProposeTaskParams(
+  value: unknown,
+): BridgeProposeTaskParams {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("Invalid troop_propose_task params: expected an object");
+  }
+  assertNoForbiddenProposalFields(value);
+
+  const rec = value as Record<string, unknown>;
+  for (const field of ["title", "description", "rationale"] as const) {
+    const raw = rec[field];
+    if (typeof raw !== "string" || raw.trim().length === 0) {
+      throw new Error(
+        `Invalid troop_propose_task.${field}: must be a non-empty string`,
+      );
+    }
+    if (raw.length > MAX_BRIDGE_PROPOSAL_TEXT_LENGTH) {
+      throw new Error(
+        `Invalid troop_propose_task.${field}: exceeds ${MAX_BRIDGE_PROPOSAL_TEXT_LENGTH} characters`,
+      );
+    }
+  }
+
+  const ownedPaths = validateNonEmptyStringArray(
+    rec.ownedPaths,
+    "ownedPaths",
+    true,
+  );
+  const acceptanceCriteria = validateNonEmptyStringArray(
+    rec.acceptanceCriteria,
+    "acceptanceCriteria",
+    true,
+  );
+  const dependsOn =
+    rec.dependsOn === undefined
+      ? []
+      : validateNonEmptyStringArray(rec.dependsOn, "dependsOn", false);
+
+  const result: BridgeProposeTaskParams = {
+    title: rec.title as string,
+    description: rec.description as string,
+    dependsOn,
+    ownedPaths,
+    acceptanceCriteria,
+    rationale: rec.rationale as string,
+  };
+
+  if (rec.blocks !== undefined) {
+    result.blocks = validateNonEmptyStringArray(rec.blocks, "blocks", false);
+  }
+
+  return result;
 }
 
 function getBridgeRegistry(): Map<string, BridgeHandler> {
@@ -104,6 +234,11 @@ export function validateWorkerBinding(value: unknown): TroopExtensionBinding {
   ) {
     throw new Error(
       "Invalid TroopExtensionBinding: socketPath must be a non-empty string when provided",
+    );
+  }
+  if (rec.transport === "unix_socket" && rec.socketPath === undefined) {
+    throw new Error(
+      'Invalid TroopExtensionBinding: socketPath is required when transport is "unix_socket"',
     );
   }
 
@@ -197,4 +332,54 @@ export function readWorkerBinding(
   }
 
   return Object.freeze(validateWorkerBinding(parsed));
+}
+
+/**
+ * Fallback binding reader for detached `pi-subagents` workers: parses
+ * `PI_SUBAGENT_EXTENSION_BINDINGS` JSON and validates key `"pi-troop/1"`.
+ */
+export function readWorkerBindingFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): Readonly<TroopExtensionBinding> {
+  const raw = env[WORKER_BINDING_ENV_VAR];
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error(
+      `Environment variable ${WORKER_BINDING_ENV_VAR} is not set`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Failed to parse ${WORKER_BINDING_ENV_VAR} JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(
+      `Invalid ${WORKER_BINDING_ENV_VAR}: expected a JSON object`,
+    );
+  }
+
+  const entry = (parsed as Record<string, unknown>)[WORKER_BINDING_ENV_KEY];
+  if (entry === undefined) {
+    throw new Error(
+      `${WORKER_BINDING_ENV_VAR} is missing key "${WORKER_BINDING_ENV_KEY}"`,
+    );
+  }
+
+  let bindingValue: unknown = entry;
+  if (typeof entry === "string") {
+    try {
+      bindingValue = JSON.parse(entry);
+    } catch (err) {
+      throw new Error(
+        `Failed to parse ${WORKER_BINDING_ENV_VAR}["${WORKER_BINDING_ENV_KEY}"] JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return Object.freeze(validateWorkerBinding(bindingValue));
 }

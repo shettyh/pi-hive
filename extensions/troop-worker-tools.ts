@@ -4,10 +4,14 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+  MAX_BRIDGE_PROPOSAL_TEXT_LENGTH,
   getRunBridge,
   readWorkerBinding,
+  readWorkerBindingFromEnv,
+  validateBridgeProposeTaskParams,
   type BridgeHandler,
 } from "../src/bridge.ts";
+import { UnixSocketBridgeClient } from "../src/ipc-bridge.ts";
 import type { BlackboardEntryKind, TroopExtensionBinding } from "../src/types.ts";
 
 const BLACKBOARD_KINDS = [
@@ -18,31 +22,57 @@ const BLACKBOARD_KINDS = [
   "contract_blocker",
 ] as const;
 
+function combineSignals(
+  sessionSignal: AbortSignal | undefined,
+  callSignal: AbortSignal | undefined,
+): AbortSignal | undefined {
+  if (sessionSignal && callSignal) {
+    return AbortSignal.any([sessionSignal, callSignal]);
+  }
+  return callSignal ?? sessionSignal;
+}
+
 export default function troopWorkerTools(pi: ExtensionAPI): void {
   // Strictly per-session closure state (never module-level globals) so
   // concurrent in-process delegation workers never collide.
   let binding: Readonly<TroopExtensionBinding> | undefined;
   let bindingError: string | undefined;
+  let sessionAbort: AbortController | undefined;
+  const ipcClient = new UnixSocketBridgeClient();
 
   pi.on("session_start", (_event, ctx: ExtensionContext) => {
+    sessionAbort?.abort();
     binding = undefined;
     bindingError = undefined;
+    sessionAbort = new AbortController();
+
+    let fileError: string | undefined;
     try {
       binding = readWorkerBinding(ctx.cwd);
+      return;
     } catch (err) {
-      bindingError = err instanceof Error ? err.message : String(err);
+      fileError = err instanceof Error ? err.message : String(err);
+    }
+
+    try {
+      binding = readWorkerBindingFromEnv(process.env);
+    } catch (envErr) {
+      const envMsg = envErr instanceof Error ? envErr.message : String(envErr);
+      bindingError = `${fileError}; env fallback failed: ${envMsg}`;
     }
   });
 
   pi.on("session_shutdown", () => {
-    // Release per-session references only; NEVER call process.exit() because
-    // foreground delegation shares the parent process and detached runners
-    // reuse one process across multiple child sessions.
+    // Abort any in-flight IPC requests and release per-session references only;
+    // NEVER call process.exit() because foreground delegation shares the parent
+    // process and detached runners reuse one process across multiple child sessions.
+    sessionAbort?.abort();
+    sessionAbort = undefined;
     binding = undefined;
     bindingError = undefined;
   });
 
-  function requireBridge(): {
+  function requireBridge(callSignal?: AbortSignal): {
     binding: Readonly<TroopExtensionBinding>;
     bridge: BridgeHandler;
   } {
@@ -52,18 +82,33 @@ export default function troopWorkerTools(pi: ExtensionAPI): void {
           "pi-troop worker binding was not initialized during session_start",
       );
     }
-    if (binding.transport !== "in_process") {
-      throw new Error(
-        `Unsupported pi-troop worker bridge transport "${binding.transport}"`,
-      );
+    if (binding.transport === "in_process") {
+      const bridge = getRunBridge(binding.runId);
+      if (!bridge) {
+        throw new Error(
+          `pi-troop controller bridge is unavailable for run "${binding.runId}"`,
+        );
+      }
+      return { binding, bridge };
     }
-    const bridge = getRunBridge(binding.runId);
-    if (!bridge) {
-      throw new Error(
-        `pi-troop controller bridge is unavailable for run "${binding.runId}"`,
-      );
+    if (binding.transport === "unix_socket") {
+      if (
+        typeof binding.socketPath !== "string" ||
+        binding.socketPath.trim().length === 0
+      ) {
+        throw new Error(
+          `pi-troop worker binding for run "${binding.runId}" is missing socketPath for unix_socket transport`,
+        );
+      }
+      const signal = combineSignals(sessionAbort?.signal, callSignal);
+      const bridge = ipcClient.createBridgeHandler(binding.socketPath, {
+        signal,
+      });
+      return { binding, bridge };
     }
-    return { binding, bridge };
+    throw new Error(
+      `Unsupported pi-troop worker bridge transport "${String(binding.transport)}"`,
+    );
   }
 
   pi.registerTool({
@@ -91,8 +136,8 @@ export default function troopWorkerTools(pi: ExtensionAPI): void {
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const { binding: currentBinding, bridge } = requireBridge();
+    async execute(_toolCallId, params, signal) {
+      const { binding: currentBinding, bridge } = requireBridge(signal);
       const result = await bridge.readBlackboard(currentBinding.token, {
         sinceId: params.sinceId,
         kind: params.kind as BlackboardEntryKind | undefined,
@@ -129,13 +174,79 @@ export default function troopWorkerTools(pi: ExtensionAPI): void {
         }),
       ),
     }),
-    async execute(_toolCallId, params) {
-      const { binding: currentBinding, bridge } = requireBridge();
+    async execute(_toolCallId, params, signal) {
+      const { binding: currentBinding, bridge } = requireBridge(signal);
       const result = await bridge.postBlackboard(currentBinding.token, {
         kind: params.kind as BlackboardEntryKind,
         summary: params.summary,
         paths: params.paths,
       });
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        details: result,
+      };
+    },
+  });
+
+  pi.registerTool({
+    name: "troop_propose_task",
+    label: "Troop Propose Task",
+    description:
+      "Propose a follow-up or prerequisite task for work discovered outside your ownedPaths (max 4 per attempt). Proposed tasks inherit frozen run-level verification policy and must not specify verifyCommands, skipPerMergeVerify, or skipVerifier.",
+    promptSnippet:
+      "Propose a follow-up or blocking task for out-of-scope work without modifying files outside your ownedPaths.",
+    parameters: Type.Object(
+      {
+        title: Type.String({
+          minLength: 1,
+          maxLength: MAX_BRIDGE_PROPOSAL_TEXT_LENGTH,
+          description: "Concise title for the proposed task.",
+        }),
+        description: Type.String({
+          minLength: 1,
+          maxLength: MAX_BRIDGE_PROPOSAL_TEXT_LENGTH,
+          description: "Detailed description of the work required.",
+        }),
+        ownedPaths: Type.Array(Type.String({ minLength: 1 }), {
+          minItems: 1,
+          description:
+            "Repo-root-relative file paths or globs owned by the proposed task.",
+        }),
+        dependsOn: Type.Optional(
+          Type.Array(Type.String({ minLength: 1 }), {
+            description:
+              "Existing task IDs that must integrate before this proposed task runs.",
+          }),
+        ),
+        blocks: Type.Optional(
+          Type.Array(Type.String({ minLength: 1 }), {
+            description:
+              "Optional existing pending/unleased task IDs that should wait for this proposed task.",
+          }),
+        ),
+        acceptanceCriteria: Type.Array(Type.String({ minLength: 1 }), {
+          minItems: 1,
+          description:
+            "Concrete acceptance criteria the proposed task must satisfy.",
+        }),
+        rationale: Type.String({
+          minLength: 1,
+          maxLength: MAX_BRIDGE_PROPOSAL_TEXT_LENGTH,
+          description:
+            "Why this task is needed and cannot be completed within the current task's ownedPaths.",
+        }),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_toolCallId, params, signal) {
+      const validated = validateBridgeProposeTaskParams(params);
+      const { binding: currentBinding, bridge } = requireBridge(signal);
+      if (typeof bridge.proposeTask !== "function") {
+        throw new Error(
+          `pi-troop controller bridge does not support troop_propose_task for run "${currentBinding.runId}"`,
+        );
+      }
+      const result = await bridge.proposeTask(currentBinding.token, validated);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         details: result,
