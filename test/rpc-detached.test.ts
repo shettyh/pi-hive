@@ -1,0 +1,1015 @@
+import assert from "node:assert/strict";
+import { afterEach, describe, it } from "node:test";
+import { FakeRunnerAdapter } from "../src/runner/fake.ts";
+import {
+  DEFAULT_SUBAGENT_RPC_EVENTS,
+  PiSubagentsRpcClient,
+  SUBAGENT_RPC_PROTOCOL_VERSION,
+  SUBAGENT_RPC_READY_EVENT,
+  SUBAGENT_RPC_REPLY_EVENT_PREFIX,
+  SUBAGENT_RPC_REQUEST_EVENT,
+  buildRpcSpawnParams,
+  formatRpcModelWithThinking,
+  mapRpcStatusState,
+  parseRpcStatusReply,
+  type SubagentRpcEventNames,
+  type SubagentRpcPingData,
+  type SubagentRpcRequestEnvelope,
+} from "../src/runner/pi-subagents-rpc.ts";
+import {
+  EXTERNAL_RUNS_REGISTRY_SYMBOL,
+  FleetRunsPublisher,
+  PiSubagentsAdapter,
+  SUBAGENT_DELEGATION_REQUEST_EVENT,
+  type PiEventBus,
+} from "../src/runner/pi-subagents.ts";
+import type { RunnerEvent, SpawnRequest } from "../src/types.ts";
+
+function makeMockEventBus(): {
+  bus: PiEventBus;
+  emitted: Array<{ channel: string; data: unknown }>;
+} {
+  const listeners = new Map<string, Set<(data: unknown) => void>>();
+  const emitted: Array<{ channel: string; data: unknown }> = [];
+
+  const bus: PiEventBus = {
+    emit(channel, data) {
+      emitted.push({ channel, data });
+      const set = listeners.get(channel);
+      if (!set) return;
+      for (const fn of [...set]) {
+        fn(data);
+      }
+    },
+    on(channel, handler) {
+      let set = listeners.get(channel);
+      if (!set) {
+        set = new Set();
+        listeners.set(channel, set);
+      }
+      set.add(handler);
+      return () => {
+        set?.delete(handler);
+      };
+    },
+  };
+
+  return { bus, emitted };
+}
+
+interface MockAsyncRunRecord {
+  runId: string;
+  toolCallId: string;
+  agent: string;
+  state: string;
+  lastActivityAt?: number;
+  inSnapshot: boolean;
+  usage?: {
+    input: number;
+    output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    cost: number;
+    turns?: number;
+  };
+  spawnParams?: Record<string, unknown>;
+}
+
+class MockPiSubagentsRpcServer {
+  readonly requests: SubagentRpcRequestEnvelope[] = [];
+  readonly runs = new Map<string, MockAsyncRunRecord>();
+  readonly toolCallIdToRunId = new Map<string, string>();
+  readonly steers: Array<{ id: string; message: string; mode?: string }> = [];
+  readonly stops: string[] = [];
+
+  private nextRunSeq = 1;
+  private readonly bus: PiEventBus;
+  private readonly events: SubagentRpcEventNames;
+  private readonly emitStartedOnSpawn: boolean;
+  private readonly unsub: () => void;
+
+  costChildren: Array<{
+    runId: string;
+    agent: string;
+    usage: {
+      input: number;
+      output: number;
+      cacheRead?: number;
+      cacheWrite?: number;
+      cost: number;
+      turns?: number;
+    };
+  }> = [];
+
+  constructor(
+    bus: PiEventBus,
+    opts?: {
+      events?: Partial<SubagentRpcEventNames>;
+      emitStartedOnSpawn?: boolean;
+    },
+  ) {
+    this.bus = bus;
+    this.events = {
+      ...DEFAULT_SUBAGENT_RPC_EVENTS,
+      ...opts?.events,
+    };
+    this.emitStartedOnSpawn = opts?.emitStartedOnSpawn ?? false;
+
+    this.unsub = this.bus.on(SUBAGENT_RPC_REQUEST_EVENT, (raw) => {
+      this.handleRequest(raw as SubagentRpcRequestEnvelope);
+    });
+  }
+
+  getPingData(): SubagentRpcPingData {
+    return {
+      version: SUBAGENT_RPC_PROTOCOL_VERSION,
+      methods: ["ping", "status", "spawn", "steer", "stop", "cost"],
+      capabilities: {
+        status: true,
+        asyncSpawn: true,
+        steer: true,
+        nonRecoveringSteer: true,
+        stop: true,
+        cost: { version: 1 },
+      },
+      events: { ...this.events },
+    };
+  }
+
+  emitReady(): void {
+    this.bus.emit(SUBAGENT_RPC_READY_EVENT, this.getPingData());
+  }
+
+  seedRun(rec: MockAsyncRunRecord): void {
+    this.runs.set(rec.runId, rec);
+    this.toolCallIdToRunId.set(rec.toolCallId, rec.runId);
+  }
+
+  emitAsyncStarted(runId: string): void {
+    const rec = this.runs.get(runId);
+    if (!rec) return;
+    this.bus.emit(this.events.asyncStarted, {
+      id: rec.runId,
+      toolCallId: rec.toolCallId,
+      agent: rec.agent,
+      mode: "single",
+    });
+  }
+
+  emitChildStatus(
+    runId: string,
+    status: "started" | "stopping" | "stopped",
+    ts = Date.now(),
+  ): void {
+    this.bus.emit(this.events.childStatus, {
+      type: "subagent.child-status",
+      version: 1,
+      runId,
+      childId: "child-0",
+      status,
+      ts,
+    });
+  }
+
+  emitAsyncComplete(
+    runId: string,
+    payload: Record<string, unknown>,
+  ): void {
+    const rec = this.runs.get(runId);
+    this.bus.emit(this.events.asyncComplete, {
+      runId,
+      id: runId,
+      ...(rec ? { toolCallId: rec.toolCallId } : {}),
+      ...payload,
+    });
+  }
+
+  emitProcessTerminal(
+    runId: string,
+    state: "observed" | "unknown" | "pending",
+    extra?: Record<string, unknown>,
+  ): void {
+    this.bus.emit(this.events.processTerminal, {
+      version: 1,
+      runId,
+      state,
+      ...extra,
+    });
+  }
+
+  emitJobsChanged(): void {
+    this.bus.emit(this.events.jobsChanged, { version: 1 });
+  }
+
+  dispose(): void {
+    this.unsub();
+  }
+
+  private reply(
+    requestId: string,
+    method: string,
+    payload:
+      | { success: true; data: unknown }
+      | { success: false; error: { code: string; message: string } },
+  ): void {
+    queueMicrotask(() => {
+      this.bus.emit(`${SUBAGENT_RPC_REPLY_EVENT_PREFIX}${requestId}`, {
+        version: SUBAGENT_RPC_PROTOCOL_VERSION,
+        requestId,
+        method,
+        ...payload,
+      });
+    });
+  }
+
+  private resolveRun(idOrAlias: string): MockAsyncRunRecord | undefined {
+    const direct = this.runs.get(idOrAlias);
+    if (direct) return direct;
+    const mapped = this.toolCallIdToRunId.get(idOrAlias);
+    if (mapped) return this.runs.get(mapped);
+    return undefined;
+  }
+
+  private handleRequest(req: SubagentRpcRequestEnvelope): void {
+    this.requests.push(req);
+
+    if (req.method === "ping") {
+      this.reply(req.requestId, "ping", {
+        success: true,
+        data: this.getPingData(),
+      });
+      return;
+    }
+
+    if (req.method === "spawn") {
+      const params = req.params ?? {};
+      const runId = `async-run-${this.nextRunSeq++}`;
+      const toolCallId = `rpc-spawn-${req.requestId}`;
+      const rec: MockAsyncRunRecord = {
+        runId,
+        toolCallId,
+        agent: String(params.agent ?? "troop-worker"),
+        state: "running",
+        lastActivityAt: Date.now(),
+        inSnapshot: true,
+        spawnParams: { ...params },
+      };
+      this.runs.set(runId, rec);
+      this.toolCallIdToRunId.set(toolCallId, runId);
+
+      if (this.emitStartedOnSpawn) {
+        // Emit synchronously BEFORE the async reply resolves to test correlation!
+        this.emitAsyncStarted(runId);
+      }
+
+      this.reply(req.requestId, "spawn", {
+        success: true,
+        data: {
+          text: `Async: ${rec.agent} [${runId}]`,
+          details: {
+            mode: "single",
+            runId,
+            asyncId: runId,
+            toolCallId,
+            results: [],
+          },
+        },
+      });
+      return;
+    }
+
+    if (req.method === "status") {
+      const id = String(req.params?.id ?? "");
+      const rec = this.resolveRun(id);
+      if (!rec) {
+        this.reply(req.requestId, "status", {
+          success: false,
+          error: {
+            code: "not_found",
+            message: `Async run "${id}" not found.`,
+          },
+        });
+        return;
+      }
+
+      const snapshotRuns = [...this.runs.values()]
+        .filter((r) => r.inSnapshot)
+        .map((r) => ({
+          id: r.runId,
+          toolCallId: r.toolCallId,
+          state: r.state,
+          ...(r.lastActivityAt !== undefined
+            ? { lastActivityAt: r.lastActivityAt }
+            : {}),
+        }));
+
+      this.reply(req.requestId, "status", {
+        success: true,
+        data: {
+          // Matches real pi-subagents@0.90.0 run-status.js: State is in text,
+          // NOT in details.state!
+          text: [
+            `Run: ${rec.runId}`,
+            `Tool call: ${rec.toolCallId}`,
+            `State: ${rec.state}`,
+          ].join("\n"),
+          details: {
+            mode: "single",
+            runId: rec.runId,
+            toolCallId: rec.toolCallId,
+            results: [],
+          },
+          asyncSnapshot: {
+            kind: "subagent-async-status",
+            version: 1,
+            runs: snapshotRuns,
+          },
+        },
+      });
+      return;
+    }
+
+    if (req.method === "steer") {
+      const id = String(req.params?.id ?? "");
+      const message = String(req.params?.message ?? "");
+      const mode =
+        typeof req.params?.mode === "string" ? req.params.mode : undefined;
+      const rec = this.resolveRun(id);
+      if (!rec || rec.state !== "running") {
+        this.reply(req.requestId, "steer", {
+          success: false,
+          error: {
+            code: rec ? "invalid_state" : "not_found",
+            message: `Cannot steer run "${id}"`,
+          },
+        });
+        return;
+      }
+      this.steers.push({ id: rec.runId, message, mode });
+      this.reply(req.requestId, "steer", {
+        success: true,
+        data: {
+          text: `Delivered steer to ${rec.runId}`,
+          details: { deliveryStatus: "delivered" },
+        },
+      });
+      return;
+    }
+
+    if (req.method === "stop") {
+      const id = String(req.params?.id ?? "");
+      const rec = this.resolveRun(id);
+      if (!rec) {
+        this.reply(req.requestId, "stop", {
+          success: false,
+          error: {
+            code: "not_found",
+            message: `Async run "${id}" not found.`,
+          },
+        });
+        return;
+      }
+      if (rec.state !== "running" && rec.state !== "queued") {
+        this.reply(req.requestId, "stop", {
+          success: false,
+          error: {
+            code: "invalid_state",
+            message: `Async run ${rec.runId} is ${rec.state}.`,
+          },
+        });
+        return;
+      }
+      this.stops.push(rec.runId);
+      // Matches real pi-subagents rpc.js:582: acceptance receipt, NOT terminal proof.
+      this.reply(req.requestId, "stop", {
+        success: true,
+        data: {
+          runId: rec.runId,
+          previousState: rec.state,
+          state: "stopping",
+          message: `Stop requested for async run ${rec.runId}.`,
+        },
+      });
+      return;
+    }
+
+    if (req.method === "cost") {
+      this.reply(req.requestId, "cost", {
+        success: true,
+        data: {
+          version: 1,
+          parent: { input: 99999, output: 9999, cost: 9.99, turns: 50 },
+          children: this.costChildren,
+          childTotal: { input: 50000, output: 5000, cost: 5.0, turns: 20 },
+          total: { input: 149999, output: 14999, cost: 14.99, turns: 70 },
+          unresolvedAsyncChildren: 0,
+        },
+      });
+      return;
+    }
+
+    this.reply(req.requestId, req.method, {
+      success: false,
+      error: {
+        code: "unsupported_method",
+        message: `Unsupported method ${req.method}`,
+      },
+    });
+  }
+}
+
+function makeWorkerSpawnReq(
+  overrides?: Partial<SpawnRequest>,
+): SpawnRequest {
+  return {
+    ownerRunId: "run-phase2",
+    nodeId: "t1:work:1",
+    requestId: "req-worker-1",
+    agent: "troop-worker",
+    task: "Implement feature t1",
+    cwd: "/tmp/wt-t1",
+    context: "fresh",
+    label: "troop t1 #1",
+    workerExecutionMode: "rpc_detached",
+    troopBinding: {
+      runId: "run-phase2",
+      taskId: "t1",
+      attempt: 1,
+      token: "secret-tok-1",
+      transport: "unix_socket",
+      socketPath: "/tmp/pt/abc123.sock",
+    },
+    ...overrides,
+  };
+}
+
+describe("pi-subagents RPC pure helpers", () => {
+  it("normalizes model:thinking suffixes and ignores thinking without model", () => {
+    assert.equal(
+      formatRpcModelWithThinking("anthropic/claude-sonnet-4-5", "high"),
+      "anthropic/claude-sonnet-4-5:high",
+    );
+    assert.equal(
+      formatRpcModelWithThinking("anthropic/claude-sonnet-4-5:medium", "high"),
+      "anthropic/claude-sonnet-4-5:medium",
+    );
+    assert.equal(
+      formatRpcModelWithThinking("claude-sonnet-4-5", "invalid-level"),
+      "claude-sonnet-4-5",
+    );
+    assert.equal(formatRpcModelWithThinking(undefined, "high"), undefined);
+    assert.equal(formatRpcModelWithThinking("   ", "low"), undefined);
+  });
+
+  it("builds strict SubagentFlatParams for RPC spawn with label clamp and extensionBindings", () => {
+    const longLabel = "x".repeat(120);
+    const params = buildRpcSpawnParams(
+      makeWorkerSpawnReq({
+        label: longLabel,
+        model: "openai/gpt-5",
+        thinking: "medium",
+      }),
+      { timeoutMs: 120_000 },
+    );
+
+    assert.equal(params.agent, "troop-worker");
+    assert.equal(params.context, "fresh");
+    assert.equal(params.async, true);
+    assert.equal(params.acceptance, false);
+    assert.equal(params.label, "x".repeat(80));
+    assert.equal(params.model, "openai/gpt-5:medium");
+    assert.equal(params.timeoutMs, 120_000);
+    assert.equal("thinking" in params, false);
+    assert.equal("intercomBridge" in params, false);
+    assert.deepEqual(params.extensionBindings, {
+      "pi-troop/1": {
+        runId: "run-phase2",
+        taskId: "t1",
+        attempt: 1,
+        token: "secret-tok-1",
+        transport: "unix_socket",
+        socketPath: "/tmp/pt/abc123.sock",
+      },
+    });
+  });
+
+  it("parses targeted status replies in priority order: asyncSnapshot > details.state > text State line", () => {
+    assert.equal(mapRpcStatusState("complete"), "completed");
+    assert.equal(mapRpcStatusState("paused"), "stopped");
+    assert.equal(mapRpcStatusState("rejected"), "failed");
+    assert.equal(mapRpcStatusState("partial"), "failed");
+
+    const ts = 1_765_000_000_000;
+    const fromSnapshot = parseRpcStatusReply("rpc-spawn-req-1", {
+      text: "Run: async-9\nState: failed",
+      details: { runId: "async-9", state: "stopped" },
+      asyncSnapshot: {
+        runs: [{ id: "async-9", state: "running", lastActivityAt: ts }],
+      },
+    });
+    assert.equal(fromSnapshot.runId, "async-9");
+    assert.equal(fromSnapshot.state, "running");
+    assert.equal(fromSnapshot.lastActivityAt, new Date(ts).toISOString());
+
+    const fromDetails = parseRpcStatusReply("async-10", {
+      text: "Run: async-10\nState: failed",
+      details: { runId: "async-10", state: "complete" },
+    });
+    assert.equal(fromDetails.state, "completed");
+
+    const fromText = parseRpcStatusReply("rpc-spawn-req-11", {
+      text: "Run: async-11\nTool call: rpc-spawn-req-11\nState: complete\nResult: /tmp/r.json",
+      details: { mode: "single", runId: "async-11", results: [] },
+    });
+    assert.equal(fromText.runId, "async-11");
+    assert.equal(fromText.state, "completed");
+  });
+});
+
+describe("PiSubagentsAdapter hybrid delegation + rpc_detached execution", () => {
+  afterEach(() => {
+    const reg = (globalThis as Record<PropertyKey, unknown>)[
+      EXTERNAL_RUNS_REGISTRY_SYMBOL
+    ] as { runs?: Map<string, unknown> } | undefined;
+    reg?.runs?.clear();
+  });
+
+  it("routes scout/verifier to delegation (with FleetRunsPublisher) and rpc_detached worker to RPC (without duplicate Fleet card)", async () => {
+    const { bus, emitted } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus, {
+      emitStartedOnSpawn: true,
+    });
+    const fleet = new FleetRunsPublisher("sess-rpc-1");
+
+    const adapter = new PiSubagentsAdapter(
+      { events: bus },
+      { fleetPublisher: fleet, defaultTimeoutMs: 90_000 },
+    );
+
+    // Bare adapter before RPC ready has supportsSteer === false
+    assert.equal(adapter.supportsSteer, false);
+    server.emitReady();
+    assert.equal(adapter.supportsSteer, true);
+
+    const events: RunnerEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    // 1. Scout stays on delegation even if workerExecutionMode were set
+    const { runId: scoutRunId } = await adapter.spawn({
+      ownerRunId: "run-phase2",
+      nodeId: "scout:1",
+      requestId: "req-scout-1",
+      agent: "troop-scout",
+      task: "Scout repo",
+      cwd: "/tmp/scout",
+      context: "fresh",
+      workerExecutionMode: "rpc_detached",
+    });
+    assert.equal(scoutRunId, "req-scout-1");
+    assert.equal(
+      emitted.filter((e) => e.channel === SUBAGENT_DELEGATION_REQUEST_EVENT)
+        .length,
+      1,
+    );
+
+    // 2. Verifier stays on delegation too
+    const { runId: verifierRunId } = await adapter.spawn({
+      ownerRunId: "run-phase2",
+      nodeId: "t1:verify:1",
+      requestId: "req-verify-1",
+      agent: "troop-verifier",
+      task: "Verify t1",
+      cwd: "/tmp/verify",
+      context: "fresh",
+      workerExecutionMode: "rpc_detached",
+    });
+    assert.equal(verifierRunId, "req-verify-1");
+    assert.equal(
+      emitted.filter((e) => e.channel === SUBAGENT_DELEGATION_REQUEST_EVENT)
+        .length,
+      2,
+    );
+
+    // 3. Worker in rpc_detached routes to subagents:rpc:v1:request spawn
+    const { runId: workerRunId } = await adapter.spawn(
+      makeWorkerSpawnReq({
+        model: "anthropic/claude-sonnet-4-5",
+        thinking: "high",
+      }),
+    );
+    assert.equal(workerRunId, "async-run-1");
+    assert.equal(
+      emitted.filter((e) => e.channel === SUBAGENT_DELEGATION_REQUEST_EVENT)
+        .length,
+      2,
+    );
+
+    // Verify RPC spawn envelope used req.requestId (so toolCallId = rpc-spawn-<reqId>)
+    const spawnReq = server.requests.find((r) => r.method === "spawn");
+    assert.ok(spawnReq);
+    assert.equal(spawnReq.requestId, "req-worker-1");
+    assert.equal(spawnReq.params?.model, "anthropic/claude-sonnet-4-5:high");
+    assert.equal(spawnReq.params?.acceptance, false);
+    assert.equal(spawnReq.params?.async, true);
+    assert.deepEqual(spawnReq.params?.extensionBindings, {
+      "pi-troop/1": {
+        runId: "run-phase2",
+        taskId: "t1",
+        attempt: 1,
+        token: "secret-tok-1",
+        transport: "unix_socket",
+        socketPath: "/tmp/pt/abc123.sock",
+      },
+    });
+
+    // FleetRunsPublisher should ONLY have scout + verifier, NOT detached worker
+    const globalFleet = (globalThis as Record<PropertyKey, unknown>)[
+      EXTERNAL_RUNS_REGISTRY_SYMBOL
+    ] as { runs: Map<string, Record<string, unknown>> };
+    assert.equal(globalFleet.runs.size, 2);
+    assert.equal(globalFleet.runs.has(`sess-rpc-1\0${scoutRunId}`), true);
+    assert.equal(globalFleet.runs.has(`sess-rpc-1\0${verifierRunId}`), true);
+    assert.equal(globalFleet.runs.has(`sess-rpc-1\0${workerRunId}`), false);
+
+    // Synchronous asyncStarted emitted inside spawn was correlated once!
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {
+      type: "started",
+      runId: workerRunId,
+      requestId: "req-worker-1",
+      nodeId: "t1:work:1",
+    });
+
+    // childStatus resets watchdog via progress event
+    server.emitChildStatus(workerRunId, "started");
+    assert.equal(events[1]?.type, "progress");
+    assert.equal(events[1]?.runId, workerRunId);
+
+    // asyncComplete delivers terminal event + usage; duplicate is ignored
+    server.emitAsyncComplete(workerRunId, {
+      success: true,
+      status: "completed",
+      summary: "Implemented t1",
+      results: [
+        {
+          agent: "troop-worker",
+          status: "completed",
+          output: "All checks green",
+          usage: {
+            input: 1500,
+            output: 400,
+            cacheRead: 250,
+            cacheWrite: 100,
+            cost: 0.06,
+            turns: 4,
+          },
+        },
+      ],
+    });
+    server.emitAsyncComplete(workerRunId, {
+      success: false,
+      error: "late duplicate",
+    });
+
+    assert.equal(events.length, 3);
+    assert.equal(events[2]?.type, "completed");
+    assert.equal(events[2]?.output, "All checks green");
+    assert.deepEqual(events[2]?.usage, {
+      inputTokens: 1500,
+      outputTokens: 400,
+      cacheReadTokens: 250,
+      cacheWriteTokens: 100,
+      costUsd: 0.06,
+      turns: 4,
+    });
+
+    fleet.dispose();
+    adapter.dispose();
+    server.dispose();
+  });
+
+  it("supports live steer on detached workers, rejects steer on delegation runs, and separates stop receipt from terminal event", async () => {
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+    server.emitReady();
+
+    let jobsChangedCallbacks = 0;
+    const adapter = new PiSubagentsAdapter(
+      { events: bus },
+      {
+        workerExecutionMode: "rpc_detached",
+        jobsChangedCoalesceMs: 20,
+        onJobsChanged: () => {
+          jobsChangedCallbacks++;
+        },
+      },
+    );
+    const events: RunnerEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    // Delegation run cannot be steered
+    const { runId: scoutId } = await adapter.spawn({
+      ownerRunId: "run-2",
+      nodeId: "scout:1",
+      requestId: "req-s1",
+      agent: "troop-scout",
+      task: "Scout",
+      cwd: "/tmp/s",
+      context: "fresh",
+    });
+    await assert.rejects(
+      () => adapter.steer(scoutId, "focus on src/"),
+      /does not support live steer/,
+    );
+
+    // Detached worker can be steered
+    const { runId: workerId } = await adapter.spawn(
+      makeWorkerSpawnReq({ requestId: "req-w-steer" }),
+    );
+    await adapter.steer(workerId, "Fix edge case in parser");
+    assert.deepEqual(server.steers, [
+      { id: workerId, message: "Fix edge case in parser", mode: "steer" },
+    ]);
+
+    // Coalesced jobsChanged fires once for a burst and produces no RunnerEvents
+    server.emitJobsChanged();
+    server.emitJobsChanged();
+    server.emitJobsChanged();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(jobsChangedCallbacks, 1);
+    assert.equal(events.length, 0);
+
+    // stop() returns receipt without emitting premature stopped event
+    await adapter.stop(workerId);
+    assert.deepEqual(server.stops, [workerId]);
+    assert.equal(events.length, 0);
+
+    // Actual terminal stopped arrives via asyncComplete (omitting usage -> triggers child-scoped cost lookup)
+    server.runs.get(workerId)!.state = "stopped";
+    server.costChildren = [
+      {
+        runId: workerId,
+        agent: "troop-worker",
+        usage: { input: 220, output: 45, cost: 0.008, turns: 1 },
+      },
+    ];
+    server.emitAsyncComplete(workerId, {
+      success: false,
+      stopped: true,
+      status: "stopped",
+      error: "Stopped by operator",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.type, "stopped");
+    assert.equal(events[0]?.runId, workerId);
+    assert.deepEqual(events[0]?.usage, {
+      inputTokens: 220,
+      outputTokens: 45,
+      costUsd: 0.008,
+      turns: 1,
+    });
+
+    // Calling stop() again on an already-terminal run is an idempotent no-op
+    await adapter.stop(workerId);
+    await adapter.stop("nonexistent-run-id");
+    assert.deepEqual(server.stops, [workerId]);
+
+    adapter.dispose();
+    server.dispose();
+  });
+
+  it("uses processTerminal as crash safety net when asyncComplete never arrives, without duplicating normal completions", async () => {
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+    server.emitReady();
+
+    const adapter = new PiSubagentsAdapter(
+      { events: bus },
+      { processTerminalGraceMs: 25 },
+    );
+    const events: RunnerEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    // Case 1: SIGKILL / OOM crash (processTerminal observed, no asyncComplete)
+    const { runId: crashedId } = await adapter.spawn(
+      makeWorkerSpawnReq({ requestId: "req-crash" }),
+    );
+    server.costChildren = [
+      {
+        runId: crashedId,
+        agent: "troop-worker",
+        usage: { input: 300, output: 50, cost: 0.01, turns: 1 },
+      },
+      {
+        runId: "unrelated-child",
+        agent: "other",
+        usage: { input: 9000, output: 900, cost: 0.9, turns: 9 },
+      },
+    ];
+    server.emitProcessTerminal(crashedId, "observed", {
+      diagnostic: "SIGKILL",
+    });
+
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.type, "failed");
+    assert.equal(events[0]?.runId, crashedId);
+    assert.match(events[0]?.error ?? "", /SIGKILL/);
+    assert.deepEqual(events[0]?.usage, {
+      inputTokens: 300,
+      outputTokens: 50,
+      costUsd: 0.01,
+      turns: 1,
+    });
+
+    // Case 2: processTerminal followed quickly by asyncComplete -> single completed event
+    const { runId: normalId } = await adapter.spawn(
+      makeWorkerSpawnReq({ requestId: "req-normal" }),
+    );
+    server.emitProcessTerminal(normalId, "observed");
+    server.emitAsyncComplete(normalId, {
+      success: true,
+      status: "completed",
+      results: [{ output: "Clean finish", usage: { input: 100, output: 20, cost: 0.005 } }],
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    const normalEvents = events.filter((e) => e.runId === normalId);
+    assert.equal(normalEvents.length, 1);
+    assert.equal(normalEvents[0]?.type, "completed");
+
+    // Case 3: stop() requested + processTerminal without asyncComplete -> stopped
+    const { runId: stoppedId } = await adapter.spawn(
+      makeWorkerSpawnReq({ requestId: "req-stop-crash" }),
+    );
+    await adapter.stop(stoppedId);
+    server.emitProcessTerminal(stoppedId, "observed", { reason: "sigterm" });
+
+    await new Promise((r) => setTimeout(r, 70));
+    const stoppedEvents = events.filter((e) => e.runId === stoppedId);
+    assert.equal(stoppedEvents.length, 1);
+    assert.equal(stoppedEvents[0]?.type, "stopped");
+
+    adapter.dispose();
+    server.dispose();
+  });
+
+  it("reconciles surviving, completed, and unknown detached runs after /reload (including rpc-spawn-<reqId> & child-scoped cost)", async () => {
+    const { bus } = makeMockEventBus();
+    const customEvents: Partial<SubagentRpcEventNames> = {
+      asyncComplete: "custom:async-complete",
+      childStatus: "custom:child-status",
+    };
+    const server = new MockPiSubagentsRpcServer(bus, { events: customEvents });
+
+    const activeTs = 1_765_100_000_000;
+    server.seedRun({
+      runId: "detached-live-1",
+      toolCallId: "rpc-spawn-req-live-1",
+      agent: "troop-worker",
+      state: "running",
+      lastActivityAt: activeTs,
+      inSnapshot: true,
+    });
+    server.seedRun({
+      runId: "detached-done-2",
+      toolCallId: "rpc-spawn-req-done-2",
+      agent: "troop-worker",
+      state: "complete",
+      inSnapshot: false,
+    });
+    server.costChildren = [
+      {
+        runId: "detached-done-2",
+        agent: "troop-worker",
+        usage: {
+          input: 800,
+          output: 200,
+          cacheRead: 50,
+          cost: 0.025,
+          turns: 3,
+        },
+      },
+      {
+        runId: "other-session-child",
+        agent: "reviewer",
+        usage: { input: 50000, output: 10000, cost: 2.5, turns: 10 },
+      },
+    ];
+
+    // Brand-new adapter after /reload (did NOT spawn either run, no ready emitted yet)
+    const reloaded = new PiSubagentsAdapter(
+      { events: bus },
+      { workerExecutionMode: "rpc_detached" },
+    );
+    const events: RunnerEvent[] = [];
+    reloaded.onEvent((e) => events.push(e));
+
+    // 1. Recover lost spawn reply via rpc-spawn-<pendingSpawnRequestId>
+    const liveSnap = await reloaded.status("rpc-spawn-req-live-1");
+    assert.equal(liveSnap.runId, "detached-live-1");
+    assert.equal(liveSnap.state, "running");
+    assert.equal(liveSnap.lastActivityAt, new Date(activeTs).toISOString());
+
+    // Adopted live run receives custom childStatus, steer(), and asyncComplete!
+    server.emitChildStatus("detached-live-1", "started");
+    await reloaded.steer("detached-live-1", "keep going");
+    assert.deepEqual(server.steers, [
+      { id: "detached-live-1", message: "keep going", mode: "steer" },
+    ]);
+
+    server.emitAsyncComplete("detached-live-1", {
+      success: true,
+      status: "completed",
+      results: [{ output: "Finished after reload", usage: { input: 400, output: 100, cost: 0.015 } }],
+    });
+    assert.deepEqual(
+      events.map((e) => e.type),
+      ["progress", "completed"],
+    );
+    assert.equal(events[1]?.requestId, "req-live-1");
+    assert.equal(events[1]?.output, "Finished after reload");
+
+    // 2. Recover already-completed detached run + child-scoped cost (not parent/total!)
+    const doneSnap = await reloaded.status("detached-done-2");
+    assert.equal(doneSnap.runId, "detached-done-2");
+    assert.equal(doneSnap.state, "completed");
+    assert.deepEqual(doneSnap.usage, {
+      inputTokens: 800,
+      outputTokens: 200,
+      cacheReadTokens: 50,
+      costUsd: 0.025,
+      turns: 3,
+    });
+
+    // 3. Unknown detached run returns state: "unknown"
+    const missingSnap = await reloaded.status("detached-nonexistent");
+    assert.equal(missingSnap.state, "unknown");
+
+    reloaded.dispose();
+    server.dispose();
+  });
+
+  it("handles missing RPC bridge gracefully on status probe without hanging", async () => {
+    const { bus } = makeMockEventBus();
+    const client = new PiSubagentsRpcClient(
+      { events: bus },
+      { pingTimeoutMs: 25, rpcTimeoutMs: 50 },
+    );
+
+    const snap = await client.status("rpc-spawn-missing");
+    assert.equal(snap.state, "unknown");
+    assert.equal(client.isReady(), false);
+
+    client.dispose();
+  });
+});
+
+describe("FakeRunnerAdapter detached reload helpers", () => {
+  it("supports setRunState, seedDetachedRun, rpc-spawn alias lookup, lastActivityAt, and post-reload events", async () => {
+    const fake = new FakeRunnerAdapter({ supportsSteer: true });
+    const events: RunnerEvent[] = [];
+    fake.onEvent((e) => events.push(e));
+
+    const ts = "2026-12-11T12:00:00.000Z";
+    const liveHandle = fake.seedDetachedRun({
+      runId: "detached-1",
+      requestId: "req-det-1",
+      nodeId: "t1:work:1",
+      state: "running",
+      lastActivityAt: ts,
+    });
+
+    const byAlias = await fake.status("rpc-spawn-req-det-1");
+    assert.equal(byAlias.runId, "detached-1");
+    assert.equal(byAlias.state, "running");
+    assert.equal(byAlias.lastActivityAt, ts);
+
+    await fake.steer("detached-1", "check tests");
+    assert.deepEqual(fake.steers, [
+      { runId: "detached-1", message: "check tests" },
+    ]);
+
+    liveHandle.complete({
+      output: "Done",
+      usage: { inputTokens: 120, outputTokens: 30, costUsd: 0.004 },
+    });
+    assert.equal(events[0]?.type, "completed");
+    assert.equal(events[0]?.requestId, "req-det-1");
+    assert.equal((await fake.status("detached-1")).state, "completed");
+
+    // Pre-seeded completed run with usage
+    fake.setRunState("detached-2", {
+      requestId: "req-det-2",
+      state: "completed",
+      usage: { inputTokens: 500, outputTokens: 100, costUsd: 0.02 },
+      lastActivityAt: ts,
+    });
+    const doneSnap = await fake.status("rpc-spawn-req-det-2");
+    assert.equal(doneSnap.runId, "detached-2");
+    assert.equal(doneSnap.state, "completed");
+    assert.equal(doneSnap.usage?.costUsd, 0.02);
+    assert.equal(doneSnap.lastActivityAt, ts);
+  });
+});

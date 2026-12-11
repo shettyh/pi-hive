@@ -60,11 +60,27 @@ export interface FakeRunnerAdapterOptions {
   onSpawn?: (req: SpawnRequest, handle: FakeRunHandle) => void | Promise<void>;
 }
 
+export interface FakeRunStatePatch {
+  state?: RunnerStatusSnapshot["state"];
+  usage?: RunUsage;
+  lastActivityAt?: string;
+  requestId?: string;
+  nodeId?: string;
+  ownerRunId?: string;
+  agent?: TroopRole;
+  cwd?: string;
+}
+
+export interface FakeDetachedRunSeed extends FakeRunStatePatch {
+  runId: string;
+}
+
 interface FakeRunRecord {
   runId: string;
   request: SpawnRequest;
   state: RunnerStatusSnapshot["state"];
   usage?: RunUsage;
+  lastActivityAt?: string;
   started: boolean;
   terminal: boolean;
 }
@@ -116,6 +132,67 @@ export class FakeRunnerAdapter implements RunnerAdapter {
       | undefined,
   ): void {
     this.onSpawnHandler = handler;
+  }
+
+  /**
+   * Mutates an existing run's status snapshot or pre-seeds a detached run
+   * (simulating surviving/completed detached processes across `/reload`).
+   */
+  setRunState(runId: string, patch: FakeRunStatePatch): FakeRunHandle {
+    let record = this.resolveRecord(runId);
+    if (!record) {
+      const requestId = patch.requestId ?? `seeded-${runId}`;
+      const state = patch.state ?? "running";
+      record = {
+        runId,
+        request: {
+          ownerRunId: patch.ownerRunId ?? "seeded-run",
+          nodeId: patch.nodeId ?? `seeded:${runId}`,
+          requestId,
+          agent: patch.agent ?? "troop-worker",
+          task: "",
+          cwd: patch.cwd ?? "",
+          context: "fresh",
+        },
+        state,
+        started: state !== "queued",
+        terminal: isTerminalState(state),
+      };
+      this.runs.set(runId, record);
+      this.requestIdToRunId.set(requestId, runId);
+    } else if (patch.requestId) {
+      record.request = { ...record.request, requestId: patch.requestId };
+      this.requestIdToRunId.set(patch.requestId, record.runId);
+    }
+
+    if (patch.state !== undefined) {
+      record.state = patch.state;
+      record.started = patch.state !== "queued" && patch.state !== "unknown";
+      record.terminal = isTerminalState(patch.state);
+    }
+    if (patch.usage !== undefined) {
+      record.usage = { ...patch.usage };
+    }
+    if (patch.lastActivityAt !== undefined) {
+      record.lastActivityAt = patch.lastActivityAt;
+    }
+
+    return this.createHandle(record);
+  }
+
+  /**
+   * Convenience wrapper around `setRunState` for pre-seeding detached runs
+   * (with optional `requestId` so `status("rpc-spawn-<requestId>")` resolves).
+   */
+  seedDetachedRun(seed: FakeDetachedRunSeed): FakeRunHandle {
+    return this.setRunState(seed.runId, seed);
+  }
+
+  /**
+   * Registers an additional requestId alias for `status("rpc-spawn-<reqId>")` lookups.
+   */
+  registerRequestAlias(requestId: string, runId: string): void {
+    this.requestIdToRunId.set(requestId, runId);
   }
 
   enqueueScript(script: FakeRunScript, agent?: TroopRole): void {
@@ -187,6 +264,9 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (record.usage) {
       snapshot.usage = { ...record.usage };
     }
+    if (record.lastActivityAt) {
+      snapshot.lastActivityAt = record.lastActivityAt;
+    }
     return snapshot;
   }
 
@@ -242,6 +322,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (!record || record.terminal || record.started) return;
     record.started = true;
     record.state = "running";
+    record.lastActivityAt = new Date().toISOString();
     this.dispatch({
       type: "started",
       runId: record.runId,
@@ -259,6 +340,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (update.usage) {
       record.usage = { ...update.usage };
     }
+    record.lastActivityAt = new Date().toISOString();
     const event: RunnerEvent = {
       type: "progress",
       runId: record.runId,
@@ -279,6 +361,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (!record || record.terminal) return;
     record.terminal = true;
     record.state = "completed";
+    record.lastActivityAt = new Date().toISOString();
     if (result?.usage) {
       record.usage = { ...result.usage };
     }
@@ -305,6 +388,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (!record || record.terminal) return;
     record.terminal = true;
     record.state = "failed";
+    record.lastActivityAt = new Date().toISOString();
     if (usage) {
       record.usage = { ...usage };
     }
@@ -326,6 +410,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (!record || record.terminal) return;
     record.terminal = true;
     record.state = "stopped";
+    record.lastActivityAt = new Date().toISOString();
     if (opts?.usage) {
       record.usage = { ...opts.usage };
     }

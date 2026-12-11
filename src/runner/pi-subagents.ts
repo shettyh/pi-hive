@@ -11,7 +11,21 @@ import type {
   RunnerStatusSnapshot,
   SpawnRequest,
   TroopRole,
+  WorkerExecutionMode,
 } from "../types.ts";
+import {
+  PiSubagentsRpcClient,
+  SUBAGENT_RPC_READY_EVENT,
+  SUBAGENT_RPC_REPLY_EVENT_PREFIX,
+  SUBAGENT_RPC_REQUEST_EVENT,
+} from "./pi-subagents-rpc.ts";
+
+export {
+  PiSubagentsRpcClient,
+  SUBAGENT_RPC_READY_EVENT,
+  SUBAGENT_RPC_REPLY_EVENT_PREFIX,
+  SUBAGENT_RPC_REQUEST_EVENT,
+};
 
 export const SUBAGENT_DELEGATION_REQUEST_EVENT =
   "prompt-template:subagent:request";
@@ -154,8 +168,6 @@ export function buildTroopRuntimeRoleDefinitions(
       description:
         "Scoped pi-troop implementation worker executing a single DAG task in an isolated worktree",
       systemPrompt: TROOP_WORKER_SYSTEM_PROMPT,
-      // Phase 1 MVP omits "troop_propose_task" because proposals are Phase 2 (M3b)
-      // and pi-subagents fails closed if a listed tool is not registered.
       tools: [
         "read",
         "bash",
@@ -166,6 +178,7 @@ export function buildTroopRuntimeRoleDefinitions(
         "ls",
         "troop_blackboard_read",
         "troop_blackboard_post",
+        "troop_propose_task",
       ],
       subagentOnlyExtensions: [workerToolsPath],
       allowNestedSubagents: false,
@@ -751,16 +764,23 @@ export interface PiSubagentsAdapterOptions {
   isAvailable?: () => boolean | Promise<boolean>;
   fleetPublisher?: FleetRunsPublisher;
   defaultTimeoutMs?: number;
+  workerExecutionMode?: WorkerExecutionMode;
+  rpcTimeoutMs?: number;
+  rpcPingTimeoutMs?: number;
+  processTerminalGraceMs?: number;
+  jobsChangedCoalesceMs?: number;
+  onJobsChanged?: () => void;
 }
 
 export class PiSubagentsAdapter implements RunnerAdapter {
   readonly name = "pi-subagents";
-  readonly supportsSteer = false;
 
   private readonly pi: PiLike;
   private readonly availabilityCheck?: () => boolean | Promise<boolean>;
   private readonly fleetPublisher?: FleetRunsPublisher;
   private readonly defaultTimeoutMs?: number;
+  private readonly defaultWorkerExecutionMode: WorkerExecutionMode;
+  private readonly rpcClient: PiSubagentsRpcClient;
   private readonly runsByRequestId = new Map<string, ActiveDelegationEntry>();
   private readonly externalRunIdToRequestId = new Map<string, string>();
   private readonly listeners = new Set<(event: RunnerEvent) => void>();
@@ -772,6 +792,17 @@ export class PiSubagentsAdapter implements RunnerAdapter {
     this.availabilityCheck = options?.isAvailable;
     this.fleetPublisher = options?.fleetPublisher;
     this.defaultTimeoutMs = options?.defaultTimeoutMs;
+    this.defaultWorkerExecutionMode =
+      options?.workerExecutionMode ?? "delegation";
+
+    this.rpcClient = new PiSubagentsRpcClient(pi, {
+      rpcTimeoutMs: options?.rpcTimeoutMs,
+      pingTimeoutMs: options?.rpcPingTimeoutMs,
+      defaultTimeoutMs: options?.defaultTimeoutMs,
+      processTerminalGraceMs: options?.processTerminalGraceMs,
+      jobsChangedCoalesceMs: options?.jobsChangedCoalesceMs,
+      onJobsChanged: options?.onJobsChanged,
+    });
 
     // Subscribe BEFORE any spawn/status calls so synchronous or mid-reconcile
     // events are never dropped.
@@ -785,6 +816,16 @@ export class PiSubagentsAdapter implements RunnerAdapter {
       this.pi.events.on(SUBAGENT_DELEGATION_RESPONSE_EVENT, (data) =>
         this.handleResponse(data),
       ),
+      this.rpcClient.onEvent((event) => this.dispatch(event)),
+    );
+  }
+
+  get supportsSteer(): boolean {
+    if (this.disposed) return false;
+    return (
+      this.defaultWorkerExecutionMode === "rpc_detached" ||
+      this.rpcClient.isReady() ||
+      this.rpcClient.hasTrackedRuns()
     );
   }
 
@@ -799,6 +840,12 @@ export class PiSubagentsAdapter implements RunnerAdapter {
   async spawn(req: SpawnRequest): Promise<{ runId: string }> {
     if (this.disposed) {
       throw new Error("PiSubagentsAdapter has been disposed");
+    }
+
+    if (this.shouldUseRpcDetached(req)) {
+      // Native pi-subagents async runs already render in FleetView; do not
+      // double-register them via FleetRunsPublisher (external-runs).
+      return this.rpcClient.spawn(req);
     }
 
     const payload = buildDelegationRequest(req, {
@@ -832,20 +879,46 @@ export class PiSubagentsAdapter implements RunnerAdapter {
 
   async status(runIdOrAlias: string): Promise<RunnerStatusSnapshot> {
     const entry = this.resolveEntry(runIdOrAlias);
-    if (!entry) {
-      return { runId: runIdOrAlias, state: "unknown" };
+    if (entry) {
+      const snapshot: RunnerStatusSnapshot = {
+        runId: entry.runId,
+        state: entry.state,
+      };
+      if (entry.usage) {
+        snapshot.usage = { ...entry.usage };
+      }
+      return snapshot;
     }
-    const snapshot: RunnerStatusSnapshot = {
-      runId: entry.runId,
-      state: entry.state,
-    };
-    if (entry.usage) {
-      snapshot.usage = { ...entry.usage };
+
+    if (
+      this.defaultWorkerExecutionMode === "rpc_detached" ||
+      this.rpcClient.isReady() ||
+      this.rpcClient.hasRun(runIdOrAlias) ||
+      runIdOrAlias.startsWith("rpc-spawn-")
+    ) {
+      return this.rpcClient.status(runIdOrAlias);
     }
-    return snapshot;
+
+    return { runId: runIdOrAlias, state: "unknown" };
   }
 
-  async steer(_runId: string, _message: string): Promise<void> {
+  async steer(runId: string, message: string): Promise<void> {
+    if (this.disposed) {
+      throw new Error("PiSubagentsAdapter has been disposed");
+    }
+    if (this.resolveEntry(runId)) {
+      throw new Error(
+        "PiSubagentsAdapter (delegation mode) does not support live steer; use stop() and retry",
+      );
+    }
+    if (
+      this.rpcClient.hasRun(runId) ||
+      this.rpcClient.isReady() ||
+      this.defaultWorkerExecutionMode === "rpc_detached"
+    ) {
+      await this.rpcClient.steer(runId, message);
+      return;
+    }
     throw new Error(
       "PiSubagentsAdapter (delegation mode) does not support live steer; use stop() and retry",
     );
@@ -853,16 +926,27 @@ export class PiSubagentsAdapter implements RunnerAdapter {
 
   async stop(runId: string): Promise<void> {
     const entry = this.resolveEntry(runId);
-    if (!entry || entry.terminal) {
+    if (entry) {
+      if (entry.terminal) {
+        return;
+      }
+
+      // Strictly emit the exact 3 keys of SubagentDelegationCancel.
+      this.pi.events.emit(SUBAGENT_DELEGATION_CANCEL_EVENT, {
+        requestId: entry.requestId,
+        ownerRunId: entry.ownerRunId,
+        nodeId: entry.nodeId,
+      });
       return;
     }
 
-    // Strictly emit the exact 3 keys of SubagentDelegationCancel.
-    this.pi.events.emit(SUBAGENT_DELEGATION_CANCEL_EVENT, {
-      requestId: entry.requestId,
-      ownerRunId: entry.ownerRunId,
-      nodeId: entry.nodeId,
-    });
+    if (
+      this.rpcClient.hasRun(runId) ||
+      this.rpcClient.isReady() ||
+      this.defaultWorkerExecutionMode === "rpc_detached"
+    ) {
+      await this.rpcClient.stop(runId);
+    }
   }
 
   onEvent(handler: (event: RunnerEvent) => void): () => void {
@@ -883,7 +967,20 @@ export class PiSubagentsAdapter implements RunnerAdapter {
         // Ignore listener cleanup errors.
       }
     }
+    this.rpcClient.dispose();
     this.listeners.clear();
+  }
+
+  private shouldUseRpcDetached(req: SpawnRequest): boolean {
+    if (req.agent !== "troop-worker") {
+      // RFC-0001: troop-scout and troop-verifier always stay on zero-wake delegation.
+      return false;
+    }
+    return (
+      req.workerExecutionMode === "rpc_detached" ||
+      req.troopBinding?.transport === "unix_socket" ||
+      this.defaultWorkerExecutionMode === "rpc_detached"
+    );
   }
 
   private resolveEntry(runIdOrAlias: string): ActiveDelegationEntry | undefined {

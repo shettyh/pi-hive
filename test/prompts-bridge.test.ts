@@ -1173,8 +1173,8 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
     assert.ok(worker.definition.tools.includes("troop_blackboard_read"));
     assert.ok(worker.definition.tools.includes("troop_blackboard_post"));
     assert.ok(
-      !worker.definition.tools.includes("troop_propose_task"),
-      "Phase 1 MVP must omit troop_propose_task",
+      worker.definition.tools.includes("troop_propose_task"),
+      "Phase 2 must include troop_propose_task in troop-worker allowlist",
     );
     assert.equal(worker.definition.subagentOnlyExtensions.length, 1);
     const workerExtPath = worker.definition.subagentOnlyExtensions[0];
