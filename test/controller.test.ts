@@ -1325,7 +1325,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       await reloaded.retryTask("t1");
       await reloaded.resume();
       const done = await reloaded.waitUntilSettled();
-      assert.equal(done.status, "completed");
+      assert.equal(
+        done.status,
+        "completed",
+        `Part A expected completed, got status=${done.status} pauseReason=${done.pauseReason ?? "none"} diagnostic=${JSON.stringify(reloaded.getLastDiagnostic())} tasks=${JSON.stringify(reloaded.store.listTasks().map((t) => ({ id: t.id, status: t.status, attempts: t.attempts.map((a) => ({ attempt: a.attempt, outcome: a.outcome, summary: a.summary })) })))}`,
+      );
       assert.match(retryPrompt, /exit code 7/);
       assert.match(retryPrompt, /UNIQUE_RELOAD_VERIFY_ERR/);
     }
@@ -1467,7 +1471,11 @@ describe("HiveController end-to-end & fault-injection suite", () => {
 
       await reloaded.resume();
       const done = await reloaded.waitUntilSettled();
-      assert.equal(done.status, "completed");
+      assert.equal(
+        done.status,
+        "completed",
+        `Part B expected completed, got status=${done.status} pauseReason=${done.pauseReason ?? "none"} diagnostic=${JSON.stringify(reloaded.getLastDiagnostic())} tasks=${JSON.stringify(reloaded.store.listTasks().map((t) => ({ id: t.id, status: t.status, dependsOn: t.dependsOn, attempts: t.attempts.map((a) => ({ attempt: a.attempt, outcome: a.outcome, summary: a.summary })) })))} recentEvents=${JSON.stringify(reloaded.store.readEvents().slice(-15))}`,
+      );
     }
   });
 

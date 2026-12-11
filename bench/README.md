@@ -2,8 +2,8 @@
 
 `bench/` provides self-contained, zero-dependency synthetic TypeScript repositories for evaluating `pi-hive` end to end:
 
-- **Live Pi dogfooding with hidden grading & objective metrics** — materialize a clean Git repo, run a real-LLM `/hive plan` or `/hive run` session inside Pi, then grade the resulting integration branch against hidden acceptance tests while automatically extracting run metrics from `.pi/hive/<runId>/`.
-- **Fast deterministic CI smoke runs** — replay each scenario's reference scout draft and worker steps through the real `HiveController` + `WorktreeManager` using `FakeRunnerAdapter`, proving every scenario has a passing baseline, failing pre-grade, and passing post-grade without network calls or LLM spend.
+- **Fast deterministic CI smoke runs (runs anywhere, including CI)** — `npm run bench:smoke` and `test/bench.test.ts` replay each scenario's reference scout draft and worker steps through the real `HiveController` + `WorktreeManager` using `FakeRunnerAdapter`, proving every scenario has a passing baseline, failing pre-grade, and passing post-grade with **no `pi` CLI, `pi-subagents`, network calls, or LLM credentials required**.
+- **Live Pi dogfooding with hidden grading & objective metrics (local-only for now)** — materialize a clean Git repo (`init`), run a real-LLM `/hive plan` or `/hive run` session inside Pi (`pi -e .`), then grade the resulting integration branch (`grade`) against hidden acceptance tests while automatically extracting run metrics from `.pi/hive/<runId>/`. Live dogfooding is **local-only** and is not executed in CI because it requires a local `pi` CLI installation, `pi-subagents`, and configured model credentials.
 
 Requires **Node.js `>= 24.0.0`** (native TypeScript execution + `node:sqlite`) and `git` / `tar`.
 
@@ -17,7 +17,9 @@ node bench/cli.ts list
 npm run bench:smoke
 ```
 
-## Live Pi Dogfooding Workflow
+## Live Pi Dogfooding Workflow (Local-Only)
+
+> **Note:** Live LLM dogfooding (`init` -> `pi -e .` -> `grade`) is **local-only for now**—it requires a local `pi` CLI installation, `pi-subagents`, and configured model credentials. For CI and offline environments without `pi`, use `npm run bench:smoke` and `npm test` (`test/bench.test.ts`), which run deterministically anywhere.
 
 1. **Materialize a clean scenario repository**
 
