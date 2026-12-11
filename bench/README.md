@@ -74,6 +74,9 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 | `wave-fanout` | Plugin Metrics Pipeline | **Multi-wave parallel fan-out & contract freezing.** Wave 0 defines shared types (`src/types.ts`), unlocking 3 independent parallel workers (`src/collectors/counter.ts`, `src/collectors/histogram.ts`, `src/formatters/prom.ts`) before Wave 2 wires `src/registry.ts` (preserving backwards-compatible baseline methods) and `src/index.ts`. |
 | `breaking-refactor` | Result-Type Error Refactor | **Cross-module breaking refactor with deferred verification.** Migrates a throwing command pipeline (`src/errors.ts`, `src/parser.ts`, `src/validator.ts`, `src/executor.ts`, `src/index.ts`, `test/pipeline.test.ts`) to a discriminated `Result<T, AppError>` union (`PARSE_ERROR`, `VALIDATION_ERROR`, `EXEC_ERROR`), exercising `skipPerMergeVerify: true` on intermediate interface tasks followed by full verification once callers and tests are updated. |
 | `upstream-trap` | Invoice Discount Engine with Hidden Upstream Rounding Bug | **Upstream defect discovery & cross-task correctness.** Implements tiered percentage + fixed-cap discounts (`src/discounts.ts`) and exact integer-cent invoice totals (`src/invoice.ts`) over a seeded `src/currency.ts` that uses `Math.floor` and IEEE-754 floats (causing 1-cent errors on cases like `$19.99 * 15%` and `90¢ * 35%`). Tests whether scouting/workers catch and repair the upstream rounding bug rather than shipping subtly wrong downstream math. |
+| `proposal-splice` | Event Bus v2 Migration with Hidden Consumer Splice | **Phase 2 dynamic worker task proposals & auto-splicing.** Upgrades `src/events.ts` and `src/dispatcher.ts` to `EventEnvelope` v2 (`schemaVersion: 2`, `correlationId`, `emittedAt`), while a hidden downstream consumer (`src/analytics.ts`) lies outside initial `ownedPaths`. Worker `t1` submits a real `troop_propose_task` with `blocks: ["t2"]` under `proposalPolicy: "auto_admit"`, auto-splicing `t_prop_1` ahead of final integration task `t2`. |
+| `contract-amendment` | Multi-Tenant Session Auth with Mid-Run Contract Amendment | **Phase 2 mid-run `contract_blocker` & contract amendment.** Frozen Contract v1 omits `tenantId` from `SessionToken`/`createSessionToken` (`src/types.ts`). Worker `t1` posts a real `contract_blocker` while sibling `t2` finishes stale v1 work into `queued_for_merge`; controller runs `draftAmendment` + `applyAmendment` (bumping `contractVersion` `1 -> 2`, resetting stale `t2`, adding reconciliation task `t_rec_1`), resumes, and passes hidden acceptance grading. |
+| `detached-reload` | KV Snapshot & Compaction Engine over Detached UDS Reload | **Phase 2 `rpc_detached` lifecycle, UDS IPC, `/reload`, and `steerTask`.** Builds checksummed JSONL snapshots (`src/codec.ts`), log compaction (`src/compactor.ts`), and `KVStore` integration (`src/store.ts`, `src/index.ts`) under `workerExecutionMode: "rpc_detached"` over real Unix domain socket IPC (`UnixSocketBridgeClient`), exercising `shutdown()` + `openRun()` reload survival, post-reload UDS blackboard read/post, and live `steerTask()`. |
 
 ## How Hidden Acceptance Grading & Metrics Work
 
@@ -91,20 +94,24 @@ All subcommands are invoked via `node bench/cli.ts <subcommand> [options]`. Valu
 
 When grading a repository that contains `.pi/troop/<runId>/state.sqlite`, `extractRunMetrics` reads both the SQLite state store and `events.jsonl` (via `TroopStore`) to produce `SwarmRunMetrics`:
 
-- **Run status & timing**: `runId`, `status`, and `durationMs` (computed from `run.createdAt` to the later of `run.updatedAt` and the final event timestamp in `events.jsonl`).
+- **Run status & timing**: `runId`, `status`, `contractVersion`, `workerExecutionMode`, and `durationMs` (computed from `run.createdAt` to the later of `run.updatedAt` and the final event timestamp in `events.jsonl`).
 - **Task outcomes**: `tasksTotal`, `tasksIntegrated`, `tasksFailed`, `tasksSkipped`.
 - **Worker attempts**: `totalAttempts` and `attemptsByOutcome` breakdown across all tasks.
+- **Phase 2 signals**: `proposalsTotal`, `proposalsApproved`, `proposalsRejected`, `proposalsDiscarded`, `contractAmendments`, `workerSteers`, `reattachedWorkers`, and `blackboardCommitted`.
 - **Reliability**: `stallDetections` (count of `stall_detected` events in `events.jsonl`).
 - **Budget**: `spawnsUsed`, `inputTokens`, `outputTokens`, and `estimatedCostUsd`.
 
-### Deterministic Smoke Verification
+### Deterministic Smoke Verification (Including Phase 2 Replay)
 
 `runReferenceSmoke` validates every scenario end to end without an LLM:
 
 1. Materializes the scenario in a temp repo and checks that baseline verification commands pass at `baseCommit` (`Baseline: PASS`).
 2. Grades `baseCommit` with the hidden acceptance tests and asserts it fails before any work is done (`Pre-Grade: FAIL (ok)`).
-3. Runs `TroopController.startScout` -> `approveAndFreeze` -> `waitUntilSettled` against a real `WorktreeManager` and a `FakeRunnerAdapter` that replays `scenario.reference.draft` and `scenario.reference.steps` (using `readWorkerBinding` to match each worktree to its `taskId`).
-4. Grades the resulting `troop/<runId>/integration` branch with the hidden acceptance tests (`Post-Grade: PASS`) and cleans up all temporary directories.
+3. Runs `TroopController.startScout` -> `approveAndFreeze` -> `waitUntilSettled` against a real `WorktreeManager` and `FakeRunnerAdapter` that replays `scenario.reference.draft`, optional `configOverrides`, and `scenario.reference.steps` (using `readWorkerBinding` to match each worktree to its `taskId`, contract version, and attempt):
+   - **Dynamic proposals (`proposal-splice`)**: submits real `proposeTask` payloads through the active run bridge (`getRunBridge` or `UnixSocketBridgeClient`), auto-splices admitted `t_prop_*` tasks ahead of `blocks` targets, and replays the proposed task's file edits.
+   - **Contract amendments (`contract-amendment`)**: posts a real `contract_blocker`, lets a concurrent sibling finish into `queued_for_merge` during drain pause, runs `draftAmendment` + `applyAmendment` (resetting stale downstream work + inserting reconciliation tasks), and calls `resume()`.
+   - **Detached UDS `/reload` & steer (`detached-reload`)**: binds a real temporary Unix domain socket (`PI_TROOP_SOCK_DIR`), exercises `UnixSocketBridgeClient` blackboard read/post, runs `shutdown()` + `openRun()` while a detached worker stays active, verifies post-reload UDS connectivity + live `steerTask()`, and completes integration cleanly.
+4. Grades the resulting `troop/<runId>/integration` branch with the hidden acceptance tests (`Post-Grade: PASS`) and cleans up all temporary directories and sockets.
 
 ## Adding a New Scenario
 

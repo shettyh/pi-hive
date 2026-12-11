@@ -8,9 +8,12 @@ import { promisify } from "node:util";
 import {
   DOGFOOD_SCENARIOS,
   breakingRefactorScenario,
+  contractAmendmentScenario,
+  detachedReloadScenario,
   getScenarioById,
   gradeScenarioRepo,
   materializeScenarioRepo,
+  proposalSpliceScenario,
   runCli,
   runReferenceSmoke,
   upstreamTrapScenario,
@@ -82,10 +85,17 @@ afterEach(() => {
 });
 
 describe("dogfood benchmark scenario registry and schema validation", () => {
-  const expectedIds = ["wave-fanout", "breaking-refactor", "upstream-trap"];
+  const expectedIds = [
+    "wave-fanout",
+    "breaking-refactor",
+    "upstream-trap",
+    "proposal-splice",
+    "contract-amendment",
+    "detached-reload",
+  ];
 
-  it("exports all 3 scenarios with unique valid IDs and lookup support", () => {
-    assert.equal(DOGFOOD_SCENARIOS.length, 3);
+  it("exports all 6 scenarios with unique valid IDs and lookup support", () => {
+    assert.equal(DOGFOOD_SCENARIOS.length, 6);
     assert.deepEqual(
       DOGFOOD_SCENARIOS.map((s) => s.id),
       expectedIds,
@@ -94,7 +104,11 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
     const seen = new Set<string>();
     for (const scenario of DOGFOOD_SCENARIOS) {
       assert.match(scenario.id, VALID_ID_REGEX);
-      assert.equal(seen.has(scenario.id), false, `duplicate scenario id: ${scenario.id}`);
+      assert.equal(
+        seen.has(scenario.id),
+        false,
+        `duplicate scenario id: ${scenario.id}`,
+      );
       seen.add(scenario.id);
       assert.ok(scenario.title.trim().length > 0);
       assert.ok(scenario.description.trim().length > 0);
@@ -106,8 +120,23 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
     }
 
     assert.strictEqual(getScenarioById("wave-fanout"), waveFanoutScenario);
-    assert.strictEqual(getScenarioById("breaking-refactor"), breakingRefactorScenario);
+    assert.strictEqual(
+      getScenarioById("breaking-refactor"),
+      breakingRefactorScenario,
+    );
     assert.strictEqual(getScenarioById("upstream-trap"), upstreamTrapScenario);
+    assert.strictEqual(
+      getScenarioById("proposal-splice"),
+      proposalSpliceScenario,
+    );
+    assert.strictEqual(
+      getScenarioById("contract-amendment"),
+      contractAmendmentScenario,
+    );
+    assert.strictEqual(
+      getScenarioById("detached-reload"),
+      detachedReloadScenario,
+    );
     assert.equal(getScenarioById("does-not-exist"), undefined);
   });
 
@@ -122,22 +151,45 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
         }`,
       );
 
-      const tasksById = new Map(
-        scenario.reference.draft.tasks.map((task) => [task.id, task]),
-      );
-      const seenStepTaskIds = new Set<string>();
+      // Collect ownedPaths for initial tasks, reconciliation tasks, and proposed tasks (t_prop_N).
+      const ownedPathsByTaskId = new Map<string, readonly string[]>();
+      for (const task of scenario.reference.draft.tasks) {
+        ownedPathsByTaskId.set(task.id, task.ownedPaths);
+      }
+      for (const amend of scenario.reference.amendments ?? []) {
+        for (const recTask of amend.draft.reconciliationTasks) {
+          assert.equal(
+            ownedPathsByTaskId.has(recTask.id),
+            false,
+            `duplicate reconciliation task id "${recTask.id}" in "${scenario.id}"`,
+          );
+          ownedPathsByTaskId.set(recTask.id, recTask.ownedPaths);
+        }
+      }
+      let nextPropSeq = 1;
+      for (const step of scenario.reference.steps) {
+        for (const proposal of step.proposals ?? []) {
+          const propTaskId = `t_prop_${nextPropSeq++}`;
+          ownedPathsByTaskId.set(propTaskId, proposal.ownedPaths);
+        }
+      }
+
+      const seenStepKeys = new Set<string>();
+      const coveredTaskIds = new Set<string>();
 
       for (const step of scenario.reference.steps) {
+        const stepKey = `${step.taskId}:v${step.contractVersion ?? "*"}:a${step.attempt ?? "*"}`;
         assert.equal(
-          seenStepTaskIds.has(step.taskId),
+          seenStepKeys.has(stepKey),
           false,
-          `duplicate reference step for task "${step.taskId}" in "${scenario.id}"`,
+          `duplicate reference step key "${stepKey}" in "${scenario.id}"`,
         );
-        seenStepTaskIds.add(step.taskId);
+        seenStepKeys.add(stepKey);
+        coveredTaskIds.add(step.taskId);
 
-        const task = tasksById.get(step.taskId);
+        const ownedPaths = ownedPathsByTaskId.get(step.taskId);
         assert.ok(
-          task,
+          ownedPaths,
           `reference step references unknown task "${step.taskId}" in "${scenario.id}"`,
         );
 
@@ -145,25 +197,31 @@ describe("dogfood benchmark scenario registry and schema validation", () => {
           ...Object.keys(step.files),
           ...(step.deleteFiles ?? []),
         ];
+        const hasBridgeAction =
+          Boolean(step.readBlackboard) ||
+          (step.blackboardPosts?.length ?? 0) > 0 ||
+          (step.proposals?.length ?? 0) > 0;
         assert.ok(
-          touchedPaths.length > 0,
-          `reference step for "${step.taskId}" in "${scenario.id}" touches no files`,
+          touchedPaths.length > 0 || hasBridgeAction,
+          `reference step for "${step.taskId}" in "${scenario.id}" touches no files and performs no bridge actions`,
         );
 
         for (const filePath of touchedPaths) {
           assert.equal(
-            isPathOwned(filePath, task.ownedPaths),
+            isPathOwned(filePath, ownedPaths),
             true,
-            `file "${filePath}" in step "${step.taskId}" (${scenario.id}) is outside ownedPaths [${task.ownedPaths.join(", ")}]`,
+            `file "${filePath}" in step "${step.taskId}" (${scenario.id}) is outside ownedPaths [${ownedPaths.join(", ")}]`,
           );
         }
       }
 
-      assert.equal(
-        seenStepTaskIds.size,
-        tasksById.size,
-        `every task in "${scenario.id}" must have a matching reference step`,
-      );
+      for (const expectedTaskId of ownedPathsByTaskId.keys()) {
+        assert.equal(
+          coveredTaskIds.has(expectedTaskId),
+          true,
+          `task "${expectedTaskId}" in "${scenario.id}" must have a matching reference step`,
+        );
+      }
 
       for (const acceptPath of Object.keys(scenario.acceptanceTests)) {
         assert.ok(
@@ -187,7 +245,10 @@ describe("baseline repo materialization vs hidden acceptance grading", () => {
       trackTempDir(repoRoot);
 
       assert.match(baseCommit, /^[0-9a-f]{40}$/);
-      assert.equal((await gitOutput(repoRoot, ["status", "--porcelain"])).trim(), "");
+      assert.equal(
+        (await gitOutput(repoRoot, ["status", "--porcelain"])).trim(),
+        "",
+      );
       assert.equal(existsSync(path.join(repoRoot, "__grade__")), false);
 
       const baselineExec = await execFileAsync(
@@ -248,7 +309,20 @@ describe("end-to-end deterministic reference smoke", () => {
   for (const scenario of DOGFOOD_SCENARIOS) {
     it(`completes full TroopController swarm run and passes hidden grading for "${scenario.id}"`, async () => {
       const result = await runReferenceSmoke(scenario);
-      const expectedTaskCount = scenario.reference.draft.tasks.length;
+      const proposedTaskCount = scenario.reference.steps.reduce(
+        (sum, step) => sum + (step.proposals?.length ?? 0),
+        0,
+      );
+      const reconciliationTaskCount = (
+        scenario.reference.amendments ?? []
+      ).reduce(
+        (sum, amend) => sum + amend.draft.reconciliationTasks.length,
+        0,
+      );
+      const expectedTaskCount =
+        scenario.reference.draft.tasks.length +
+        proposedTaskCount +
+        reconciliationTaskCount;
 
       assert.equal(result.scenarioId, scenario.id);
       assert.equal(result.baselinePassed, true);
@@ -256,7 +330,10 @@ describe("end-to-end deterministic reference smoke", () => {
       assert.equal(result.runStatus, "completed");
 
       assert.equal(result.postGrade.scenarioId, scenario.id);
-      assert.equal(result.postGrade.ref, `troop/${result.metrics.runId}/integration`);
+      assert.equal(
+        result.postGrade.ref,
+        `troop/${result.metrics.runId}/integration`,
+      );
       assert.match(result.postGrade.commitSha, /^[0-9a-f]{40}$/);
       assert.equal(
         result.postGrade.passed,
@@ -284,12 +361,47 @@ describe("end-to-end deterministic reference smoke", () => {
       assert.ok(result.metrics.totalAttempts >= result.metrics.tasksTotal);
       assert.ok(result.metrics.durationMs >= 0);
       assert.ok(result.metrics.budget.spawnsUsed > 0);
+
+      if (scenario.id === "proposal-splice") {
+        assert.equal(result.metrics.contractVersion, 1);
+        assert.equal(result.metrics.proposalsTotal, 1);
+        assert.equal(result.metrics.proposalsApproved, 1);
+        assert.equal(result.metrics.proposalsRejected, 0);
+        assert.equal(result.metrics.proposalsDiscarded, 0);
+        assert.equal(result.metrics.tasksTotal, 4);
+        assert.deepEqual(result.phase2?.admittedTaskIds, ["t_prop_1"]);
+      } else if (scenario.id === "contract-amendment") {
+        assert.equal(result.metrics.contractVersion, 2);
+        assert.equal(result.metrics.contractAmendments, 1);
+        assert.equal(result.metrics.tasksTotal, 5);
+        assert.ok(
+          (result.metrics.attemptsByOutcome.contract_blocked ?? 0) >= 2,
+          `expected >=2 contract_blocked attempts (blocker + reset stale task), got ${result.metrics.attemptsByOutcome.contract_blocked ?? 0}`,
+        );
+        assert.equal(result.phase2?.amendmentsApplied, 1);
+        assert.ok(result.metrics.blackboardCommitted >= 1);
+      } else if (scenario.id === "detached-reload") {
+        assert.equal(result.metrics.workerExecutionMode, "rpc_detached");
+        assert.equal(result.metrics.contractVersion, 1);
+        assert.equal(result.metrics.workerSteers, 1);
+        assert.equal(result.metrics.reattachedWorkers, 1);
+        assert.ok(
+          result.metrics.blackboardCommitted >= 3,
+          `expected >=3 committed UDS blackboard entries, got ${result.metrics.blackboardCommitted}`,
+        );
+        assert.equal(result.phase2?.reloaded, true);
+        assert.deepEqual(result.phase2?.steeredTaskIds, ["t1"]);
+        assert.ok(
+          (result.phase2?.udsRequestsVerified ?? 0) >= 4,
+          `expected >=4 real UDS requests verified, got ${result.phase2?.udsRequestsVerified ?? 0}`,
+        );
+      }
     });
   }
 });
 
 describe("benchmark CLI smoke (runCli)", () => {
-  it("lists all 3 scenario IDs in text and JSON formats", async () => {
+  it("lists all 6 scenario IDs in text and JSON formats", async () => {
     const textRes = await captureCli(["list"]);
     assert.equal(textRes.exitCode, 0);
     assert.equal(textRes.stderr, "");
@@ -314,7 +426,12 @@ describe("benchmark CLI smoke (runCli)", () => {
     const parent = makeTempDir("pi-troop-bench-cli-");
     const targetDir = path.join(parent, "wave-fanout-repo");
 
-    const initRes = await captureCli(["init", "wave-fanout", "--dir", targetDir]);
+    const initRes = await captureCli([
+      "init",
+      "wave-fanout",
+      "--dir",
+      targetDir,
+    ]);
     assert.equal(initRes.exitCode, 0, initRes.stderr);
     assert.equal(initRes.stderr, "");
     assert.ok(initRes.stdout.includes(targetDir));
@@ -323,7 +440,10 @@ describe("benchmark CLI smoke (runCli)", () => {
 
     const headSha = (await gitOutput(targetDir, ["rev-parse", "HEAD"])).trim();
     assert.match(headSha, /^[0-9a-f]{40}$/);
-    assert.equal((await gitOutput(targetDir, ["status", "--porcelain"])).trim(), "");
+    assert.equal(
+      (await gitOutput(targetDir, ["status", "--porcelain"])).trim(),
+      "",
+    );
 
     const gradeRes = await captureCli([
       "grade",
@@ -343,7 +463,10 @@ describe("benchmark CLI smoke (runCli)", () => {
     assert.ok(Array.isArray(payload.commands));
     assert.ok(payload.commands.some((cmd) => cmd.exitCode !== 0));
 
-    assert.equal((await gitOutput(targetDir, ["status", "--porcelain"])).trim(), "");
+    assert.equal(
+      (await gitOutput(targetDir, ["status", "--porcelain"])).trim(),
+      "",
+    );
     assert.equal(existsSync(path.join(targetDir, "__grade__")), false);
   });
 
@@ -352,13 +475,20 @@ describe("benchmark CLI smoke (runCli)", () => {
 
     const cases: Array<{ label: string; argv: string[] }> = [
       { label: "init", argv: ["init", "unknown-scenario"] },
-      { label: "grade", argv: ["grade", "unknown-scenario", "--repo", dummyDir] },
+      {
+        label: "grade",
+        argv: ["grade", "unknown-scenario", "--repo", dummyDir],
+      },
       { label: "smoke", argv: ["smoke", "unknown-scenario"] },
     ];
 
     for (const { label, argv } of cases) {
       const res = await captureCli(argv);
-      assert.notEqual(res.exitCode, 0, `${label} should fail for unknown scenario`);
+      assert.notEqual(
+        res.exitCode,
+        0,
+        `${label} should fail for unknown scenario`,
+      );
       assert.match(res.stderr, /unknown scenario/i);
       assert.ok(res.stderr.includes("unknown-scenario"));
       assert.ok(res.stderr.includes("wave-fanout"));
