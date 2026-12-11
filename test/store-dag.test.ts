@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
 import {
+  classifyBlocksTargets,
   countFailedAttempts,
   countInterruptedAttempts,
   isMergeEligible,
+  isTaskSpliceable,
   recomputeTaskStates,
   selectNextDispatchTasks,
   selectNextMergeTask,
@@ -17,6 +19,7 @@ import {
   TroopStore,
   MAX_BLACKBOARD_ENTRIES_PER_ATTEMPT,
   MAX_BLACKBOARD_SUMMARY_LENGTH,
+  MAX_PROPOSALS_PER_ATTEMPT,
   findActiveRun,
   getTroopDir,
   getRunDir,
@@ -628,6 +631,184 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       reopened.close();
     }
   });
+
+  it("persists proposals, enforces rate/field caps, manages proposal_holds, and resolves contract_blockers", () => {
+    const repo = makeTempRepo();
+    const store = new TroopStore(repo, "proposals-store");
+    try {
+      store.createRun({ goal: "Proposals", baseCommit: "abc123" });
+      store.insertTasks([
+        {
+          id: "t1",
+          title: "Worker 1",
+          description: "Impl 1",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["works"],
+          status: "running",
+          leaseHeld: true,
+        },
+        {
+          id: "t2",
+          title: "Downstream 2",
+          description: "Wiring",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/index.ts"],
+          acceptanceCriteria: ["wires"],
+          status: "pending",
+        },
+        {
+          id: "t3",
+          title: "Downstream 3",
+          description: "Docs",
+          dependsOn: [],
+          ownedPaths: ["docs/a.md"],
+          acceptanceCriteria: ["docs"],
+          status: "ready",
+        },
+      ]);
+
+      // Reject forbidden fields on proposals
+      assert.throws(
+        () =>
+          store.createProposal({
+            proposedByTaskId: "t1",
+            proposedByAttempt: 1,
+            title: "Bad prop",
+            description: "Desc",
+            dependsOn: ["t1"],
+            ownedPaths: ["src/x.ts"],
+            acceptanceCriteria: ["ok"],
+            rationale: "why",
+            verifyCommands: ["rm -rf /"],
+          } as unknown as Parameters<TroopStore["createProposal"]>[0]),
+        /verifyCommands/,
+      );
+      assert.throws(
+        () =>
+          store.createProposal({
+            proposedByTaskId: "t1",
+            proposedByAttempt: 1,
+            title: "Bad prop 2",
+            description: "Desc",
+            dependsOn: ["t1"],
+            ownedPaths: ["src/x.ts"],
+            acceptanceCriteria: ["ok"],
+            rationale: "why",
+            skipVerifier: true,
+          } as unknown as Parameters<TroopStore["createProposal"]>[0]),
+        /skipVerifier/,
+      );
+
+      // Create up to MAX_PROPOSALS_PER_ATTEMPT (4) proposals
+      const createdIds: string[] = [];
+      for (let i = 1; i <= MAX_PROPOSALS_PER_ATTEMPT; i++) {
+        const p = store.createProposal({
+          proposedByTaskId: "t1",
+          proposedByAttempt: 1,
+          title: `Follow-up ${i}`,
+          description: `Handle edge ${i}`,
+          dependsOn: ["t1"],
+          blocks: i <= 2 ? ["t2", "t3"] : undefined,
+          ownedPaths: [`src/extra_${i}.ts`],
+          acceptanceCriteria: [`Passes ${i}`],
+          rationale: `Discovered call site ${i}`,
+        });
+        assert.equal(p.status, "pending");
+        assert.equal(p.proposedByTaskId, "t1");
+        assert.equal(p.proposedByAttempt, 1);
+        createdIds.push(p.id);
+      }
+
+      // 5th proposal in same attempt fails rate cap
+      assert.throws(
+        () =>
+          store.createProposal({
+            proposedByTaskId: "t1",
+            proposedByAttempt: 1,
+            title: "Too many",
+            description: "Overflow",
+            dependsOn: ["t1"],
+            ownedPaths: ["src/extra_5.ts"],
+            acceptanceCriteria: ["ok"],
+            rationale: "overflow",
+          }),
+        /rate limit exceeded/i,
+      );
+
+      // Place holds from two proposals onto overlapping targets
+      assert.equal(store.placeProposalHolds(createdIds[0], ["t2", "t3"]), 2);
+      assert.equal(store.placeProposalHolds(createdIds[1], ["t2"]), 1);
+      assert.deepEqual([...store.listHeldTaskIds()].sort(), ["t2", "t3"]);
+      assert.deepEqual(store.getProposalHoldTargets(createdIds[0]), ["t2", "t3"]);
+
+      // Approving proposal 0 auto-clears its holds; t2 stays held by proposal 1, t3 is freed!
+      const approved = store.updateProposalStatus(createdIds[0], {
+        status: "approved",
+        admittedTaskId: "t_prop_1",
+      });
+      assert.equal(approved.status, "approved");
+      assert.equal(approved.admittedTaskId, "t_prop_1");
+      assert.equal(store.countApprovedProposals(), 1);
+      assert.deepEqual([...store.listHeldTaskIds()], ["t2"]);
+      assert.deepEqual(store.getProposalHoldTargets(createdIds[0]), []);
+
+      // Rejecting proposal 1 clears t2's hold too
+      const rejected = store.updateProposalStatus(createdIds[1], {
+        status: "rejected",
+        rejectionReason: "Out of scope",
+      });
+      assert.equal(rejected.status, "rejected");
+      assert.equal(rejected.rejectionReason, "Out of scope");
+      assert.deepEqual([...store.listHeldTaskIds()], []);
+
+      // Discard remaining pending proposals for attempt 1 (proposals 2 & 3)
+      assert.equal(store.placeProposalHolds(createdIds[2], ["t3"]), 1);
+      assert.deepEqual([...store.listHeldTaskIds()], ["t3"]);
+      assert.equal(store.discardAttemptProposals("t1", 1, "attempt bounced"), 2);
+      assert.deepEqual([...store.listHeldTaskIds()], []);
+      assert.equal(store.listProposals({ status: "pending" }).length, 0);
+      assert.equal(store.listProposals({ status: "discarded" }).length, 2);
+      assert.equal(store.listProposals({ taskId: "t1", attempt: 1 }).length, 4);
+
+      // Contract blocker listing & resolution
+      store.postBlackboardEntry({
+        taskId: "t1",
+        attempt: 1,
+        kind: "discovery",
+        summary: "Regular discovery",
+      });
+      const cb = store.postBlackboardEntry({
+        taskId: "t1",
+        attempt: 1,
+        kind: "contract_blocker",
+        summary: "Interface mismatch on Foo",
+      });
+      assert.deepEqual(
+        store.listPendingContractBlockers().map((e) => e.id),
+        [cb.id],
+      );
+      assert.equal(store.resolveContractBlockers(), 1);
+      assert.deepEqual(store.listPendingContractBlockers(), []);
+      // Regular discovery remains untouched
+      assert.equal(
+        store.readBlackboard({ includeProvisional: true }).length,
+        1,
+      );
+    } finally {
+      store.close();
+    }
+
+    // Reopen verifies SQLite persistence
+    const reopened = new TroopStore(repo, "proposals-store");
+    try {
+      assert.equal(reopened.listProposals().length, 4);
+      assert.equal(reopened.countApprovedProposals(), 1);
+      assert.equal(reopened.getRun()?.config.proposalPolicy, "human_gate");
+    } finally {
+      reopened.close();
+    }
+  });
 });
 
 describe("DAG validation, state recomputation, and attempt accounting", () => {
@@ -863,5 +1044,66 @@ describe("Lease scheduler, anti-starvation, and merge-queue backpressure", () =>
       t.id === "t2_ok" ? { ...t, status: "verifying" as const } : t,
     );
     assert.equal(selectNextMergeTask(verifyingTasks), undefined);
+  });
+
+  it("skips proposal-held fresh ready tasks without starving overlapping unheld siblings", () => {
+    const tasks = [
+      makeTask({ id: "t_held", ownedPaths: ["src/core/**"], status: "ready", leaseHeld: false }),
+      makeTask({ id: "t_overlap", ownedPaths: ["src/core/util.ts"], status: "ready", leaseHeld: false }),
+      makeTask({ id: "t_other", ownedPaths: ["src/api/**"], status: "ready", leaseHeld: false }),
+    ];
+
+    const selected = selectNextDispatchTasks(
+      tasks,
+      resolveRunConfig({ maxConcurrency: 4 }),
+      { heldTaskIds: new Set(["t_held"]) },
+    );
+    // t_held is skipped before anti-starvation reservation, so both t_overlap and t_other dispatch
+    assert.deepEqual(
+      selected.map((t) => t.id),
+      ["t_overlap", "t_other"],
+    );
+  });
+
+  it("classifies proposal blocks targets into spliceable, nonSpliceable, and missing", () => {
+    const tasks = [
+      makeTask({ id: "t_pending", ownedPaths: ["src/1.ts"], status: "pending", leaseHeld: false }),
+      makeTask({ id: "t_ready_free", ownedPaths: ["src/2.ts"], status: "ready", leaseHeld: false }),
+      makeTask({ id: "t_ready_leased", ownedPaths: ["src/3.ts"], status: "ready", leaseHeld: true }),
+      makeTask({ id: "t_running", ownedPaths: ["src/4.ts"], status: "running", leaseHeld: true }),
+      makeTask({ id: "t_queued", ownedPaths: ["src/5.ts"], status: "queued_for_merge", leaseHeld: true }),
+      makeTask({ id: "t_integrated", ownedPaths: ["src/6.ts"], status: "integrated", leaseHeld: false }),
+      makeTask({ id: "t_failed", ownedPaths: ["src/7.ts"], status: "failed", leaseHeld: false }),
+    ];
+    const map = new Map(tasks.map((t) => [t.id, t]));
+
+    assert.equal(isTaskSpliceable(tasks[0]), true);
+    assert.equal(isTaskSpliceable(tasks[1]), true);
+    assert.equal(isTaskSpliceable(tasks[2]), false);
+    assert.equal(isTaskSpliceable(tasks[3]), false);
+
+    const res = classifyBlocksTargets(
+      [
+        "t_pending",
+        "t_ready_free",
+        "t_pending", // duplicate deduplicated
+        "t_ready_leased",
+        "t_running",
+        "t_queued",
+        "t_integrated",
+        "t_failed",
+        "t_missing",
+      ],
+      map,
+    );
+    assert.deepEqual(res.spliceable, ["t_pending", "t_ready_free"]);
+    assert.deepEqual(res.nonSpliceable, [
+      { taskId: "t_ready_leased", status: "ready", leaseHeld: true },
+      { taskId: "t_running", status: "running", leaseHeld: true },
+      { taskId: "t_queued", status: "queued_for_merge", leaseHeld: true },
+      { taskId: "t_integrated", status: "integrated", leaseHeld: false },
+      { taskId: "t_failed", status: "failed", leaseHeld: false },
+    ]);
+    assert.deepEqual(res.missing, ["t_missing"]);
   });
 });

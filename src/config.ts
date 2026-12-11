@@ -1,5 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
-import type { RoleModelOverride, RunConfig, TroopRole } from "./types.ts";
+import type {
+  ProposalPolicy,
+  RoleModelOverride,
+  RunConfig,
+  TroopRole,
+  WorkerExecutionMode,
+} from "./types.ts";
 
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
   ".pi/**",
@@ -28,6 +34,9 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   requireFreshVerifier: true,
   scopePolicy: "strict",
   protectedPaths: DEFAULT_PROTECTED_PATHS as unknown as string[],
+  proposalPolicy: "human_gate",
+  maxProposedTasksPerRun: 8,
+  maxProposalDepth: 2,
   onTaskFailure: "continue_independent",
   workerExecutionMode: "delegation",
 });
@@ -81,6 +90,50 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     partial?.maxConcurrency ?? DEFAULT_RUN_CONFIG.maxConcurrency;
   const maxQueuedForMerge = partial?.maxQueuedForMerge ?? maxConcurrency;
 
+  const proposalPolicy: ProposalPolicy =
+    partial?.proposalPolicy ?? DEFAULT_RUN_CONFIG.proposalPolicy;
+  if (proposalPolicy !== "human_gate" && proposalPolicy !== "auto_admit") {
+    throw new Error(
+      `Invalid proposalPolicy "${String(proposalPolicy)}": expected "human_gate" or "auto_admit"`,
+    );
+  }
+
+  const maxProposedTasksPerRun =
+    partial?.maxProposedTasksPerRun ??
+    DEFAULT_RUN_CONFIG.maxProposedTasksPerRun;
+  if (
+    typeof maxProposedTasksPerRun !== "number" ||
+    !Number.isInteger(maxProposedTasksPerRun) ||
+    maxProposedTasksPerRun < 0
+  ) {
+    throw new Error(
+      `Invalid maxProposedTasksPerRun "${String(maxProposedTasksPerRun)}": expected a non-negative integer`,
+    );
+  }
+
+  const maxProposalDepth =
+    partial?.maxProposalDepth ?? DEFAULT_RUN_CONFIG.maxProposalDepth;
+  if (
+    typeof maxProposalDepth !== "number" ||
+    !Number.isInteger(maxProposalDepth) ||
+    maxProposalDepth < 0
+  ) {
+    throw new Error(
+      `Invalid maxProposalDepth "${String(maxProposalDepth)}": expected a non-negative integer`,
+    );
+  }
+
+  const workerExecutionMode: WorkerExecutionMode =
+    partial?.workerExecutionMode ?? DEFAULT_RUN_CONFIG.workerExecutionMode;
+  if (
+    workerExecutionMode !== "delegation" &&
+    workerExecutionMode !== "rpc_detached"
+  ) {
+    throw new Error(
+      `Invalid workerExecutionMode "${String(workerExecutionMode)}": expected "delegation" or "rpc_detached"`,
+    );
+  }
+
   const config: RunConfig = {
     maxConcurrency,
     maxQueuedForMerge,
@@ -126,9 +179,11 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     protectedPaths: [
       ...(partial?.protectedPaths ?? DEFAULT_PROTECTED_PATHS),
     ],
+    proposalPolicy,
+    maxProposedTasksPerRun,
+    maxProposalDepth,
     onTaskFailure: partial?.onTaskFailure ?? DEFAULT_RUN_CONFIG.onTaskFailure,
-    workerExecutionMode:
-      partial?.workerExecutionMode ?? DEFAULT_RUN_CONFIG.workerExecutionMode,
+    workerExecutionMode,
   };
 
   if (partial?.maxBudgetUsd !== undefined) {
@@ -139,15 +194,6 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
   }
   if (partial?.preserveVerifyCachePaths !== undefined) {
     config.preserveVerifyCachePaths = [...partial.preserveVerifyCachePaths];
-  }
-  if (partial?.proposalPolicy !== undefined) {
-    config.proposalPolicy = partial.proposalPolicy;
-  }
-  if (partial?.maxProposedTasksPerRun !== undefined) {
-    config.maxProposedTasksPerRun = partial.maxProposedTasksPerRun;
-  }
-  if (partial?.maxProposalDepth !== undefined) {
-    config.maxProposalDepth = partial.maxProposalDepth;
   }
   const roleModels = cloneRoleModels(partial?.roleModels);
   if (roleModels !== undefined) {

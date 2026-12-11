@@ -74,9 +74,9 @@ export interface RunConfig {
   requireFreshVerifier: boolean;
   scopePolicy: "strict";
   protectedPaths: string[];
-  proposalPolicy?: ProposalPolicy;
-  maxProposedTasksPerRun?: number;
-  maxProposalDepth?: number;
+  proposalPolicy: ProposalPolicy;
+  maxProposedTasksPerRun: number;
+  maxProposalDepth: number;
   onTaskFailure: TaskFailurePolicy;
   workerExecutionMode: WorkerExecutionMode;
   roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
@@ -221,6 +221,8 @@ export interface BlackboardEntry {
   createdAt: string;
 }
 
+export type ProposalStatus = "pending" | "approved" | "rejected" | "discarded";
+
 export interface ProposedTask {
   id: string;
   proposedByTaskId: string;
@@ -232,8 +234,59 @@ export interface ProposedTask {
   ownedPaths: string[];
   acceptanceCriteria: string[];
   rationale: string;
-  status: "pending" | "approved" | "rejected" | "discarded";
+  status: ProposalStatus;
   rejectionReason?: string;
+  admittedTaskId?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface NonSpliceableBlockTarget {
+  taskId: string;
+  status: TaskStatus;
+  leaseHeld: boolean;
+}
+
+export interface ProposalSpliceDiagnostics {
+  proposal: ProposedTask;
+  spliceableBlocks: string[];
+  nonSpliceableBlocks: NonSpliceableBlockTarget[];
+  missingBlocks?: string[];
+}
+
+export type StaleTaskAction = "whitelist" | "reset";
+
+export interface StaleTaskDisposition {
+  taskId: string;
+  action: StaleTaskAction;
+  rationale: string;
+}
+
+export interface ContractAmendmentDraft {
+  summary: string;
+  amendedContractsMarkdown: string;
+  contractsUnifiedDiff?: string;
+  reconciliationTasks: ScoutTaskDraft[];
+  staleTaskDispositions: StaleTaskDisposition[];
+}
+
+export interface ApplyAmendmentResult {
+  run: SwarmRun;
+  addedTasks: TaskNode[];
+  whitelistedTaskIds: string[];
+  resetTaskIds: string[];
+  resolvedBlockersCount: number;
+}
+
+export interface TroopStatusSnapshot {
+  run: SwarmRun;
+  tasks: TaskNode[];
+  blackboardCount: number;
+  contractsMarkdown: string;
+  activeWorkers: number;
+  mergeQueueDepth: number;
+  pendingProposalsCount?: number;
+  pendingContractBlockersCount?: number;
 }
 
 export interface ScoutTaskDraft {
@@ -286,6 +339,7 @@ export interface SpawnRequest {
   outputSchema?: Record<string, unknown>;
   toolBudget?: { soft?: number; hard: number; block?: string[] | "*" };
   troopBinding?: TroopExtensionBinding;
+  workerExecutionMode?: WorkerExecutionMode;
 }
 
 export interface RunUsage {
@@ -301,6 +355,7 @@ export interface RunnerStatusSnapshot {
   runId: string;
   state: "queued" | "running" | "completed" | "failed" | "stopped" | "unknown";
   usage?: RunUsage;
+  lastActivityAt?: string;
 }
 
 export interface RunnerEvent {
@@ -450,6 +505,38 @@ export type TroopEvent =
       requestId: string;
       runnerRunId?: string;
       idleMs: number;
+    })
+  | (TroopEventBase & {
+      type: "proposal_created";
+      proposalId: string;
+      proposedByTaskId: string;
+      proposedByAttempt: number;
+      title: string;
+      blocks?: string[];
+    })
+  | (TroopEventBase & {
+      type: "proposal_resolved";
+      proposalId: string;
+      status: Exclude<ProposalStatus, "pending">;
+      admittedTaskId?: string;
+      rejectionReason?: string;
+    })
+  | (TroopEventBase & {
+      type: "contract_amended";
+      fromVersion: number;
+      toVersion: number;
+      contractSha256: string;
+      summary: string;
+      addedTaskIds: string[];
+      whitelistedTaskIds: string[];
+      resetTaskIds: string[];
+      resolvedBlockersCount: number;
+    })
+  | (TroopEventBase & {
+      type: "worker_steered";
+      taskId: string;
+      runnerRunId: string;
+      message: string;
     })
   | (TroopEventBase & {
       type: "error";

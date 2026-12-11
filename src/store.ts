@@ -27,6 +27,8 @@ import type {
   BudgetState,
   TroopEvent,
   PauseReason,
+  ProposalStatus,
+  ProposedTask,
   RunConfig,
   RunStatus,
   RunUsage,
@@ -40,6 +42,8 @@ import type {
 
 export const MAX_BLACKBOARD_SUMMARY_LENGTH = 2048;
 export const MAX_BLACKBOARD_ENTRIES_PER_ATTEMPT = 32;
+export const MAX_PROPOSALS_PER_ATTEMPT = 4;
+export const MAX_PROPOSAL_TEXT_LENGTH = 4096;
 
 const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set([
   "completed",
@@ -136,6 +140,41 @@ CREATE TABLE IF NOT EXISTS active_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_active_tokens_task
   ON active_tokens(task_id, attempt);
+
+CREATE TABLE IF NOT EXISTS proposals (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  proposed_by_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  proposed_by_attempt INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  depends_on_json TEXT NOT NULL,
+  blocks_json TEXT,
+  owned_paths_json TEXT NOT NULL,
+  acceptance_criteria_json TEXT NOT NULL,
+  rationale TEXT NOT NULL,
+  status TEXT NOT NULL,
+  rejection_reason TEXT,
+  admitted_task_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_proposals_task_attempt
+  ON proposals(proposed_by_task_id, proposed_by_attempt);
+
+CREATE INDEX IF NOT EXISTS idx_proposals_status
+  ON proposals(status);
+
+CREATE TABLE IF NOT EXISTS proposal_holds (
+  proposal_id TEXT NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
+  target_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (proposal_id, target_task_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_proposal_holds_target
+  ON proposal_holds(target_task_id);
 `;
 
 export interface CreateRunInput {
@@ -240,6 +279,33 @@ export interface ValidatedAttemptToken {
   attempt: number;
 }
 
+export interface CreateProposalInput {
+  id?: string;
+  proposedByTaskId: string;
+  proposedByAttempt: number;
+  title: string;
+  description: string;
+  dependsOn: string[];
+  blocks?: string[];
+  ownedPaths: string[];
+  acceptanceCriteria: string[];
+  rationale: string;
+  createdAt?: string;
+}
+
+export interface ListProposalsOptions {
+  status?: ProposalStatus;
+  taskId?: string;
+  attempt?: number;
+}
+
+export interface UpdateProposalStatusPatch {
+  status: ProposalStatus;
+  rejectionReason?: string | null;
+  admittedTaskId?: string | null;
+  updatedAt?: string;
+}
+
 interface RunRow {
   id: string;
   schema_version: number;
@@ -311,6 +377,25 @@ interface BlackboardRow {
   created_at: string;
 }
 
+interface ProposalRow {
+  seq: number;
+  id: string;
+  proposed_by_task_id: string;
+  proposed_by_attempt: number;
+  title: string;
+  description: string;
+  depends_on_json: string;
+  blocks_json: string | null;
+  owned_paths_json: string;
+  acceptance_criteria_json: string;
+  rationale: string;
+  status: string;
+  rejection_reason: string | null;
+  admitted_task_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export function isRunTerminal(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUSES.has(status);
 }
@@ -342,7 +427,7 @@ function rowToSwarmRun(row: RunRow): SwarmRun {
     status: row.status as RunStatus,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    config: JSON.parse(row.config_json) as RunConfig,
+    config: resolveRunConfig(JSON.parse(row.config_json) as Partial<RunConfig>),
     budget: JSON.parse(row.budget_json) as BudgetState,
   };
   if (row.pause_reason !== null) {
@@ -442,6 +527,33 @@ function rowToBlackboardEntry(row: BlackboardRow): BlackboardEntry {
     entry.paths = JSON.parse(row.paths_json) as string[];
   }
   return entry;
+}
+
+function rowToProposedTask(row: ProposalRow): ProposedTask {
+  const proposal: ProposedTask = {
+    id: row.id,
+    proposedByTaskId: row.proposed_by_task_id,
+    proposedByAttempt: row.proposed_by_attempt,
+    title: row.title,
+    description: row.description,
+    dependsOn: JSON.parse(row.depends_on_json) as string[],
+    ownedPaths: JSON.parse(row.owned_paths_json) as string[],
+    acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
+    rationale: row.rationale,
+    status: row.status as ProposalStatus,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+  if (row.blocks_json !== null) {
+    proposal.blocks = JSON.parse(row.blocks_json) as string[];
+  }
+  if (row.rejection_reason !== null) {
+    proposal.rejectionReason = row.rejection_reason;
+  }
+  if (row.admitted_task_id !== null) {
+    proposal.admittedTaskId = row.admitted_task_id;
+  }
+  return proposal;
 }
 
 export function listRuns(repoRoot: string): SwarmRun[] {
@@ -1253,6 +1365,351 @@ export class TroopStore {
          WHERE task_id = ? AND attempt = ? AND status = 'provisional'`;
     const result = this.db.prepare(sql).run(taskId, attempt);
     return Number(result.changes);
+  }
+
+  listPendingContractBlockers(): BlackboardEntry[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM blackboard
+         WHERE kind = 'contract_blocker' AND status = 'provisional'
+         ORDER BY seq ASC`,
+      )
+      .all() as unknown as BlackboardRow[];
+    return rows.map(rowToBlackboardEntry);
+  }
+
+  resolveContractBlockers(): number {
+    return this.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE blackboard
+           SET status = 'discarded'
+           WHERE kind = 'contract_blocker' AND status = 'provisional'`,
+        )
+        .run();
+      return Number(result.changes);
+    });
+  }
+
+  createProposal(input: CreateProposalInput): ProposedTask {
+    const raw = input as unknown as Record<string, unknown>;
+    for (const forbidden of [
+      "verifyCommands",
+      "skipPerMergeVerify",
+      "skipVerifier",
+    ]) {
+      if (raw[forbidden] !== undefined) {
+        throw new Error(
+          `ProposedTask must not specify "${forbidden}" (forbidden on worker proposals)`,
+        );
+      }
+    }
+
+    if (typeof input.title !== "string" || input.title.trim().length === 0) {
+      throw new Error("Proposal title must be a non-empty string");
+    }
+    if (input.title.length > MAX_PROPOSAL_TEXT_LENGTH) {
+      throw new Error(
+        `Proposal title exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
+      );
+    }
+    if (
+      typeof input.description !== "string" ||
+      input.description.trim().length === 0
+    ) {
+      throw new Error("Proposal description must be a non-empty string");
+    }
+    if (input.description.length > MAX_PROPOSAL_TEXT_LENGTH) {
+      throw new Error(
+        `Proposal description exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
+      );
+    }
+    if (
+      typeof input.rationale !== "string" ||
+      input.rationale.trim().length === 0
+    ) {
+      throw new Error("Proposal rationale must be a non-empty string");
+    }
+    if (input.rationale.length > MAX_PROPOSAL_TEXT_LENGTH) {
+      throw new Error(
+        `Proposal rationale exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
+      );
+    }
+    if (
+      !Number.isInteger(input.proposedByAttempt) ||
+      input.proposedByAttempt < 1
+    ) {
+      throw new Error(
+        `Proposal proposedByAttempt must be a positive integer (got ${String(input.proposedByAttempt)})`,
+      );
+    }
+    if (!Array.isArray(input.ownedPaths) || input.ownedPaths.length === 0) {
+      throw new Error("Proposal ownedPaths must be a non-empty array");
+    }
+    if (
+      !Array.isArray(input.acceptanceCriteria) ||
+      input.acceptanceCriteria.length === 0
+    ) {
+      throw new Error("Proposal acceptanceCriteria must be a non-empty array");
+    }
+    if (!Array.isArray(input.dependsOn)) {
+      throw new Error("Proposal dependsOn must be an array");
+    }
+    if (input.blocks !== undefined && !Array.isArray(input.blocks)) {
+      throw new Error("Proposal blocks must be an array when provided");
+    }
+
+    return this.transaction(() => {
+      if (!this.getTask(input.proposedByTaskId)) {
+        throw new Error(
+          `Cannot create proposal for unknown task "${input.proposedByTaskId}"`,
+        );
+      }
+
+      const countRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM proposals
+           WHERE proposed_by_task_id = ? AND proposed_by_attempt = ?`,
+        )
+        .get(input.proposedByTaskId, input.proposedByAttempt) as {
+        cnt: number;
+      };
+      if (countRow.cnt >= MAX_PROPOSALS_PER_ATTEMPT) {
+        throw new Error(
+          `Proposal rate limit exceeded for task "${input.proposedByTaskId}" attempt ${input.proposedByAttempt} (max ${MAX_PROPOSALS_PER_ATTEMPT} proposals per attempt)`,
+        );
+      }
+
+      const id = input.id ?? `prop-${randomBytes(6).toString("hex")}`;
+      assertValidId(id, "proposalId");
+      const now = input.createdAt ?? new Date().toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO proposals (
+            id, proposed_by_task_id, proposed_by_attempt, title, description,
+            depends_on_json, blocks_json, owned_paths_json,
+            acceptance_criteria_json, rationale, status, rejection_reason,
+            admitted_task_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?)`,
+        )
+        .run(
+          id,
+          input.proposedByTaskId,
+          input.proposedByAttempt,
+          input.title,
+          input.description,
+          JSON.stringify([...input.dependsOn]),
+          input.blocks !== undefined ? JSON.stringify([...input.blocks]) : null,
+          JSON.stringify([...input.ownedPaths]),
+          JSON.stringify([...input.acceptanceCriteria]),
+          input.rationale,
+          now,
+          now,
+        );
+
+      const created = this.getProposal(id);
+      if (!created) {
+        throw new Error(`Failed to reload created proposal "${id}"`);
+      }
+      return created;
+    });
+  }
+
+  getProposal(proposalId: string): ProposedTask | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM proposals WHERE id = ?")
+      .get(proposalId) as ProposalRow | undefined;
+    return row ? rowToProposedTask(row) : undefined;
+  }
+
+  listProposals(opts?: ListProposalsOptions): ProposedTask[] {
+    const conditions: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts?.status !== undefined) {
+      conditions.push("status = ?");
+      params.push(opts.status);
+    }
+    if (opts?.taskId !== undefined) {
+      conditions.push("proposed_by_task_id = ?");
+      params.push(opts.taskId);
+    }
+    if (opts?.attempt !== undefined) {
+      conditions.push("proposed_by_attempt = ?");
+      params.push(opts.attempt);
+    }
+
+    const where =
+      conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM proposals${where} ORDER BY seq ASC`)
+      .all(...params) as unknown as ProposalRow[];
+    return rows.map(rowToProposedTask);
+  }
+
+  countApprovedProposals(): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM proposals WHERE status = 'approved'",
+      )
+      .get() as { cnt: number };
+    return row.cnt;
+  }
+
+  updateProposalStatus(
+    proposalId: string,
+    patch: UpdateProposalStatusPatch,
+  ): ProposedTask {
+    return this.transaction(() => {
+      const current = this.db
+        .prepare("SELECT * FROM proposals WHERE id = ?")
+        .get(proposalId) as ProposalRow | undefined;
+      if (!current) {
+        throw new Error(`Proposal "${proposalId}" does not exist`);
+      }
+
+      const updatedAt = patch.updatedAt ?? new Date().toISOString();
+      const rejectionReason =
+        "rejectionReason" in patch
+          ? (patch.rejectionReason ?? null)
+          : current.rejection_reason;
+      const admittedTaskId =
+        "admittedTaskId" in patch
+          ? (patch.admittedTaskId ?? null)
+          : current.admitted_task_id;
+
+      this.db
+        .prepare(
+          `UPDATE proposals
+           SET status = ?, rejection_reason = ?, admitted_task_id = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          patch.status,
+          rejectionReason,
+          admittedTaskId,
+          updatedAt,
+          proposalId,
+        );
+
+      if (patch.status !== "pending") {
+        this.db
+          .prepare("DELETE FROM proposal_holds WHERE proposal_id = ?")
+          .run(proposalId);
+      }
+
+      const reloaded = this.getProposal(proposalId);
+      if (!reloaded) {
+        throw new Error(`Proposal "${proposalId}" disappeared after update`);
+      }
+      return reloaded;
+    });
+  }
+
+  discardAttemptProposals(
+    taskId: string,
+    attempt: number,
+    reason?: string,
+  ): number {
+    return this.transaction(() => {
+      const pendingRows = this.db
+        .prepare(
+          `SELECT id FROM proposals
+           WHERE proposed_by_task_id = ? AND proposed_by_attempt = ? AND status = 'pending'`,
+        )
+        .all(taskId, attempt) as unknown as Array<{ id: string }>;
+      if (pendingRows.length === 0) return 0;
+
+      const updatedAt = new Date().toISOString();
+      const deleteHolds = this.db.prepare(
+        "DELETE FROM proposal_holds WHERE proposal_id = ?",
+      );
+      const updateProp = this.db.prepare(
+        `UPDATE proposals
+         SET status = 'discarded', rejection_reason = COALESCE(?, rejection_reason), updated_at = ?
+         WHERE id = ?`,
+      );
+      for (const row of pendingRows) {
+        deleteHolds.run(row.id);
+        updateProp.run(reason ?? null, updatedAt, row.id);
+      }
+      return pendingRows.length;
+    });
+  }
+
+  placeProposalHolds(
+    proposalId: string,
+    targetTaskIds: readonly string[],
+  ): number {
+    return this.transaction(() => {
+      const prop = this.getProposal(proposalId);
+      if (!prop) {
+        throw new Error(`Proposal "${proposalId}" does not exist`);
+      }
+      if (prop.status !== "pending" || targetTaskIds.length === 0) {
+        return 0;
+      }
+
+      const now = new Date().toISOString();
+      const stmt = this.db.prepare(
+        `INSERT OR IGNORE INTO proposal_holds (proposal_id, target_task_id, created_at)
+         VALUES (?, ?, ?)`,
+      );
+      let inserted = 0;
+      for (const targetId of targetTaskIds) {
+        const res = stmt.run(proposalId, targetId, now);
+        inserted += Number(res.changes);
+      }
+      return inserted;
+    });
+  }
+
+  clearProposalHolds(
+    proposalId: string,
+    targetTaskIds?: readonly string[],
+  ): number {
+    return this.transaction(() => {
+      if (targetTaskIds === undefined) {
+        const res = this.db
+          .prepare("DELETE FROM proposal_holds WHERE proposal_id = ?")
+          .run(proposalId);
+        return Number(res.changes);
+      }
+      if (targetTaskIds.length === 0) return 0;
+      const stmt = this.db.prepare(
+        "DELETE FROM proposal_holds WHERE proposal_id = ? AND target_task_id = ?",
+      );
+      let deleted = 0;
+      for (const targetId of targetTaskIds) {
+        const res = stmt.run(proposalId, targetId);
+        deleted += Number(res.changes);
+      }
+      return deleted;
+    });
+  }
+
+  listHeldTaskIds(): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT h.target_task_id
+         FROM proposal_holds h
+         JOIN proposals p ON p.id = h.proposal_id
+         WHERE p.status = 'pending'`,
+      )
+      .all() as unknown as Array<{ target_task_id: string }>;
+    return new Set(rows.map((r) => r.target_task_id));
+  }
+
+  getProposalHoldTargets(proposalId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT target_task_id FROM proposal_holds
+         WHERE proposal_id = ?
+         ORDER BY target_task_id ASC`,
+      )
+      .all(proposalId) as unknown as Array<{ target_task_id: string }>;
+    return rows.map((r) => r.target_task_id);
   }
 
   issueAttemptToken(taskId: string, attempt: number): string {

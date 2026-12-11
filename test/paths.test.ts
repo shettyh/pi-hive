@@ -560,6 +560,9 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(cfg1.worktreeNodeModulesMode, "auto");
     assert.equal(cfg1.requireFreshVerifier, true);
     assert.equal(cfg1.scopePolicy, "strict");
+    assert.equal(cfg1.proposalPolicy, "human_gate");
+    assert.equal(cfg1.maxProposedTasksPerRun, 8);
+    assert.equal(cfg1.maxProposalDepth, 2);
     assert.equal(cfg1.onTaskFailure, "continue_independent");
     assert.equal(cfg1.workerExecutionMode, "delegation");
     assert.deepEqual(cfg1.protectedPaths, [...DEFAULT_PROTECTED_PATHS]);
@@ -593,6 +596,46 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(
       sha256("hello"),
       "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    );
+  });
+
+  it("resolves and validates Phase 2 proposal & workerExecutionMode config options", () => {
+    const custom = resolveRunConfig({
+      proposalPolicy: "auto_admit",
+      maxProposedTasksPerRun: 12,
+      maxProposalDepth: 0,
+      workerExecutionMode: "rpc_detached",
+    });
+    assert.equal(custom.proposalPolicy, "auto_admit");
+    assert.equal(custom.maxProposedTasksPerRun, 12);
+    assert.equal(custom.maxProposalDepth, 0);
+    assert.equal(custom.workerExecutionMode, "rpc_detached");
+
+    assert.throws(
+      () =>
+        resolveRunConfig({
+          proposalPolicy: "architect_assisted" as unknown as "human_gate",
+        }),
+      /Invalid proposalPolicy/,
+    );
+    assert.throws(
+      () => resolveRunConfig({ maxProposedTasksPerRun: -1 }),
+      /Invalid maxProposedTasksPerRun/,
+    );
+    assert.throws(
+      () => resolveRunConfig({ maxProposedTasksPerRun: 1.5 }),
+      /Invalid maxProposedTasksPerRun/,
+    );
+    assert.throws(
+      () => resolveRunConfig({ maxProposalDepth: -2 }),
+      /Invalid maxProposalDepth/,
+    );
+    assert.throws(
+      () =>
+        resolveRunConfig({
+          workerExecutionMode: "subprocess" as unknown as "delegation",
+        }),
+      /Invalid workerExecutionMode/,
     );
   });
 });

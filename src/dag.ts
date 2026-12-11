@@ -6,6 +6,7 @@ import {
 } from "./paths.ts";
 import type {
   AttemptOutcome,
+  NonSpliceableBlockTarget,
   RunConfig,
   TaskNode,
   TaskStatus,
@@ -32,6 +33,13 @@ export interface TaskStateTransition {
 
 export interface DispatchOptions extends PathMatchOptions {
   depths?: ReadonlyMap<string, number>;
+  heldTaskIds?: ReadonlySet<string>;
+}
+
+export interface BlocksTargetClassification {
+  spliceable: string[];
+  nonSpliceable: NonSpliceableBlockTarget[];
+  missing: string[];
 }
 
 const FAILURE_OUTCOMES: ReadonlySet<AttemptOutcome> = new Set([
@@ -292,6 +300,46 @@ export function recomputeTaskStates(
   return transitions;
 }
 
+export function isTaskSpliceable(
+  task: Pick<TaskNode, "status" | "leaseHeld">,
+): boolean {
+  return (
+    task.status === "pending" ||
+    (task.status === "ready" && !task.leaseHeld)
+  );
+}
+
+export function classifyBlocksTargets(
+  blocks: readonly string[] | undefined,
+  taskMap: ReadonlyMap<string, Pick<TaskNode, "id" | "status" | "leaseHeld">>,
+): BlocksTargetClassification {
+  const spliceable: string[] = [];
+  const nonSpliceable: NonSpliceableBlockTarget[] = [];
+  const missing: string[] = [];
+  if (!blocks || blocks.length === 0) {
+    return { spliceable, nonSpliceable, missing };
+  }
+
+  const seen = new Set<string>();
+  for (const targetId of blocks) {
+    if (seen.has(targetId)) continue;
+    seen.add(targetId);
+    const target = taskMap.get(targetId);
+    if (!target) {
+      missing.push(targetId);
+    } else if (isTaskSpliceable(target)) {
+      spliceable.push(targetId);
+    } else {
+      nonSpliceable.push({
+        taskId: target.id,
+        status: target.status,
+        leaseHeld: target.leaseHeld,
+      });
+    }
+  }
+  return { spliceable, nonSpliceable, missing };
+}
+
 export function isMergeEligible(
   task: TaskNode,
   taskMap: ReadonlyMap<string, TaskNode>,
@@ -336,11 +384,17 @@ export function selectNextDispatchTasks(
   const depths = opts?.depths ?? computeTopologicalDepths(tasks).depths;
   const activeLeaseHolders = tasks.filter((t) => t.leaseHeld);
 
+  const heldTaskIds = opts?.heldTaskIds;
   const retryingReady = tasks.filter(
     (t) => t.status === "ready" && t.leaseHeld,
   );
   const freshReady = tasks
-    .filter((t) => t.status === "ready" && !t.leaseHeld)
+    .filter(
+      (t) =>
+        t.status === "ready" &&
+        !t.leaseHeld &&
+        !(heldTaskIds && heldTaskIds.has(t.id)),
+    )
     .sort((a, b) => {
       const da = depths.get(a.id) ?? 0;
       const db = depths.get(b.id) ?? 0;
