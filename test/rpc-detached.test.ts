@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import {
+  DEFAULT_PROCESS_TERMINAL_GRACE_MS,
   DEFAULT_SUBAGENT_RPC_EVENTS,
   PiSubagentsRpcClient,
   SUBAGENT_RPC_PROTOCOL_VERSION,
@@ -62,6 +63,8 @@ interface MockAsyncRunRecord {
   toolCallId: string;
   agent: string;
   state: string;
+  /** Optional stale in-memory state reported in asyncSnapshot.runs[] (pi-subagents@0.90.0 race). */
+  snapshotState?: string;
   lastActivityAt?: number;
   inSnapshot: boolean;
   usage?: {
@@ -297,7 +300,7 @@ class MockPiSubagentsRpcServer {
         .map((r) => ({
           id: r.runId,
           toolCallId: r.toolCallId,
-          state: r.state,
+          state: r.snapshotState ?? r.state,
           ...(r.lastActivityAt !== undefined
             ? { lastActivityAt: r.lastActivityAt }
             : {}),
@@ -493,23 +496,65 @@ describe("pi-subagents RPC pure helpers", () => {
     });
   });
 
-  it("parses targeted status replies in priority order: asyncSnapshot > details.state > text State line", () => {
+  it("uses 4000ms default processTerminalGraceMs and prefers terminal details/text state over stale non-terminal asyncSnapshot", () => {
+    assert.equal(DEFAULT_PROCESS_TERMINAL_GRACE_MS, 4_000);
     assert.equal(mapRpcStatusState("complete"), "completed");
     assert.equal(mapRpcStatusState("paused"), "stopped");
     assert.equal(mapRpcStatusState("rejected"), "failed");
     assert.equal(mapRpcStatusState("partial"), "failed");
 
     const ts = 1_765_000_000_000;
-    const fromSnapshot = parseRpcStatusReply("rpc-spawn-req-1", {
-      text: "Run: async-9\nState: failed",
-      details: { runId: "async-9", state: "stopped" },
+
+    // Non-terminal states: asyncSnapshot > details.state > text State line
+    const nonTerminalFromSnapshot = parseRpcStatusReply("rpc-spawn-req-1", {
+      text: "Run: async-9\nState: queued",
+      details: { runId: "async-9", state: "queued" },
       asyncSnapshot: {
         runs: [{ id: "async-9", state: "running", lastActivityAt: ts }],
       },
     });
-    assert.equal(fromSnapshot.runId, "async-9");
-    assert.equal(fromSnapshot.state, "running");
-    assert.equal(fromSnapshot.lastActivityAt, new Date(ts).toISOString());
+    assert.equal(nonTerminalFromSnapshot.runId, "async-9");
+    assert.equal(nonTerminalFromSnapshot.state, "running");
+    assert.equal(
+      nonTerminalFromSnapshot.lastActivityAt,
+      new Date(ts).toISOString(),
+    );
+
+    // Regression: terminal data.text ("State: complete") MUST beat stale
+    // in-memory asyncSnapshot ("running") as observed in pi-subagents@0.90.0.
+    const terminalTextBeatsStaleSnapshot = parseRpcStatusReply("async-9b", {
+      text: "Run: async-9b\nTool call: rpc-spawn-req-9b\nState: complete\nResult: /tmp/r.json",
+      details: { mode: "single", runId: "async-9b", results: [] },
+      asyncSnapshot: {
+        runs: [{ id: "async-9b", state: "running", lastActivityAt: ts }],
+      },
+    });
+    assert.equal(terminalTextBeatsStaleSnapshot.runId, "async-9b");
+    assert.equal(terminalTextBeatsStaleSnapshot.state, "completed");
+    assert.equal(
+      terminalTextBeatsStaleSnapshot.lastActivityAt,
+      new Date(ts).toISOString(),
+    );
+
+    // Terminal data.text ("State: failed") also beats stale "queued" asyncSnapshot
+    const terminalFailedBeatsQueued = parseRpcStatusReply("async-9c", {
+      text: "Run: async-9c\nState: failed",
+      details: { mode: "single", runId: "async-9c", results: [] },
+      asyncSnapshot: {
+        runs: [{ id: "async-9c", state: "queued" }],
+      },
+    });
+    assert.equal(terminalFailedBeatsQueued.state, "failed");
+
+    // Terminal details.state beats stale non-terminal asyncSnapshot and text
+    const terminalDetailsBeatsStaleSnapshot = parseRpcStatusReply("async-9d", {
+      text: "Run: async-9d\nState: failed",
+      details: { runId: "async-9d", state: "stopped" },
+      asyncSnapshot: {
+        runs: [{ id: "async-9d", state: "running", lastActivityAt: ts }],
+      },
+    });
+    assert.equal(terminalDetailsBeatsStaleSnapshot.state, "stopped");
 
     const fromDetails = parseRpcStatusReply("async-10", {
       text: "Run: async-10\nState: failed",
@@ -811,7 +856,7 @@ describe("PiSubagentsAdapter hybrid delegation + rpc_detached execution", () => 
       diagnostic: "SIGKILL",
     });
 
-    await new Promise((r) => setTimeout(r, 70));
+    await new Promise((r) => setTimeout(r, 120));
     assert.equal(events.length, 1);
     assert.equal(events[0]?.type, "failed");
     assert.equal(events[0]?.runId, crashedId);
@@ -822,6 +867,11 @@ describe("PiSubagentsAdapter hybrid delegation + rpc_detached execution", () => 
       costUsd: 0.01,
       turns: 1,
     });
+    // True crash performed initial status check + 2 extra re-polls (3 total)
+    const crashStatusPolls = server.requests.filter(
+      (r) => r.method === "status" && r.params?.id === crashedId,
+    );
+    assert.equal(crashStatusPolls.length, 3);
 
     // Case 2: processTerminal followed quickly by asyncComplete -> single completed event
     const { runId: normalId } = await adapter.spawn(
@@ -846,12 +896,133 @@ describe("PiSubagentsAdapter hybrid delegation + rpc_detached execution", () => 
     await adapter.stop(stoppedId);
     server.emitProcessTerminal(stoppedId, "observed", { reason: "sigterm" });
 
-    await new Promise((r) => setTimeout(r, 70));
+    await new Promise((r) => setTimeout(r, 120));
     const stoppedEvents = events.filter((e) => e.runId === stoppedId);
     assert.equal(stoppedEvents.length, 1);
     assert.equal(stoppedEvents[0]?.type, "stopped");
 
     adapter.dispose();
+    server.dispose();
+  });
+
+  it("resolves delayed async-complete after process-terminal without false failures even with stale asyncSnapshot", async () => {
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+    server.emitReady();
+
+    const adapter = new PiSubagentsAdapter(
+      { events: bus },
+      { processTerminalGraceMs: 25 },
+    );
+    const events: RunnerEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    // Scenario A: Worker wrote disk status.json ("complete") and exited (process-terminal),
+    // grace expires before async-complete arrives, and targeted status() returns
+    // disk-reconciled `State: complete` alongside a STALE `asyncSnapshot` ("running").
+    const { runId: staleSnapId } = await adapter.spawn(
+      makeWorkerSpawnReq({ requestId: "req-stale-snap" }),
+    );
+    const recA = server.runs.get(staleSnapId)!;
+    recA.state = "complete"; // disk status.json -> data.text `State: complete`
+    recA.snapshotState = "running"; // stale in-memory asyncSnapshot.runs[]
+    server.costChildren = [
+      {
+        runId: staleSnapId,
+        agent: "troop-worker",
+        usage: { input: 420, output: 85, cost: 0.012, turns: 2 },
+      },
+    ];
+
+    server.emitProcessTerminal(staleSnapId, "observed");
+
+    // Wait past grace window so reconcileProcessTerminalCrash runs BEFORE async-complete.
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Delayed async-complete arrives afterwards (must not duplicate or emit failed).
+    server.emitAsyncComplete(staleSnapId, {
+      success: true,
+      status: "completed",
+      results: [
+        {
+          output: "Finished cleanly",
+          usage: { input: 420, output: 85, cost: 0.012, turns: 2 },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const eventsA = events.filter((e) => e.runId === staleSnapId);
+    assert.equal(eventsA.length, 1);
+    assert.equal(eventsA[0]?.type, "completed");
+    assert.equal(eventsA[0]?.error, undefined);
+    assert.equal(
+      eventsA.filter((e) => e.type === "failed").length,
+      0,
+    );
+    assert.deepEqual(eventsA[0]?.usage, {
+      inputTokens: 420,
+      outputTokens: 85,
+      costUsd: 0.012,
+      turns: 2,
+    });
+
+    // Scenario B: Both data.text AND asyncSnapshot are still "running" when grace expires,
+    // then delayed async-complete arrives during the re-poll window.
+    const adapter2 = new PiSubagentsAdapter(
+      { events: bus },
+      { processTerminalGraceMs: 60 }, // repollDelayMs = 30ms -> window 60..120ms
+    );
+    const events2: RunnerEvent[] = [];
+    adapter2.onEvent((e) => events2.push(e));
+    const { runId: repollId } = await adapter2.spawn(
+      makeWorkerSpawnReq({ requestId: "req-repoll-race" }),
+    );
+    server.emitProcessTerminal(repollId, "observed");
+
+    // At 75ms: grace (60ms) has elapsed and poll #1 returned "running"; now in repoll #1 sleep.
+    await new Promise((r) => setTimeout(r, 75));
+    assert.equal(events2.length, 0);
+
+    server.emitAsyncComplete(repollId, {
+      success: true,
+      status: "completed",
+      results: [
+        {
+          output: "Delivered during repoll window",
+          usage: { input: 510, output: 90, cost: 0.015, turns: 3 },
+        },
+      ],
+    });
+
+    // Wait well past full repoll window to confirm reconcile aborted cleanly without false failure.
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(events2.length, 1);
+    assert.equal(events2[0]?.type, "completed");
+    assert.equal(events2[0]?.output, "Delivered during repoll window");
+    assert.equal(events2.filter((e) => e.type === "failed").length, 0);
+
+    // Scenario C: Delayed disk reconciliation — status() returns "running" on poll #1,
+    // then transitions to disk `State: complete` (with stale asyncSnapshot "running") on poll #2.
+    const { runId: diskCatchupId } = await adapter2.spawn(
+      makeWorkerSpawnReq({ requestId: "req-disk-catchup" }),
+    );
+    const recC = server.runs.get(diskCatchupId)!;
+    server.emitProcessTerminal(diskCatchupId, "observed");
+
+    // Let grace (60ms) + poll #1 ("running") happen, then update disk state before poll #2.
+    await new Promise((r) => setTimeout(r, 75));
+    recC.state = "complete";
+    recC.snapshotState = "running";
+
+    await new Promise((r) => setTimeout(r, 80));
+    const eventsC = events2.filter((e) => e.runId === diskCatchupId);
+    assert.equal(eventsC.length, 1);
+    assert.equal(eventsC[0]?.type, "completed");
+    assert.equal(eventsC[0]?.error, undefined);
+
+    adapter.dispose();
+    adapter2.dispose();
     server.dispose();
   });
 

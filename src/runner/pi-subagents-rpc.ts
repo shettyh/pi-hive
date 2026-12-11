@@ -22,7 +22,9 @@ export const DEFAULT_SUBAGENT_RPC_EVENTS = Object.freeze({
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_RPC_PING_TIMEOUT_MS = 1_000;
-const DEFAULT_PROCESS_TERMINAL_GRACE_MS = 250;
+export const DEFAULT_PROCESS_TERMINAL_GRACE_MS = 4_000;
+const MAX_PROCESS_TERMINAL_REPOLLS = 2;
+const MAX_PROCESS_TERMINAL_REPOLL_DELAY_MS = 1_000;
 const DEFAULT_JOBS_CHANGED_COALESCE_MS = 250;
 const MAX_RPC_LABEL_LEN = 80;
 const MAX_RECENT_UNTRACKED_COMPLETIONS = 64;
@@ -139,7 +141,9 @@ interface TrackedRpcRun {
   startedEmitted: boolean;
   terminal: boolean;
   stopRequested: boolean;
+  reconcilingProcessTerminal: boolean;
   processTerminalTimer?: ReturnType<typeof setTimeout>;
+  cancelProcessTerminalWait?: () => void;
 }
 
 interface RecentUntrackedCompletion {
@@ -310,6 +314,10 @@ export function mapRpcStatusState(
   }
 }
 
+function isTerminalState(state: RunnerStatusSnapshot["state"]): boolean {
+  return state === "completed" || state === "failed" || state === "stopped";
+}
+
 export function mapRpcUsage(raw: unknown): RunUsage | undefined {
   if (!isRecord(raw)) return undefined;
 
@@ -377,10 +385,18 @@ function findSnapshotRun(
 }
 
 /**
- * Parses a `subagents:rpc:v1:request` `status` reply in priority order:
- * 1) `data.asyncSnapshot.runs[]`
- * 2) `data.details.state`
- * 3) `/^State:\s*(\S+)/m` in `data.text`
+ * Parses a `subagents:rpc:v1:request` `status` reply.
+ *
+ * State resolution:
+ * - In `pi-subagents@0.90.0`, targeted `status` reconciles `data.text`
+ *   (`/^State:\s*(\S+)/m`) from disk `status.json`, while
+ *   `data.asyncSnapshot.runs[]` can still hold a stale in-memory
+ *   `"queued"` / `"running"` state until async delivery catches up.
+ * - Any terminal state (`completed` / `failed` / `stopped`) from
+ *   `data.details.state` or `data.text` ALWAYS wins over a non-terminal
+ *   `data.asyncSnapshot` state.
+ * - When all present states are non-terminal, precedence falls back to
+ *   `data.asyncSnapshot.runs[]` > `data.details.state` > `data.text`.
  */
 export function parseRpcStatusReply(
   runIdOrAlias: string,
@@ -404,20 +420,43 @@ export function parseRpcStatusReply(
     resolvedRunId = snapshotRun.id;
   }
 
-  let rawState: string | undefined;
-  if (typeof snapshotRun?.state === "string") {
-    rawState = snapshotRun.state;
-  } else if (typeof snapshotRun?.status === "string") {
-    rawState = snapshotRun.status;
-  } else if (typeof details?.state === "string") {
-    rawState = details.state;
-  } else if (typeof details?.status === "string") {
-    rawState = details.status;
-  } else if (typeof data.text === "string") {
+  const rawSnapshotState =
+    typeof snapshotRun?.state === "string"
+      ? snapshotRun.state
+      : typeof snapshotRun?.status === "string"
+        ? snapshotRun.status
+        : undefined;
+  const rawDetailsState =
+    typeof details?.state === "string"
+      ? details.state
+      : typeof details?.status === "string"
+        ? details.status
+        : undefined;
+  let rawTextState: string | undefined;
+  if (typeof data.text === "string") {
     const match = /^State:\s*(\S+)/m.exec(data.text);
     if (match?.[1]) {
-      rawState = match[1];
+      rawTextState = match[1];
     }
+  }
+
+  const snapshotState = mapRpcStatusState(rawSnapshotState);
+  const detailsState = mapRpcStatusState(rawDetailsState);
+  const textState = mapRpcStatusState(rawTextState);
+
+  let state: RunnerStatusSnapshot["state"] = "unknown";
+  if (isTerminalState(detailsState)) {
+    state = detailsState;
+  } else if (isTerminalState(textState)) {
+    state = textState;
+  } else if (isTerminalState(snapshotState)) {
+    state = snapshotState;
+  } else if (snapshotState !== "unknown") {
+    state = snapshotState;
+  } else if (detailsState !== "unknown") {
+    state = detailsState;
+  } else {
+    state = textState;
   }
 
   // Fallback: extract `Run: <id>` from text if details omitted runId.
@@ -427,8 +466,6 @@ export function parseRpcStatusReply(
       resolvedRunId = runMatch[1];
     }
   }
-
-  const state = mapRpcStatusState(rawState);
 
   const lastActivityAt =
     normalizeTimestampIso(snapshotRun?.lastActivityAt) ??
@@ -522,10 +559,6 @@ function classifyAsyncCompleteOutcome(
     return "completed";
   }
   return "failed";
-}
-
-function isTerminalState(state: RunnerStatusSnapshot["state"]): boolean {
-  return state === "completed" || state === "failed" || state === "stopped";
 }
 
 export class PiSubagentsRpcClient {
@@ -734,6 +767,7 @@ export class PiSubagentsRpcClient {
       startedEmitted: false,
       terminal: false,
       stopRequested: false,
+      reconcilingProcessTerminal: false,
     };
 
     // Pre-register BEFORE emitting so synchronous asyncStarted events correlate.
@@ -948,10 +982,10 @@ export class PiSubagentsRpcClient {
     }
 
     for (const entry of this.runsByRunId.values()) {
-      if (entry.processTerminalTimer !== undefined) {
-        clearTimeout(entry.processTerminalTimer);
-        entry.processTerminalTimer = undefined;
-      }
+      this.clearProcessTerminalWait(entry);
+    }
+    for (const entry of this.pendingByRequestId.values()) {
+      this.clearProcessTerminalWait(entry);
     }
 
     try {
@@ -1108,6 +1142,7 @@ export class PiSubagentsRpcClient {
         startedEmitted: snapshot.state !== "queued",
         terminal: isTerminalState(snapshot.state),
         stopRequested: false,
+        reconcilingProcessTerminal: false,
       };
       this.runsByRunId.set(snapshot.runId, entry);
     } else {
@@ -1116,9 +1151,6 @@ export class PiSubagentsRpcClient {
       if (!entry.requestId && derivedReqId) entry.requestId = derivedReqId;
       if (!entry.terminal) {
         entry.state = snapshot.state;
-        if (isTerminalState(snapshot.state)) {
-          entry.terminal = true;
-        }
       }
       this.runsByRunId.set(snapshot.runId, entry);
     }
@@ -1307,12 +1339,6 @@ export class PiSubagentsRpcClient {
 
     if (entry.terminal) return;
 
-    // Cancel any pending processTerminal safety-net timer immediately.
-    if (entry.processTerminalTimer !== undefined) {
-      clearTimeout(entry.processTerminalTimer);
-      entry.processTerminalTimer = undefined;
-    }
-
     const effectiveRunId = entry.runId ?? runId ?? "";
     entry.runId = effectiveRunId;
     entry.terminal = true;
@@ -1321,6 +1347,10 @@ export class PiSubagentsRpcClient {
     if (directUsage) {
       entry.usage = { ...directUsage };
     }
+
+    // Cancel any pending processTerminal grace or re-poll wait immediately
+    // after marking entry.terminal so any in-flight reconcile aborts cleanly.
+    this.clearProcessTerminalWait(entry);
 
     const emitTerminal = (usage?: RunUsage): void => {
       if (this.disposed) return;
@@ -1350,6 +1380,44 @@ export class PiSubagentsRpcClient {
     );
   }
 
+  private clearProcessTerminalWait(entry: TrackedRpcRun): void {
+    if (entry.processTerminalTimer !== undefined) {
+      clearTimeout(entry.processTerminalTimer);
+      entry.processTerminalTimer = undefined;
+    }
+    const cancel = entry.cancelProcessTerminalWait;
+    entry.cancelProcessTerminalWait = undefined;
+    cancel?.();
+  }
+
+  private waitForProcessTerminalDelay(
+    entry: TrackedRpcRun,
+    delayMs: number,
+  ): Promise<void> {
+    if (this.disposed || entry.terminal) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (entry.processTerminalTimer !== undefined) {
+          clearTimeout(entry.processTerminalTimer);
+          entry.processTerminalTimer = undefined;
+        }
+        if (entry.cancelProcessTerminalWait === finish) {
+          entry.cancelProcessTerminalWait = undefined;
+        }
+        resolve();
+      };
+      entry.cancelProcessTerminalWait = finish;
+      const timer = setTimeout(finish, delayMs);
+      timer.unref();
+      entry.processTerminalTimer = timer;
+    });
+  }
+
   private handleProcessTerminal(raw: unknown): void {
     if (this.disposed || !isRecord(raw)) return;
     const runId =
@@ -1363,7 +1431,12 @@ export class PiSubagentsRpcClient {
 
     const entry = this.resolveTrackedRun(runId);
     if (!entry || entry.terminal) return;
-    if (entry.processTerminalTimer !== undefined) return;
+    if (
+      entry.processTerminalTimer !== undefined ||
+      entry.reconcilingProcessTerminal
+    ) {
+      return;
+    }
 
     const diagnostic =
       (typeof raw.diagnostic === "string" && raw.diagnostic.trim()) ||
@@ -1383,57 +1456,94 @@ export class PiSubagentsRpcClient {
     runId: string,
     diagnostic: string,
   ): Promise<void> {
-    if (this.disposed || entry.terminal) return;
+    if (this.disposed || entry.terminal || entry.reconcilingProcessTerminal) {
+      return;
+    }
 
-    let finalState: "completed" | "stopped" | "failed" = entry.stopRequested
-      ? "stopped"
-      : "failed";
-    let usage: RunUsage | undefined = entry.usage;
-
+    entry.reconcilingProcessTerminal = true;
     try {
-      const data = await this.call("status", { id: runId }, {
-        timeoutMs: this.rpcTimeoutMs,
-      });
-      if (this.disposed || entry.terminal) return;
-      const snap = parseRpcStatusReply(runId, data);
-      if (
-        snap.state === "completed" ||
-        snap.state === "stopped" ||
-        snap.state === "failed"
-      ) {
-        finalState = snap.state;
+      let finalState: "completed" | "stopped" | "failed" = entry.stopRequested
+        ? "stopped"
+        : "failed";
+      let usage: RunUsage | undefined = entry.usage;
+
+      const repollDelayMs =
+        this.processTerminalGraceMs <= 0
+          ? 0
+          : Math.max(
+              1,
+              Math.min(
+                Math.floor(this.processTerminalGraceMs / 2),
+                MAX_PROCESS_TERMINAL_REPOLL_DELAY_MS,
+              ),
+            );
+
+      for (let attempt = 0; attempt <= MAX_PROCESS_TERMINAL_REPOLLS; attempt++) {
+        if (this.disposed || entry.terminal) return;
+
+        let nonTerminal = false;
+        try {
+          const data = await this.call("status", { id: runId }, {
+            timeoutMs: this.rpcTimeoutMs,
+          });
+          if (this.disposed || entry.terminal) return;
+          const snap = parseRpcStatusReply(runId, data);
+          if (snap.usage) usage = snap.usage;
+          if (
+            snap.state === "completed" ||
+            snap.state === "stopped" ||
+            snap.state === "failed"
+          ) {
+            finalState = snap.state;
+            break;
+          }
+          if (snap.state === "queued" || snap.state === "running") {
+            nonTerminal = true;
+          } else {
+            break;
+          }
+        } catch {
+          // Fall back to stopRequested / failed classification below.
+          break;
+        }
+
+        if (!nonTerminal || attempt >= MAX_PROCESS_TERMINAL_REPOLLS) {
+          break;
+        }
+
+        await this.waitForProcessTerminalDelay(entry, repollDelayMs);
+        if (this.disposed || entry.terminal) return;
       }
-      if (snap.usage) usage = snap.usage;
-    } catch {
-      // Fall back to stopRequested / failed classification below.
+
+      if (this.disposed || entry.terminal) return;
+
+      if (!usage) {
+        usage = await this.lookupChildUsage(runId);
+      }
+
+      if (this.disposed || entry.terminal) return;
+
+      entry.terminal = true;
+      entry.state = finalState;
+      entry.lastActivityAt = new Date().toISOString();
+      if (usage) entry.usage = { ...usage };
+
+      const ev: RunnerEvent = {
+        type: finalState,
+        runId: entry.runId ?? runId,
+      };
+      if (entry.requestId) ev.requestId = entry.requestId;
+      if (entry.nodeId) ev.nodeId = entry.nodeId;
+      if (finalState !== "completed") {
+        ev.error = entry.stopRequested
+          ? `stopped (${diagnostic})`
+          : `Detached worker terminated without completion payload (${diagnostic})`;
+      }
+      if (usage) ev.usage = usage;
+      this.dispatch(ev);
+    } finally {
+      entry.reconcilingProcessTerminal = false;
     }
-
-    if (this.disposed || entry.terminal) return;
-
-    if (!usage) {
-      usage = await this.lookupChildUsage(runId);
-    }
-
-    if (this.disposed || entry.terminal) return;
-
-    entry.terminal = true;
-    entry.state = finalState;
-    entry.lastActivityAt = new Date().toISOString();
-    if (usage) entry.usage = { ...usage };
-
-    const ev: RunnerEvent = {
-      type: finalState,
-      runId: entry.runId ?? runId,
-    };
-    if (entry.requestId) ev.requestId = entry.requestId;
-    if (entry.nodeId) ev.nodeId = entry.nodeId;
-    if (finalState !== "completed") {
-      ev.error = entry.stopRequested
-        ? `stopped (${diagnostic})`
-        : `Detached worker terminated without completion payload (${diagnostic})`;
-    }
-    if (usage) ev.usage = usage;
-    this.dispatch(ev);
   }
 
   private dispatch(event: RunnerEvent): void {
