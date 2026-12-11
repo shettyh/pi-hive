@@ -1,5 +1,8 @@
-import { describe, it, afterEach } from "node:test";
+import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -12,6 +15,7 @@ import {
 } from "../extensions/index.ts";
 import {
   formatContractReviewSummary,
+  formatEffectiveConfig,
   formatHelpText,
   formatStatusReport,
   formatWidgetLines,
@@ -29,6 +33,13 @@ import {
   FleetRunsPublisher,
   SUBAGENT_RPC_READY_EVENT,
 } from "../src/runner/pi-subagents.ts";
+import {
+  loadEffectiveConfig,
+  loadGlobalConfig,
+  loadProjectConfig,
+  saveGlobalConfig,
+  saveProjectConfig,
+} from "../src/user-config.ts";
 import type {
   ApplyAmendmentResult,
   ContractAmendmentDraft,
@@ -267,6 +278,109 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     });
     assert.equal(parseTroopCommand("nope").kind, "error");
   });
+
+  it("parses /troop configure subcommands and role model/thinking CLI flags", () => {
+    assert.deepEqual(parseTroopCommand("configure"), {
+      kind: "configure",
+      action: "wizard",
+    });
+    assert.deepEqual(parseTroopCommand("configure wizard"), {
+      kind: "configure",
+      action: "wizard",
+    });
+    assert.deepEqual(parseTroopCommand("configure show"), {
+      kind: "configure",
+      action: "show",
+    });
+    assert.deepEqual(
+      parseTroopCommand(
+        "configure set worker.model anthropic/claude-sonnet-4:high",
+      ),
+      {
+        kind: "configure",
+        action: "set",
+        key: "worker.model",
+        value: "anthropic/claude-sonnet-4:high",
+        scope: "global",
+      },
+    );
+    assert.deepEqual(
+      parseTroopCommand(
+        'configure set worktreeSetupCommand "npm ci --offline" --project',
+      ),
+      {
+        kind: "configure",
+        action: "set",
+        key: "worktreeSetupCommand",
+        value: "npm ci --offline",
+        scope: "project",
+      },
+    );
+    assert.deepEqual(
+      parseTroopCommand("configure unset worker.model --project"),
+      {
+        kind: "configure",
+        action: "unset",
+        key: "worker.model",
+        scope: "project",
+      },
+    );
+    assert.deepEqual(parseTroopCommand("configure reset"), {
+      kind: "configure",
+      action: "reset",
+      scope: "global",
+    });
+    assert.deepEqual(parseTroopCommand("configure reset --project"), {
+      kind: "configure",
+      action: "reset",
+      scope: "project",
+    });
+    assert.equal(parseTroopCommand("configure bogus").kind, "error");
+    assert.equal(parseTroopCommand("configure set onlykey").kind, "error");
+    assert.equal(parseTroopCommand("configure unset").kind, "error");
+    assert.equal(parseTroopCommand("configure show extra").kind, "error");
+
+    // Per-run role model & thinking flags on plan and run
+    const planWithModels = parseTroopCommand(
+      'plan --scout-model anthropic/claude-opus-4:high --worker-model=ollama/qwen2.5:32b --worker-thinking medium --verifier-model openai/gpt-5:xhigh "Split modules"',
+    );
+    assert.deepEqual(planWithModels, {
+      kind: "plan",
+      goal: "Split modules",
+      configOverrides: {
+        roleModels: {
+          "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
+          "troop-worker": { model: "ollama/qwen2.5:32b", thinking: "medium" },
+          "troop-verifier": { model: "openai/gpt-5", thinking: "xhigh" },
+        },
+      },
+    });
+
+    const runWithInherit = parseTroopCommand(
+      'run --yes --worker-model inherit --scout-thinking=none "Run clean"',
+    );
+    assert.deepEqual(runWithInherit, {
+      kind: "run",
+      goal: "Run clean",
+      yes: true,
+      configOverrides: {
+        roleModels: {
+          "troop-worker": { model: undefined },
+          "troop-scout": { thinking: undefined },
+        },
+      },
+    });
+
+    assert.equal(
+      parseTroopCommand('plan --worker-thinking invalid "goal"').kind,
+      "error",
+    );
+    assert.equal(parseTroopCommand("plan --scout-model").kind, "error");
+    assert.equal(
+      parseTroopCommand('run --verifier-model ":high" "goal"').kind,
+      "error",
+    );
+  });
 });
 
 describe("Status, widget, contract review & editor formatters", () => {
@@ -298,7 +412,47 @@ describe("Status, widget, contract review & editor formatters", () => {
 
     const help = formatHelpText();
     assert.match(help, /\/troop plan/);
+    assert.match(help, /\/troop configure/);
+    assert.match(help, /--worker-model/);
     assert.match(help, /\/troop add-task/);
+  });
+
+  it("formats effective config with source badges and untrusted project shell commands notice", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-troop-fmt-"));
+    try {
+      const homeDir = path.join(tmp, "home");
+      const repoRoot = path.join(tmp, "repo");
+      fs.mkdirSync(repoRoot, { recursive: true });
+      const opts = { homeDir, env: {} };
+
+      saveGlobalConfig(
+        {
+          maxConcurrency: 6,
+          roleModels: {
+            "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "high" },
+          },
+        },
+        opts,
+      );
+      saveProjectConfig(repoRoot, {
+        proposalPolicy: "auto_admit",
+        worktreeSetupCommand: "npm ci --offline",
+        finalVerifyCommands: ["npm test"],
+      });
+
+      const effective = loadEffectiveConfig(repoRoot, opts);
+      const formatted = formatEffectiveConfig(effective);
+      assert.match(formatted, /worker\.model: anthropic\/claude-sonnet-4 \[global\]/);
+      assert.match(formatted, /worker\.thinking: high \[global\]/);
+      assert.match(formatted, /maxConcurrency: 6 \[global\]/);
+      assert.match(formatted, /proposalPolicy: auto_admit \[project\]/);
+      assert.match(formatted, /scout\.model: \(inherit\) \[default\]/);
+      assert.match(formatted, /Untrusted project shell commands/);
+      assert.match(formatted, /npm ci --offline/);
+      assert.match(formatted, /npm test/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("formats compact widget lines and returns empty array for null snapshot", () => {
@@ -374,12 +528,31 @@ describe("Status, widget, contract review & editor formatters", () => {
 
 describe("extensions/index.ts Pi wiring & lifecycle", () => {
   const prevChildEnv = process.env.PI_SUBAGENT_CHILD;
+  const prevGlobalCfgEnv = process.env.PI_TROOP_GLOBAL_CONFIG;
+  let isolatedTmpDir: string | null = null;
+
+  beforeEach(() => {
+    isolatedTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-troop-ext-"));
+    process.env.PI_TROOP_GLOBAL_CONFIG = path.join(
+      isolatedTmpDir,
+      "global-troop.json",
+    );
+  });
 
   afterEach(() => {
     if (prevChildEnv === undefined) {
       delete process.env.PI_SUBAGENT_CHILD;
     } else {
       process.env.PI_SUBAGENT_CHILD = prevChildEnv;
+    }
+    if (prevGlobalCfgEnv === undefined) {
+      delete process.env.PI_TROOP_GLOBAL_CONFIG;
+    } else {
+      process.env.PI_TROOP_GLOBAL_CONFIG = prevGlobalCfgEnv;
+    }
+    if (isolatedTmpDir) {
+      fs.rmSync(isolatedTmpDir, { recursive: true, force: true });
+      isolatedTmpDir = null;
     }
   });
 
@@ -439,12 +612,14 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     inputs?: Array<string | undefined>;
     editors?: Array<string | undefined>;
     confirms?: boolean[];
+    availableModels?: Array<{ provider?: string; id: string } | string>;
   }) {
     const notifications: Array<{ message: string; type?: string }> = [];
     const widgets: Array<{ key: string; content: unknown }> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
     const selectCalls: Array<{ title: string; options: string[] }> = [];
     const editorCalls: Array<{ title: string; prefill?: string }> = [];
+    const confirmCalls: Array<{ title: string; message?: string }> = [];
     const selectQueue = [...(opts?.selects ?? [])];
     const inputQueue = [...(opts?.inputs ?? [])];
     const editorQueue = [...(opts?.editors ?? [])];
@@ -453,6 +628,13 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const ctx = {
       cwd: "/tmp/fake-repo",
       hasUI: opts?.hasUI ?? true,
+      ...(opts?.availableModels !== undefined
+        ? {
+            modelRegistry: {
+              getAvailable: () => opts.availableModels,
+            },
+          }
+        : {}),
       sessionManager: {
         getSessionId: () => "sess-1",
         getSessionFile: () => "/tmp/sess-1.jsonl",
@@ -478,7 +660,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           editorCalls.push({ title, prefill });
           return editorQueue.shift();
         },
-        async confirm() {
+        async confirm(title: string, message?: string) {
+          confirmCalls.push({ title, message });
           return confirmQueue.shift() ?? true;
         },
       },
@@ -491,6 +674,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       statuses,
       selectCalls,
       editorCalls,
+      confirmCalls,
     };
   }
 
@@ -1634,5 +1818,274 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           n.type === "warning" && /\/troop steer t1/.test(n.message),
       ),
     );
+  });
+
+  it("merges persistent global/project config with CLI role model flags and enforces two-tier shell command trust", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const repoRoot = path.join(isolatedTmpDir!, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+
+    const userConfigOpts = {
+      env: {
+        PI_TROOP_GLOBAL_CONFIG: path.join(isolatedTmpDir!, "custom-global.json"),
+      },
+    };
+
+    saveGlobalConfig(
+      {
+        maxConcurrency: 5,
+        roleModels: {
+          "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
+          "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "medium" },
+        },
+      },
+      userConfigOpts,
+    );
+    saveProjectConfig(repoRoot, {
+      proposalPolicy: "auto_admit",
+      roleModels: {
+        "troop-worker": { thinking: "high" },
+      },
+      worktreeSetupCommand: "npm ci --offline",
+      finalVerifyCommands: ["npm test"],
+    });
+
+    const { pi, commands } = makeFakePi();
+    const capturedConfigs: Array<Partial<RunConfig> | undefined> = [];
+    const { ctrl } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      userConfigOpts,
+      startScout: async (_goal, opts) => {
+        capturedConfigs.push(opts.config);
+        return { controller: ctrl, draft: makeDraft() };
+      },
+    })(pi);
+
+    const troopCmd = commands.get("troop")!;
+
+    // 1. Headless mode warns & ignores untrusted project shell commands without prompting
+    const cHeadless = makeFakeCtx({ hasUI: false });
+    await troopCmd.handler(
+      'run --yes --worker-model openai/gpt-5 "Headless goal"',
+      cHeadless.ctx,
+    );
+    assert.equal(cHeadless.confirmCalls.length, 0);
+    assert.ok(
+      cHeadless.notifications.some(
+        (n) =>
+          n.type === "warning" &&
+          /Ignoring untrusted project shell commands/.test(n.message) &&
+          /npm ci --offline/.test(n.message),
+      ),
+    );
+    assert.equal(capturedConfigs[0]?.worktreeSetupCommand, undefined);
+    assert.equal(capturedConfigs[0]?.finalVerifyCommands, undefined);
+    assert.equal(capturedConfigs[0]?.maxConcurrency, 5);
+    assert.equal(capturedConfigs[0]?.proposalPolicy, "auto_admit");
+    assert.deepEqual(capturedConfigs[0]?.roleModels, {
+      "troop-scout": { model: "anthropic/claude-opus-4", thinking: "high" },
+      "troop-worker": { model: "openai/gpt-5", thinking: "high" },
+    });
+
+    // 2. Interactive mode: user rejects trust prompt -> shell commands still ignored, not saved
+    await ctrl.failRun("reset");
+    const cReject = makeFakeCtx({
+      hasUI: true,
+      confirms: [false],
+      selects: ["Approve & start swarm"],
+    });
+    await troopCmd.handler('plan "Interactive reject trust"', cReject.ctx);
+    assert.equal(cReject.confirmCalls.length, 1);
+    assert.match(cReject.confirmCalls[0].message ?? "", /npm ci --offline/);
+    assert.match(cReject.confirmCalls[0].message ?? "", /npm test/);
+    assert.equal(capturedConfigs[1]?.worktreeSetupCommand, undefined);
+    assert.equal(loadGlobalConfig(userConfigOpts).trustedProjectCommands, undefined);
+
+    // 3. Interactive mode: user approves trust prompt -> applied AND persisted so next run does NOT re-prompt
+    await ctrl.failRun("reset");
+    const cApprove = makeFakeCtx({
+      hasUI: true,
+      confirms: [true],
+      selects: ["Approve & start swarm"],
+    });
+    await troopCmd.handler('plan "Interactive approve trust"', cApprove.ctx);
+    assert.equal(cApprove.confirmCalls.length, 1);
+    assert.equal(capturedConfigs[2]?.worktreeSetupCommand, "npm ci --offline");
+    assert.deepEqual(capturedConfigs[2]?.finalVerifyCommands, ["npm test"]);
+
+    await ctrl.failRun("reset");
+    const cSecond = makeFakeCtx({
+      hasUI: true,
+      selects: ["Approve & start swarm"],
+    });
+    await troopCmd.handler('plan "Second run trusted"', cSecond.ctx);
+    assert.equal(cSecond.confirmCalls.length, 0);
+    assert.equal(capturedConfigs[3]?.worktreeSetupCommand, "npm ci --offline");
+
+    // 4. Changing project shell commands changes fingerprint -> re-prompts!
+    saveProjectConfig(repoRoot, {
+      proposalPolicy: "auto_admit",
+      worktreeSetupCommand: "npm ci --offline && npm run build",
+      finalVerifyCommands: ["npm test"],
+    });
+    await ctrl.failRun("reset");
+    const cChanged = makeFakeCtx({
+      hasUI: true,
+      confirms: [true],
+      selects: ["Approve & start swarm"],
+    });
+    await troopCmd.handler('plan "Changed commands re-prompt"', cChanged.ctx);
+    assert.equal(cChanged.confirmCalls.length, 1);
+    assert.match(
+      cChanged.confirmCalls[0].message ?? "",
+      /npm ci --offline && npm run build/,
+    );
+    assert.equal(
+      capturedConfigs[4]?.worktreeSetupCommand,
+      "npm ci --offline && npm run build",
+    );
+  });
+
+  it("supports direct /troop configure commands and interactive TUI wizard (modelRegistry, editor validation, reset)", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const repoRoot = path.join(isolatedTmpDir!, "repo-cfg");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const userConfigOpts = {
+      env: {
+        PI_TROOP_GLOBAL_CONFIG: path.join(isolatedTmpDir!, "wiz-global.json"),
+      },
+    };
+
+    const { pi, commands } = makeFakePi();
+    createPiTroopExtension({
+      resolveRepoRoot: () => repoRoot,
+      registerRoles: () => ({ ok: false, dispose() {}, error: new Error("not needed for configure") }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      userConfigOpts,
+    })(pi);
+
+    const troopCmd = commands.get("troop")!;
+
+    // Tab completion includes configure
+    const confComp = troopCmd.getArgumentCompletions?.("co") as Array<{ value: string }>;
+    assert.deepEqual(confComp.map((c) => c.value), ["configure"]);
+
+    // 1. Direct set / show / unset / reset
+    const cDirect = makeFakeCtx({ hasUI: false });
+    await troopCmd.handler(
+      "configure set worker.model anthropic/claude-sonnet-4:medium",
+      cDirect.ctx,
+    );
+    await troopCmd.handler("configure set maxConcurrency 3 --project", cDirect.ctx);
+    await troopCmd.handler("configure show", cDirect.ctx);
+    assert.ok(
+      cDirect.notifications.some(
+        (n) =>
+          /worker\.model: anthropic\/claude-sonnet-4 \[global\]/.test(n.message) &&
+          /worker\.thinking: medium \[global\]/.test(n.message) &&
+          /maxConcurrency: 3 \[project\]/.test(n.message),
+      ),
+    );
+
+    await troopCmd.handler("configure unset worker.thinking", cDirect.ctx);
+    assert.deepEqual(loadGlobalConfig(userConfigOpts), {
+      roleModels: { "troop-worker": { model: "anthropic/claude-sonnet-4" } },
+    });
+
+    await troopCmd.handler("configure reset --project", cDirect.ctx);
+    assert.deepEqual(loadProjectConfig(repoRoot), {});
+
+    // Headless /troop configure shows effective config + hint
+    await troopCmd.handler("configure", cDirect.ctx);
+    assert.ok(
+      cDirect.notifications.some((n) =>
+        /Interactive \/troop configure wizard requires a TUI session/.test(
+          n.message,
+        ),
+      ),
+    );
+
+    // 2. Interactive TUI wizard:
+    // - Pick Models & Thinking -> Scout -> select available model from ctx.modelRegistry + thinking "high"
+    // - Switch scope -> project -> Execution & Guardrails -> proposalPolicy -> auto_admit
+    // - Open JSON in editor with invalid JSON (rejected, file preserved), then valid JSON (saved)
+    // - Show effective config -> Reset project config -> Done
+    const cWiz = makeFakeCtx({
+      hasUI: true,
+      availableModels: [
+        { provider: "anthropic", id: "claude-opus-4" },
+        { provider: "openai", id: "gpt-5" },
+      ],
+      selects: [
+        // Main menu (global)
+        "Models & Thinking",
+        // Models submenu -> Scout
+        "Scout: inherit",
+        // Model picker -> pick from modelRegistry
+        "anthropic/claude-opus-4",
+        // Thinking picker -> high
+        "high",
+        // Back to main menu
+        "Back",
+        // Switch to project scope
+        "Switch scope -> project (.pi/troop.json)",
+        // Execution & Guardrails
+        "Execution & Guardrails",
+        "proposalPolicy (unset)",
+        "auto_admit",
+        "Back",
+        // Open JSON in editor (invalid JSON first)
+        "Open JSON in editor",
+        // Open JSON in editor (valid JSON second)
+        "Open JSON in editor",
+        // Show effective config
+        "Show effective config",
+        // Reset project config
+        "Reset project config",
+        // Done
+        "Done",
+      ],
+      editors: [
+        "{ invalid json",
+        JSON.stringify({ proposalPolicy: "auto_admit", maxConcurrency: 2 }, null, 2),
+      ],
+      confirms: [true],
+    });
+
+    await troopCmd.handler("configure", cWiz.ctx);
+
+    // Global config got scout model + thinking from modelRegistry picker
+    assert.deepEqual(loadGlobalConfig(userConfigOpts).roleModels?.["troop-scout"], {
+      model: "anthropic/claude-opus-4",
+      thinking: "high",
+    });
+    // Invalid editor JSON notified error
+    assert.ok(
+      cWiz.notifications.some(
+        (n) => n.type === "error" && /Invalid project config JSON/.test(n.message),
+      ),
+    );
+    // Valid editor JSON showed up in "Show effective config" before reset
+    assert.ok(
+      cWiz.notifications.some(
+        (n) =>
+          /maxConcurrency: 2 \[project\]/.test(n.message) &&
+          /scout\.model: anthropic\/claude-opus-4 \[global\]/.test(n.message),
+      ),
+    );
+    // Reset cleared project config
+    assert.deepEqual(loadProjectConfig(repoRoot), {});
   });
 });

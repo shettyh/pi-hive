@@ -9,16 +9,19 @@ import {
   formatAmendmentApplied,
   formatAmendmentDraft,
   formatContractReviewSummary,
+  formatEffectiveConfig,
   formatHelpText,
   formatPauseReasonMessage,
   formatProposalsList,
   formatStatusReport,
+  formatUntrustedProjectCommandsDetails,
   formatWidgetLines,
   parseAmendmentFromEditor,
   parseContractReviewFromEditor,
   parseTroopCommand,
   serializeAmendmentForEditor,
   serializeContractReviewForEditor,
+  type TroopCommand,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import {
@@ -31,6 +34,25 @@ import {
 } from "../src/controller.ts";
 import { computeUnifiedDiff } from "../src/diff-util.ts";
 import { listRuns } from "../src/store.ts";
+import {
+  VALID_THINKING_LEVELS,
+  getPersistedConfigValue,
+  loadEffectiveConfig,
+  loadGlobalConfig,
+  loadProjectConfig,
+  mergeConfigOverrides,
+  resolveGlobalConfigPath,
+  resolveProjectConfigPath,
+  saveGlobalConfig,
+  saveProjectConfig,
+  setPersistedConfigKey,
+  trustProjectCommands,
+  unsetPersistedConfigKey,
+  validatePersistedConfig,
+  type ConfigurableKey,
+  type PersistedTroopConfig,
+  type UserConfigOptions,
+} from "../src/user-config.ts";
 import {
   FleetRunsPublisher,
   PiSubagentsAdapter,
@@ -129,6 +151,7 @@ export interface PiTroopExtensionDeps {
   openLatestRun(
     opts: TroopControllerOptions,
   ): Promise<TroopControllerLike | null>;
+  userConfigOpts?: UserConfigOptions;
 }
 
 const WIDGET_KEY = "pi-troop";
@@ -218,6 +241,53 @@ function formatProposalApprovedMessage(
       ? ` (spliced before: ${effectiveBlocks.join(", ")})`
       : "";
   return `Approved proposal ${proposal.id} -> admitted task ${task.id} [${task.status}]: ${task.title}${spliceInfo}.`;
+}
+
+function getAvailableModelIds(ctx: ExtensionCommandContext): string[] {
+  try {
+    const registry = (
+      ctx as unknown as {
+        modelRegistry?: { getAvailable?: () => unknown };
+      }
+    ).modelRegistry;
+    const avail = registry?.getAvailable?.();
+    if (!Array.isArray(avail)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of avail) {
+      let id: string | undefined;
+      if (typeof item === "string") {
+        id = item.trim();
+      } else if (item && typeof item === "object") {
+        const rec = item as { provider?: unknown; id?: unknown };
+        if (typeof rec.id === "string" && rec.id.trim().length > 0) {
+          id =
+            typeof rec.provider === "string" && rec.provider.trim().length > 0
+              ? `${rec.provider.trim()}/${rec.id.trim()}`
+              : rec.id.trim();
+        }
+      }
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function formatScopeValueSummary(
+  cfg: PersistedTroopConfig,
+  key: ConfigurableKey,
+): string {
+  const val = getPersistedConfigValue(cfg, key);
+  if (val === undefined) return "unset";
+  if (Array.isArray(val)) {
+    return val.length > 0 ? val.join(", ") : "(empty)";
+  }
+  return String(val);
 }
 
 export function createPiTroopExtension(
@@ -936,6 +1006,528 @@ export function createPiTroopExtension(
       }
     }
 
+    async function resolveRunEffectiveOverrides(
+      ctx: ExtensionCommandContext,
+      repoRoot: string,
+      cliOverrides: Partial<RunConfig>,
+    ): Promise<Partial<RunConfig>> {
+      let effective = loadEffectiveConfig(repoRoot, deps.userConfigOpts);
+      if (effective.untrustedProjectShellCommands) {
+        const untrusted = effective.untrustedProjectShellCommands;
+        const details = formatUntrustedProjectCommandsDetails(untrusted);
+        if (ctx.hasUI) {
+          const ok = await ctx.ui.confirm(
+            "Trust project shell commands?",
+            `Allow pi-troop to run project-configured shell commands from .pi/troop.json?\n\n${details}`,
+          );
+          if (ok) {
+            trustProjectCommands(
+              repoRoot,
+              untrusted.fingerprint,
+              deps.userConfigOpts,
+            );
+            effective = loadEffectiveConfig(repoRoot, deps.userConfigOpts);
+            ctx.ui.notify(
+              `Trusted project shell commands for ${repoRoot} (${untrusted.fingerprint.slice(0, 12)}).`,
+              "info",
+            );
+          } else {
+            ctx.ui.notify(
+              "Ignored untrusted project shell commands in .pi/troop.json for this run.",
+              "warning",
+            );
+          }
+        } else {
+          ctx.ui.notify(
+            `Ignoring untrusted project shell commands in non-interactive mode:\n${details}`,
+            "warning",
+          );
+        }
+      }
+      return mergeConfigOverrides(effective.overrides, cliOverrides);
+    }
+
+    async function runConfigureWizard(
+      ctx: ExtensionCommandContext,
+      repoRoot: string | null,
+    ): Promise<void> {
+      let scope: "global" | "project" = "global";
+
+      const loadScopeCfg = (
+        targetScope: "global" | "project",
+      ): PersistedTroopConfig => {
+        if (targetScope === "project") {
+          if (!repoRoot) {
+            throw new Error("Project config requires a Git repository");
+          }
+          return loadProjectConfig(repoRoot);
+        }
+        return loadGlobalConfig(deps.userConfigOpts);
+      };
+
+      const saveScopeCfg = (
+        targetScope: "global" | "project",
+        cfg: PersistedTroopConfig,
+      ): string => {
+        if (targetScope === "project") {
+          if (!repoRoot) {
+            throw new Error("Project config requires a Git repository");
+          }
+          return saveProjectConfig(repoRoot, cfg);
+        }
+        return saveGlobalConfig(cfg, deps.userConfigOpts);
+      };
+
+      const scopePath = (targetScope: "global" | "project"): string =>
+        targetScope === "project" && repoRoot
+          ? resolveProjectConfigPath(repoRoot)
+          : resolveGlobalConfigPath(deps.userConfigOpts);
+
+      const editModelsSubmenu = async (): Promise<void> => {
+        const roles: ReadonlyArray<{
+          prefix: "scout" | "worker" | "verifier";
+          label: string;
+        }> = [
+          { prefix: "scout", label: "Scout" },
+          { prefix: "worker", label: "Worker" },
+          { prefix: "verifier", label: "Verifier" },
+        ];
+
+        while (true) {
+          const cfg = loadScopeCfg(scope);
+          const optionToPrefix = new Map<string, "scout" | "worker" | "verifier">();
+          const options: string[] = [];
+          for (const r of roles) {
+            const m = getPersistedConfigValue(
+              cfg,
+              `${r.prefix}.model` as ConfigurableKey,
+            );
+            const t = getPersistedConfigValue(
+              cfg,
+              `${r.prefix}.thinking` as ConfigurableKey,
+            );
+            const summary = `${typeof m === "string" ? m : "inherit"}${typeof t === "string" ? ` (thinking: ${t})` : ""}`;
+            const label = `${r.label}: ${summary}`;
+            optionToPrefix.set(label, r.prefix);
+            options.push(label);
+          }
+          options.push("Back");
+
+          const picked = await ctx.ui.select(
+            `Models & Thinking (${scope})`,
+            options,
+          );
+          if (!picked || picked === "Back") return;
+          const prefix = optionToPrefix.get(picked);
+          if (!prefix) return;
+
+          const modelKey = `${prefix}.model` as ConfigurableKey;
+          const thinkingKey = `${prefix}.thinking` as ConfigurableKey;
+          let updated = loadScopeCfg(scope);
+          const curModel = getPersistedConfigValue(updated, modelKey) as
+            | string
+            | undefined;
+          const curThinking = getPersistedConfigValue(updated, thinkingKey) as
+            | string
+            | undefined;
+
+          const available = getAvailableModelIds(ctx);
+          const keepModelOpt = `Keep current (${curModel ?? "inherit"})`;
+          const inheritModelOpt = "Inherit (clear override)";
+          const customModelOpt = "Custom model string...";
+          const modelChoice = await ctx.ui.select(
+            `Select ${prefix} model (${scope})`,
+            [
+              keepModelOpt,
+              inheritModelOpt,
+              customModelOpt,
+              ...available,
+              "Cancel",
+            ],
+          );
+          if (!modelChoice || modelChoice === "Cancel") continue;
+
+          if (modelChoice === inheritModelOpt) {
+            updated = unsetPersistedConfigKey(updated, modelKey);
+          } else if (modelChoice === customModelOpt) {
+            const rawModel = await ctx.ui.input(
+              `Enter ${prefix} model (e.g. provider/model or provider/model:high, or inherit)`,
+              curModel ?? "",
+            );
+            if (rawModel === undefined) continue;
+            if (rawModel.trim().length === 0) {
+              updated = unsetPersistedConfigKey(updated, modelKey);
+            } else {
+              try {
+                updated = setPersistedConfigKey(updated, modelKey, rawModel);
+              } catch (err) {
+                ctx.ui.notify(formatError(err), "error");
+                continue;
+              }
+            }
+          } else if (modelChoice !== keepModelOpt) {
+            updated = setPersistedConfigKey(updated, modelKey, modelChoice);
+          }
+
+          const nextThinking = getPersistedConfigValue(updated, thinkingKey) as
+            | string
+            | undefined;
+          const keepThinkingOpt = `Keep current (${nextThinking ?? curThinking ?? "inherit"})`;
+          const inheritThinkingOpt = "Inherit (clear override)";
+          const thinkingChoice = await ctx.ui.select(
+            `Select ${prefix} thinking level (${scope})`,
+            [
+              keepThinkingOpt,
+              inheritThinkingOpt,
+              ...VALID_THINKING_LEVELS,
+              "Cancel",
+            ],
+          );
+          if (!thinkingChoice || thinkingChoice === "Cancel") continue;
+
+          if (thinkingChoice === inheritThinkingOpt) {
+            updated = unsetPersistedConfigKey(updated, thinkingKey);
+          } else if (thinkingChoice !== keepThinkingOpt) {
+            updated = setPersistedConfigKey(
+              updated,
+              thinkingKey,
+              thinkingChoice,
+            );
+          }
+
+          const saved = saveScopeCfg(scope, updated);
+          ctx.ui.notify(
+            `Saved ${prefix} model settings to ${saved}.`,
+            "info",
+          );
+        }
+      };
+
+      const editKeyMenu = async (
+        title: string,
+        keys: ReadonlyArray<{
+          key: ConfigurableKey;
+          choices?: readonly string[];
+          hint: string;
+        }>,
+      ): Promise<void> => {
+        while (true) {
+          const cfg = loadScopeCfg(scope);
+          const optionMap = new Map<string, (typeof keys)[number]>();
+          const options: string[] = [];
+          for (const item of keys) {
+            const label = `${item.key} (${formatScopeValueSummary(cfg, item.key)})`;
+            optionMap.set(label, item);
+            options.push(label);
+          }
+          options.push("Back");
+
+          const picked = await ctx.ui.select(`${title} (${scope})`, options);
+          if (!picked || picked === "Back") return;
+          const item = optionMap.get(picked);
+          if (!item) return;
+
+          if (item.choices) {
+            const unsetOpt = "Unset (inherit default)";
+            const val = await ctx.ui.select(
+              `${item.key}: ${item.hint}`,
+              [...item.choices, unsetOpt, "Cancel"],
+            );
+            if (!val || val === "Cancel") continue;
+            const updated =
+              val === unsetOpt
+                ? unsetPersistedConfigKey(cfg, item.key)
+                : setPersistedConfigKey(cfg, item.key, val);
+            const saved = saveScopeCfg(scope, updated);
+            ctx.ui.notify(
+              `Updated ${item.key} in ${saved}.`,
+              "info",
+            );
+            continue;
+          }
+
+          const curVal = getPersistedConfigValue(cfg, item.key);
+          const prefill = Array.isArray(curVal)
+            ? curVal.join(
+                item.key === "perMergeVerifyCommands" ||
+                  item.key === "finalVerifyCommands"
+                  ? "; "
+                  : ", ",
+              )
+            : curVal !== undefined
+              ? String(curVal)
+              : "";
+          const raw = await ctx.ui.input(
+            `${item.key} (${item.hint}; leave blank to unset)`,
+            prefill,
+          );
+          if (raw === undefined) continue;
+          try {
+            const updated =
+              raw.trim().length === 0
+                ? unsetPersistedConfigKey(cfg, item.key)
+                : setPersistedConfigKey(cfg, item.key, raw);
+            const saved = saveScopeCfg(scope, updated);
+            ctx.ui.notify(`Updated ${item.key} in ${saved}.`, "info");
+          } catch (err) {
+            ctx.ui.notify(formatError(err), "error");
+          }
+        }
+      };
+
+      while (true) {
+        const targetPath = scopePath(scope);
+        const switchLabel = repoRoot
+          ? `Switch scope -> ${scope === "global" ? "project (.pi/troop.json)" : "global (~/.pi/agent/troop.json)"}`
+          : null;
+        const resetLabel = `Reset ${scope} config`;
+        const options = [
+          ...(switchLabel ? [switchLabel] : []),
+          "Models & Thinking",
+          "Execution & Guardrails",
+          "Project Worktree & Verify",
+          "Show effective config",
+          "Open JSON in editor",
+          resetLabel,
+          "Done",
+        ];
+
+        const choice = await ctx.ui.select(
+          `pi-troop configure [${scope}: ${targetPath}]`,
+          options,
+        );
+        if (!choice || choice === "Done") {
+          return;
+        }
+
+        if (switchLabel && choice === switchLabel) {
+          scope = scope === "global" ? "project" : "global";
+          continue;
+        }
+
+        if (choice === "Models & Thinking") {
+          await editModelsSubmenu();
+          continue;
+        }
+
+        if (choice === "Execution & Guardrails") {
+          await editKeyMenu("Execution & Guardrails", [
+            {
+              key: "workerExecutionMode",
+              choices: ["delegation", "rpc_detached"],
+              hint: "worker execution backend",
+            },
+            {
+              key: "proposalPolicy",
+              choices: ["human_gate", "auto_admit"],
+              hint: "worker task proposal admission policy",
+            },
+            {
+              key: "maxConcurrency",
+              hint: "positive integer max parallel workers",
+            },
+            {
+              key: "maxBudgetUsd",
+              hint: "positive USD cap (or none)",
+            },
+            {
+              key: "maxTotalSpawns",
+              hint: "positive integer max total spawns per run",
+            },
+            {
+              key: "requireFreshVerifier",
+              choices: ["true", "false"],
+              hint: "require fresh-context verifier before merge",
+            },
+            {
+              key: "stallTimeoutMs",
+              hint: "positive integer milliseconds before stall detection",
+            },
+            {
+              key: "maxProposedTasksPerRun",
+              hint: "non-negative integer max worker proposals per run",
+            },
+            {
+              key: "maxProposalDepth",
+              hint: "non-negative integer max proposal nesting depth",
+            },
+          ]);
+          continue;
+        }
+
+        if (choice === "Project Worktree & Verify") {
+          await editKeyMenu("Worktree & Verify", [
+            {
+              key: "worktreeNodeModulesMode",
+              choices: ["auto", "setup_command", "cow_clone", "symlink"],
+              hint: "how worktrees provision node_modules",
+            },
+            {
+              key: "worktreeSetupCommand",
+              hint: "shell command to run when initializing a worktree",
+            },
+            {
+              key: "perMergeVerifyCommands",
+              hint: "semicolon-separated commands or JSON array",
+            },
+            {
+              key: "finalVerifyCommands",
+              hint: "semicolon-separated commands or JSON array",
+            },
+            {
+              key: "protectedPaths",
+              hint: "comma-separated globs or JSON array (merged additively with defaults)",
+            },
+            {
+              key: "preserveVerifyCachePaths",
+              hint: "comma-separated cache paths or JSON array",
+            },
+          ]);
+          continue;
+        }
+
+        if (choice === "Show effective config") {
+          const effective = loadEffectiveConfig(repoRoot, deps.userConfigOpts);
+          ctx.ui.notify(formatEffectiveConfig(effective), "info");
+          continue;
+        }
+
+        if (choice === "Open JSON in editor") {
+          const curCfg = loadScopeCfg(scope);
+          const edited = await ctx.ui.editor(
+            `Edit ${scope} config (${targetPath})`,
+            `${JSON.stringify(curCfg, null, 2)}\n`,
+          );
+          if (edited === undefined) continue;
+          try {
+            const parsed = JSON.parse(edited);
+            const validated = validatePersistedConfig(parsed, {
+              scope,
+              sourceLabel: `${scope} config`,
+            });
+            const saved = saveScopeCfg(scope, validated);
+            ctx.ui.notify(`Saved validated ${scope} config to ${saved}.`, "info");
+          } catch (err) {
+            ctx.ui.notify(
+              `Invalid ${scope} config JSON (not saved): ${formatError(err)}`,
+              "error",
+            );
+          }
+          continue;
+        }
+
+        if (choice === resetLabel) {
+          const confirmed = await ctx.ui.confirm(
+            `Reset ${scope} config?`,
+            `Clear all saved settings in ${targetPath}?`,
+          );
+          if (confirmed) {
+            const saved = saveScopeCfg(scope, {});
+            ctx.ui.notify(`Reset ${scope} config (${saved}).`, "info");
+          }
+        }
+      }
+    }
+
+    async function handleConfigureCommand(
+      ctx: ExtensionCommandContext,
+      cmd: Extract<TroopCommand, { kind: "configure" }>,
+    ): Promise<void> {
+      const repoRoot = deps.resolveRepoRoot(ctx.cwd);
+
+      if (cmd.action === "show") {
+        const effective = loadEffectiveConfig(repoRoot, deps.userConfigOpts);
+        ctx.ui.notify(formatEffectiveConfig(effective), "info");
+        return;
+      }
+
+      if (cmd.action === "wizard") {
+        if (!ctx.hasUI) {
+          const effective = loadEffectiveConfig(repoRoot, deps.userConfigOpts);
+          ctx.ui.notify(
+            `${formatEffectiveConfig(effective)}\n\nInteractive /troop configure wizard requires a TUI session. Use /troop configure show|set|unset|reset in non-interactive mode.`,
+            "info",
+          );
+          return;
+        }
+        await runConfigureWizard(ctx, repoRoot);
+        return;
+      }
+
+      if (cmd.scope === "project" && !repoRoot) {
+        ctx.ui.notify(
+          "Project config (.pi/troop.json) requires a Git repository (could not resolve repo root from cwd).",
+          "error",
+        );
+        return;
+      }
+
+      if (cmd.action === "set") {
+        if (cmd.scope === "project") {
+          const cur = loadProjectConfig(repoRoot!);
+          const updated = setPersistedConfigKey(cur, cmd.key, cmd.value);
+          const savedPath = saveProjectConfig(repoRoot!, updated);
+          ctx.ui.notify(
+            `Updated project config (${savedPath}): ${cmd.key} = ${cmd.value}`,
+            "info",
+          );
+        } else {
+          const cur = loadGlobalConfig(deps.userConfigOpts);
+          const updated = setPersistedConfigKey(cur, cmd.key, cmd.value);
+          const savedPath = saveGlobalConfig(updated, deps.userConfigOpts);
+          ctx.ui.notify(
+            `Updated global config (${savedPath}): ${cmd.key} = ${cmd.value}`,
+            "info",
+          );
+        }
+        return;
+      }
+
+      if (cmd.action === "unset") {
+        if (cmd.scope === "project") {
+          const cur = loadProjectConfig(repoRoot!);
+          const updated = unsetPersistedConfigKey(cur, cmd.key);
+          const savedPath = saveProjectConfig(repoRoot!, updated);
+          ctx.ui.notify(
+            `Unset ${cmd.key} in project config (${savedPath}).`,
+            "info",
+          );
+        } else {
+          const cur = loadGlobalConfig(deps.userConfigOpts);
+          const updated = unsetPersistedConfigKey(cur, cmd.key);
+          const savedPath = saveGlobalConfig(updated, deps.userConfigOpts);
+          ctx.ui.notify(
+            `Unset ${cmd.key} in global config (${savedPath}).`,
+            "info",
+          );
+        }
+        return;
+      }
+
+      // action === "reset"
+      const targetPath =
+        cmd.scope === "project"
+          ? resolveProjectConfigPath(repoRoot!)
+          : resolveGlobalConfigPath(deps.userConfigOpts);
+      if (ctx.hasUI) {
+        const ok = await ctx.ui.confirm(
+          `Reset ${cmd.scope} config?`,
+          `Clear all saved settings in ${targetPath}?`,
+        );
+        if (!ok) {
+          ctx.ui.notify("Config reset cancelled.", "info");
+          return;
+        }
+      }
+      if (cmd.scope === "project") {
+        const savedPath = saveProjectConfig(repoRoot!, {});
+        ctx.ui.notify(`Reset project config (${savedPath}).`, "info");
+      } else {
+        const savedPath = saveGlobalConfig({}, deps.userConfigOpts);
+        ctx.ui.notify(`Reset global config (${savedPath}).`, "info");
+      }
+    }
+
     pi.on("session_start", async (_event, ctx: ExtensionContext) => {
       if (activeCtx !== null) {
         await teardownSession(activeCtx);
@@ -1026,6 +1618,15 @@ export function createPiTroopExtension(
           return;
         }
 
+        if (cmd.kind === "configure") {
+          try {
+            await handleConfigureCommand(ctx, cmd);
+          } catch (err) {
+            ctx.ui.notify(`pi-troop configure error: ${formatError(err)}`, "error");
+          }
+          return;
+        }
+
         ensureSessionServices(ctx);
 
         try {
@@ -1058,6 +1659,12 @@ export function createPiTroopExtension(
               }
             }
 
+            const mergedConfig = await resolveRunEffectiveOverrides(
+              ctx,
+              repoRoot,
+              cmd.configOverrides,
+            );
+
             ctx.ui.notify("Scouting repository...", "info");
             const { controller: startedCtrl, draft } = await deps.startScout(
               cmd.goal,
@@ -1065,7 +1672,7 @@ export function createPiTroopExtension(
                 repoRoot,
                 cwd: ctx.cwd,
                 runner,
-                config: cmd.configOverrides,
+                config: mergedConfig,
                 ...makeControllerCallbacks(),
               },
             );

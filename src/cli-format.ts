@@ -4,13 +4,25 @@ import type {
   PauseReason,
   ProposalPolicy,
   ProposalSpliceDiagnostics,
+  RoleModelOverride,
   RunConfig,
   ScoutDraft,
   ScoutTaskDraft,
   SwarmRun,
   TaskNode,
+  TroopRole,
   WorkerExecutionMode,
 } from "./types.ts";
+import {
+  VALID_THINKING_LEVELS,
+  getEffectiveConfigValue,
+  isValidThinkingLevel,
+  parseModelThinkingSpec,
+  type ConfigSource,
+  type ConfigurableKey,
+  type EffectiveConfigResult,
+  type UntrustedProjectShellCommands,
+} from "./user-config.ts";
 import type { ApplyIntegrationMode } from "./worktree.ts";
 
 export interface TroopStatusSnapshotLike {
@@ -34,14 +46,21 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "plan",
     usage:
-      "/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>]",
+      "/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]",
     description: "Scout repo, review/edit contracts, and start swarm on approval",
   },
   {
     name: "run",
     usage:
-      "/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>]",
+      "/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]",
     description: "Scout, review/freeze contracts, and run swarm to completion",
+  },
+  {
+    name: "configure",
+    usage:
+      "/troop configure [show | set <key> <value> [--project] | unset <key> [--project] | reset [--project]]",
+    description:
+      "Configure global (~/.pi/agent/troop.json) or project (.pi/troop.json) defaults and role models",
   },
   {
     name: "status",
@@ -142,6 +161,26 @@ export type TroopCommand =
       goal: string;
       yes: boolean;
       configOverrides: Partial<RunConfig>;
+    }
+  | { kind: "configure"; action: "wizard" }
+  | { kind: "configure"; action: "show" }
+  | {
+      kind: "configure";
+      action: "set";
+      key: string;
+      value: string;
+      scope: "global" | "project";
+    }
+  | {
+      kind: "configure";
+      action: "unset";
+      key: string;
+      scope: "global" | "project";
+    }
+  | {
+      kind: "configure";
+      action: "reset";
+      scope: "global" | "project";
     }
   | { kind: "status" }
   | { kind: "diff"; taskId?: string }
@@ -322,6 +361,94 @@ function parseWorkerMode(
   return { ok: true, value: raw as WorkerExecutionMode };
 }
 
+const ROLE_MODEL_FLAGS: Readonly<Record<string, TroopRole>> = Object.freeze({
+  "--scout-model": "troop-scout",
+  "--worker-model": "troop-worker",
+  "--verifier-model": "troop-verifier",
+});
+
+const ROLE_THINKING_FLAGS: Readonly<Record<string, TroopRole>> = Object.freeze({
+  "--scout-thinking": "troop-scout",
+  "--worker-thinking": "troop-worker",
+  "--verifier-thinking": "troop-verifier",
+});
+
+function applyRoleModelFlag(
+  configOverrides: Partial<RunConfig>,
+  role: TroopRole,
+  flag: string,
+  raw: string | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (raw === undefined || raw.trim().length === 0) {
+    return {
+      ok: false,
+      error: `${flag} requires a model specification (e.g. provider/model, provider/model:high, or inherit)`,
+    };
+  }
+  let spec;
+  try {
+    spec = parseModelThinkingSpec(raw);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${flag}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  configOverrides.roleModels = configOverrides.roleModels ?? {};
+  const existing: RoleModelOverride = {
+    ...(configOverrides.roleModels[role] ?? {}),
+  };
+  if (spec.clear) {
+    existing.model = undefined;
+  } else {
+    existing.model = spec.model;
+    if (spec.thinking !== undefined) {
+      existing.thinking = spec.thinking;
+    }
+  }
+  configOverrides.roleModels[role] = existing;
+  return { ok: true };
+}
+
+function applyRoleThinkingFlag(
+  configOverrides: Partial<RunConfig>,
+  role: TroopRole,
+  flag: string,
+  raw: string | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (raw === undefined || raw.trim().length === 0) {
+    return {
+      ok: false,
+      error: `${flag} requires a thinking level (${VALID_THINKING_LEVELS.join("|")}|inherit)`,
+    };
+  }
+  const lower = raw.trim().toLowerCase();
+  configOverrides.roleModels = configOverrides.roleModels ?? {};
+  const existing: RoleModelOverride = {
+    ...(configOverrides.roleModels[role] ?? {}),
+  };
+  if (lower === "inherit" || lower === "none") {
+    existing.thinking = undefined;
+    configOverrides.roleModels[role] = existing;
+    return { ok: true };
+  }
+  if (!isValidThinkingLevel(lower)) {
+    return {
+      ok: false,
+      error: `Invalid ${flag} "${raw}". Expected one of: ${VALID_THINKING_LEVELS.join(", ")}, or inherit/none`,
+    };
+  }
+  existing.thinking = lower;
+  configOverrides.roleModels[role] = existing;
+  return { ok: true };
+}
+
+function splitFlagEquals(tok: string): { flag: string; inlineValue?: string } {
+  const eq = tok.indexOf("=");
+  if (eq === -1) return { flag: tok };
+  return { flag: tok.slice(0, eq), inlineValue: tok.slice(eq + 1) };
+}
+
 function parsePlanOrRun(
   sub: "plan" | "run",
   rest: readonly string[],
@@ -332,6 +459,7 @@ function parsePlanOrRun(
 
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
+    const { flag, inlineValue } = splitFlagEquals(tok);
     if (tok === "--concurrency") {
       const parsed = parsePositiveInt(rest[++i], "--concurrency");
       if (!parsed.ok) return { kind: "error", message: parsed.error };
@@ -362,6 +490,24 @@ function parsePlanOrRun(
       const parsed = parseWorkerMode(tok.slice("--worker-mode=".length));
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.workerExecutionMode = parsed.value;
+    } else if (flag in ROLE_MODEL_FLAGS) {
+      const rawVal = inlineValue !== undefined ? inlineValue : rest[++i];
+      const res = applyRoleModelFlag(
+        configOverrides,
+        ROLE_MODEL_FLAGS[flag],
+        flag,
+        rawVal,
+      );
+      if (!res.ok) return { kind: "error", message: res.error };
+    } else if (flag in ROLE_THINKING_FLAGS) {
+      const rawVal = inlineValue !== undefined ? inlineValue : rest[++i];
+      const res = applyRoleThinkingFlag(
+        configOverrides,
+        ROLE_THINKING_FLAGS[flag],
+        flag,
+        rawVal,
+      );
+      if (!res.ok) return { kind: "error", message: res.error };
     } else if (sub === "run" && (tok === "--yes" || tok === "-y")) {
       yes = true;
     } else if (tok.startsWith("-")) {
@@ -375,7 +521,7 @@ function parsePlanOrRun(
   if (!goal) {
     return {
       kind: "error",
-      message: `Usage: /troop ${sub} <goal>${sub === "run" ? " [--yes]" : ""} [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>]`,
+      message: `Usage: /troop ${sub} <goal>${sub === "run" ? " [--yes]" : ""} [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]`,
     };
   }
 
@@ -383,6 +529,101 @@ function parsePlanOrRun(
     return { kind: "plan", goal, configOverrides };
   }
   return { kind: "run", goal, yes, configOverrides };
+}
+
+function parseConfigureCommand(rest: readonly string[]): TroopCommand {
+  const usage =
+    "Usage: /troop configure [show | set <key> <value> [--project] | unset <key> [--project] | reset [--project]]";
+  if (rest.length === 0) {
+    return { kind: "configure", action: "wizard" };
+  }
+
+  const [action, ...tail] = rest;
+  if (action === "wizard") {
+    if (tail.length > 0) {
+      return { kind: "error", message: usage };
+    }
+    return { kind: "configure", action: "wizard" };
+  }
+
+  if (action === "show") {
+    if (tail.length > 0) {
+      return { kind: "error", message: usage };
+    }
+    return { kind: "configure", action: "show" };
+  }
+
+  if (action === "set") {
+    let scope: "global" | "project" = "global";
+    const positionals: string[] = [];
+    for (const tok of tail) {
+      if (tok === "--project") {
+        scope = "project";
+      } else if (tok === "--global") {
+        scope = "global";
+      } else if (positionals.length === 0 && tok.startsWith("-")) {
+        return {
+          kind: "error",
+          message: `Unknown flag "${tok}" for /troop configure set. ${usage}`,
+        };
+      } else {
+        positionals.push(tok);
+      }
+    }
+    if (positionals.length < 2) {
+      return { kind: "error", message: usage };
+    }
+    const [key, ...valueParts] = positionals;
+    const value = valueParts.join(" ");
+    return { kind: "configure", action: "set", key, value, scope };
+  }
+
+  if (action === "unset") {
+    let scope: "global" | "project" = "global";
+    let key: string | undefined;
+    for (const tok of tail) {
+      if (tok === "--project") {
+        scope = "project";
+      } else if (tok === "--global") {
+        scope = "global";
+      } else if (tok.startsWith("-")) {
+        return {
+          kind: "error",
+          message: `Unknown flag "${tok}" for /troop configure unset. ${usage}`,
+        };
+      } else if (!key) {
+        key = tok;
+      } else {
+        return { kind: "error", message: usage };
+      }
+    }
+    if (!key) {
+      return { kind: "error", message: usage };
+    }
+    return { kind: "configure", action: "unset", key, scope };
+  }
+
+  if (action === "reset") {
+    let scope: "global" | "project" = "global";
+    for (const tok of tail) {
+      if (tok === "--project") {
+        scope = "project";
+      } else if (tok === "--global") {
+        scope = "global";
+      } else {
+        return {
+          kind: "error",
+          message: `Unknown argument "${tok}" for /troop configure reset. ${usage}`,
+        };
+      }
+    }
+    return { kind: "configure", action: "reset", scope };
+  }
+
+  return {
+    kind: "error",
+    message: `Unknown /troop configure action "${action}". ${usage}`,
+  };
 }
 
 function parseProposalsCommand(rest: readonly string[]): TroopCommand {
@@ -567,6 +808,9 @@ export function parseTroopCommand(args: string): TroopCommand {
     case "plan":
     case "run":
       return parsePlanOrRun(sub, rest);
+
+    case "configure":
+      return parseConfigureCommand(rest);
 
     case "status":
       if (rest.length > 0) {
@@ -1583,4 +1827,145 @@ export function parseAmendmentFromEditor(
   }
 
   return { ok: true, draft: nextDraft };
+}
+
+function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string {
+  if (
+    key.endsWith(".model") ||
+    key.endsWith(".thinking")
+  ) {
+    return typeof value === "string" && value.length > 0 ? value : "(inherit)";
+  }
+  if (key === "maxBudgetUsd") {
+    return typeof value === "number" ? formatUsd(value) : "(unlimited)";
+  }
+  if (key === "worktreeSetupCommand") {
+    return typeof value === "string" && value.length > 0 ? value : "(none)";
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.join(", ") : "(none)";
+  }
+  if (value === undefined) {
+    return "(none)";
+  }
+  return String(value);
+}
+
+export function formatUntrustedProjectCommandsDetails(
+  untrusted: UntrustedProjectShellCommands,
+): string {
+  const lines: string[] = [
+    `Project config: ${untrusted.projectConfigPath}`,
+    `Fingerprint: ${untrusted.fingerprint.slice(0, 12)}`,
+  ];
+  if (untrusted.worktreeSetupCommand) {
+    lines.push(`  worktreeSetupCommand: ${untrusted.worktreeSetupCommand}`);
+  }
+  if (
+    untrusted.perMergeVerifyCommands &&
+    untrusted.perMergeVerifyCommands.length > 0
+  ) {
+    lines.push(
+      `  perMergeVerifyCommands: ${untrusted.perMergeVerifyCommands.join(" ; ")}`,
+    );
+  }
+  if (
+    untrusted.finalVerifyCommands &&
+    untrusted.finalVerifyCommands.length > 0
+  ) {
+    lines.push(
+      `  finalVerifyCommands: ${untrusted.finalVerifyCommands.join(" ; ")}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+function formatConfigRow(
+  key: ConfigurableKey,
+  value: unknown,
+  source: ConfigSource,
+): string {
+  return `  ${key}: ${formatConfigDisplayValue(key, value)} [${source}]`;
+}
+
+export function formatEffectiveConfig(effective: EffectiveConfigResult): string {
+  const { config, sources } = effective;
+  const lines: string[] = [
+    "pi-troop effective configuration",
+    `Global config:  ${effective.globalConfigPath} (${effective.globalConfigExists ? "exists" : "not created"})`,
+    `Project config: ${effective.projectConfigPath ? `${effective.projectConfigPath} (${effective.projectConfigExists ? "exists" : "not created"})` : "(not in a Git repository)"}`,
+  ];
+
+  const sections: ReadonlyArray<{
+    title: string;
+    keys: readonly ConfigurableKey[];
+  }> = [
+    {
+      title: "Models & Thinking",
+      keys: [
+        "scout.model",
+        "scout.thinking",
+        "worker.model",
+        "worker.thinking",
+        "verifier.model",
+        "verifier.thinking",
+      ],
+    },
+    {
+      title: "Execution & Guardrails",
+      keys: [
+        "workerExecutionMode",
+        "proposalPolicy",
+        "maxConcurrency",
+        "maxBudgetUsd",
+        "maxTotalSpawns",
+        "requireFreshVerifier",
+        "stallTimeoutMs",
+        "maxProposedTasksPerRun",
+        "maxProposalDepth",
+      ],
+    },
+    {
+      title: "Worktree & Verification",
+      keys: [
+        "worktreeNodeModulesMode",
+        "worktreeSetupCommand",
+        "perMergeVerifyCommands",
+        "finalVerifyCommands",
+        "protectedPaths",
+        "preserveVerifyCachePaths",
+      ],
+    },
+  ];
+
+  for (const section of sections) {
+    lines.push("", `${section.title}:`);
+    for (const key of section.keys) {
+      lines.push(
+        formatConfigRow(
+          key,
+          getEffectiveConfigValue(config, key),
+          sources[key],
+        ),
+      );
+    }
+  }
+
+  if (effective.untrustedProjectShellCommands) {
+    lines.push(
+      "",
+      "[WARNING] Untrusted project shell commands in .pi/troop.json (NOT applied until trusted):",
+      formatUntrustedProjectCommandsDetails(
+        effective.untrustedProjectShellCommands,
+      ),
+      "These commands will prompt for confirmation on /troop plan or /troop run (ignored in headless mode).",
+    );
+  }
+
+  lines.push(
+    "",
+    "Commands: /troop configure  |  /troop configure set <key> <value> [--project]  |  /troop configure unset <key> [--project]  |  /troop configure reset [--project]",
+  );
+
+  return lines.join("\n");
 }

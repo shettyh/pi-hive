@@ -52,8 +52,9 @@ pi -e .
 
 | Command | Description |
 | --- | --- |
-| `/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate\|auto_admit>] [--worker-mode <delegation\|rpc_detached>]` | Scout repo, review/edit contracts, and start swarm on approval |
-| `/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate\|auto_admit>] [--worker-mode <delegation\|rpc_detached>]` | Scout, freeze contracts, and run swarm to completion |
+| `/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate\|auto_admit>] [--worker-mode <delegation\|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]` | Scout repo, review/edit contracts, and start swarm on approval |
+| `/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate\|auto_admit>] [--worker-mode <delegation\|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]` | Scout, freeze contracts, and run swarm to completion |
+| `/troop configure [show \| set <key> <value> [--project] \| unset <key> [--project] \| reset [--project]]` | Open the interactive config wizard, inspect effective settings + sources, or manage global (`~/.pi/agent/troop.json`) / project (`.pi/troop.json`) config |
 | `/troop status` | Show current run status, task DAG states, and budget usage |
 | `/troop diff [taskId]` | Inspect diff for the integration branch or a specific task |
 | `/troop apply [ff\|merge\|cherry-pick\|branch] [branchName]` | Land a completed run's integration branch (refuses dirty tree except `branch`) |
@@ -70,6 +71,41 @@ pi -e .
 | `/troop abort` | Abort the active swarm run |
 | `/troop clean [--delete-branches]` | Clean up worktrees and temporary refs for a terminal run |
 | `/troop help` | Show `/troop` command help |
+
+## Configuration
+
+`pi-troop` supports two-layer persistent configuration plus one-time per-run CLI overrides:
+
+1. **Built-in defaults** (`DEFAULT_RUN_CONFIG`)
+2. **Global user config** — `~/.pi/agent/troop.json` (overridable via `PI_TROOP_GLOBAL_CONFIG`)
+3. **Project config** — `<repoRoot>/.pi/troop.json`
+4. **Per-run CLI flags** — flags passed to `/troop plan` or `/troop run`
+
+Per-role model overrides (`roleModels`: `troop-scout`, `troop-worker`, `troop-verifier`) deep-merge per role and per field (`model` and `thinking`). Project `protectedPaths` are always merged **additively** with `DEFAULT_PROTECTED_PATHS` so a repository can never unprotect `.git/**` or `.pi/**`.
+
+### Managing configuration with `/troop configure`
+
+- `/troop configure` — interactive TUI wizard (switch Global/Project scope, configure role models & thinking levels, execution guardrails, worktree/verify commands, inspect effective config, edit raw JSON with schema validation, or reset)
+- `/troop configure show` — display effective values with `[default]`, `[global]`, or `[project]` source labels and any untrusted project shell commands
+- `/troop configure set <key> <value> [--project]` — set a key (e.g. `worker.model anthropic/claude-sonnet-4:high`, `scout.thinking medium`, `maxConcurrency 6`, `workerExecutionMode rpc_detached`)
+- `/troop configure unset <key> [--project]` — clear a saved key so it inherits from lower layers
+- `/troop configure reset [--project]` — reset global or project settings
+
+### Per-run role model & thinking overrides
+
+Override role models or thinking levels (`off|minimal|low|medium|high|xhigh|max`, or `inherit`/`none` to clear a persisted override) for a single run:
+
+```text
+/troop run --scout-model anthropic/claude-opus-4:high --worker-model anthropic/claude-sonnet-4:medium --verifier-model anthropic/claude-sonnet-4:high "Refactor storage layer"
+```
+
+### Two-tier project shell command trust
+
+Shell-executing fields in `<repoRoot>/.pi/troop.json` (`worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`) are **not** executed automatically:
+
+- `pi-troop` computes a deterministic SHA-256 fingerprint over the project's shell commands and checks `trustedProjectCommands` in your global `~/.pi/agent/troop.json` (a project file can never self-trust).
+- In an interactive session, `/troop plan` or `/troop run` prompts once with the exact commands before applying them; if the commands later change, the new fingerprint triggers re-confirmation.
+- In non-interactive/headless sessions, untrusted project shell commands are ignored with a warning.
 
 ## Development
 
