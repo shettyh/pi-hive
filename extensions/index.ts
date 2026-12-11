@@ -6,32 +6,47 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   TROOP_SUBCOMMAND_SPECS,
+  formatAmendmentApplied,
+  formatAmendmentDraft,
   formatContractReviewSummary,
   formatHelpText,
+  formatPauseReasonMessage,
+  formatProposalsList,
   formatStatusReport,
   formatWidgetLines,
+  parseAmendmentFromEditor,
   parseContractReviewFromEditor,
   parseTroopCommand,
+  serializeAmendmentForEditor,
   serializeContractReviewForEditor,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import {
   TroopController,
   type AddTaskInput,
+  type ApplyAmendmentOptions,
+  type ApproveProposalOptions,
   type TroopControllerOptions,
   type TroopStatusSnapshot,
 } from "../src/controller.ts";
+import { computeUnifiedDiff } from "../src/diff-util.ts";
 import { listRuns } from "../src/store.ts";
 import {
   FleetRunsPublisher,
   PiSubagentsAdapter,
+  SUBAGENT_RPC_READY_EVENT,
   registerTroopRuntimeRoles,
   resolveFleetSessionId,
   type PiLike,
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import type {
+  ApplyAmendmentResult,
+  ContractAmendmentDraft,
   PauseReason,
+  ProposalSpliceDiagnostics,
+  ProposalStatus,
+  ProposedTask,
   RunConfig,
   RunnerAdapter,
   ScoutDraft,
@@ -67,6 +82,19 @@ export interface TroopControllerLike {
     draft: ScoutDraft,
     opts?: { beforeTaskId?: string },
   ): Promise<TaskNode[]>;
+  listProposals(status?: ProposalStatus): ProposalSpliceDiagnostics[];
+  approveProposal(
+    proposalId: string,
+    opts?: ApproveProposalOptions,
+  ): Promise<{ proposal: ProposedTask; task: TaskNode }>;
+  rejectProposal(proposalId: string, reason?: string): Promise<ProposedTask>;
+  listStaleTasksForAmendment(): TaskNode[];
+  draftAmendment(feedback?: string): Promise<ContractAmendmentDraft>;
+  applyAmendment(
+    draft: ContractAmendmentDraft,
+    opts?: ApplyAmendmentOptions,
+  ): Promise<ApplyAmendmentResult>;
+  steerTask(taskId: string, message: string): Promise<void>;
   diff(taskId?: string): Promise<DiffStatAndPatchResult>;
   apply(
     mode: ApplyIntegrationMode,
@@ -167,6 +195,31 @@ function formatApplyResult(res: ApplyIntegrationResult): string {
   return `Applied integration branch via ${res.mode}${suffix}.`;
 }
 
+function parseCsvList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function formatProposalApprovedMessage(
+  proposal: ProposedTask,
+  task: TaskNode,
+  effectiveBlocks: readonly string[],
+): string {
+  const spliceInfo =
+    effectiveBlocks.length > 0
+      ? ` (spliced before: ${effectiveBlocks.join(", ")})`
+      : "";
+  return `Approved proposal ${proposal.id} -> admitted task ${task.id} [${task.status}]: ${task.title}${spliceInfo}.`;
+}
+
 export function createPiTroopExtension(
   overrides?: Partial<PiTroopExtensionDeps>,
 ): (pi: ExtensionAPI) => void {
@@ -186,6 +239,47 @@ export function createPiTroopExtension(
     let runner: (RunnerAdapter & { dispose?: () => void }) | null = null;
     let controller: TroopControllerLike | null = null;
     let activeCtx: ExtensionContext | null = null;
+    let unsubscribeRpcReady: (() => void) | null = null;
+    let lastObservedRunId: string | null = null;
+    let lastObservedPendingProposals = 0;
+    let lastObservedPauseKey: string | null = null;
+
+    function syncObservedSnapshot(
+      snapshot: TroopStatusSnapshotLike | null,
+    ): void {
+      if (!snapshot) {
+        lastObservedRunId = null;
+        lastObservedPendingProposals = 0;
+        lastObservedPauseKey = null;
+        return;
+      }
+      lastObservedRunId = snapshot.run.id;
+      lastObservedPendingProposals = snapshot.pendingProposalsCount ?? 0;
+      lastObservedPauseKey =
+        snapshot.run.status === "paused"
+          ? `${snapshot.run.id}:${snapshot.run.pauseReason ?? "user"}`
+          : null;
+    }
+
+    function tryRegisterRoles(): void {
+      if (rolesReg?.ok) return;
+      try {
+        rolesReg?.dispose();
+      } catch {
+        // Ignore prior failed registration cleanup.
+      }
+      rolesReg = deps.registerRoles(pi);
+    }
+
+    function ensureRpcReadySubscription(): void {
+      if (unsubscribeRpcReady) return;
+      unsubscribeRpcReady = pi.events.on(SUBAGENT_RPC_READY_EVENT, () => {
+        tryRegisterRoles();
+      });
+    }
+
+    // Subscribe immediately so pi-troop retries role registration if loaded before pi-subagents.
+    ensureRpcReadySubscription();
 
     function refreshWidget(
       ctx: ExtensionContext | null,
@@ -205,6 +299,35 @@ export function createPiTroopExtension(
       return {
         onStateChange: (snapshot) => {
           refreshWidget(activeCtx, snapshot);
+          const sameRun = lastObservedRunId === snapshot.run.id;
+          const nextPending = snapshot.pendingProposalsCount ?? 0;
+          const prevPending = sameRun ? lastObservedPendingProposals : 0;
+          const nextPauseKey =
+            snapshot.run.status === "paused"
+              ? `${snapshot.run.id}:${snapshot.run.pauseReason ?? "user"}`
+              : null;
+
+          if (nextPending > prevPending && activeCtx) {
+            activeCtx.ui.notify(
+              `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — use /troop proposals to review.`,
+              "info",
+            );
+          }
+
+          if (
+            nextPauseKey &&
+            nextPauseKey !== lastObservedPauseKey &&
+            (snapshot.run.pauseReason === "proposal_review" ||
+              snapshot.run.pauseReason === "contract_amendment") &&
+            activeCtx
+          ) {
+            activeCtx.ui.notify(
+              formatPauseReasonMessage(snapshot.run.pauseReason, snapshot),
+              "warning",
+            );
+          }
+
+          syncObservedSnapshot(snapshot);
         },
         onAlert: (message, level) => {
           activeCtx?.ui.notify(message, level);
@@ -213,14 +336,8 @@ export function createPiTroopExtension(
     }
 
     function ensureSessionServices(ctx: ExtensionContext): void {
-      if (!rolesReg || !rolesReg.ok) {
-        try {
-          rolesReg?.dispose();
-        } catch {
-          // Ignore prior failed registration cleanup.
-        }
-        rolesReg = deps.registerRoles(pi);
-      }
+      ensureRpcReadySubscription();
+      tryRegisterRoles();
       if (!fleetPublisher) {
         const sessionId = resolveFleetSessionId(ctx.sessionManager);
         fleetPublisher = deps.createFleetPublisher(sessionId);
@@ -271,6 +388,7 @@ export function createPiTroopExtension(
         uiCtx.ui.setWidget(WIDGET_KEY, undefined);
         uiCtx.ui.setStatus(WIDGET_KEY, undefined);
       }
+      syncObservedSnapshot(null);
       activeCtx = null;
     }
 
@@ -309,6 +427,7 @@ export function createPiTroopExtension(
       }
       controller = opened;
       const snap = controller.getSnapshot();
+      syncObservedSnapshot(snap);
       if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
         refreshWidget(ctx, snap);
       }
@@ -443,8 +562,384 @@ export function createPiTroopExtension(
       }
     }
 
+    async function runProposalsInteractiveLoop(
+      ctx: ExtensionCommandContext,
+      ctrl: TroopControllerLike,
+    ): Promise<void> {
+      while (true) {
+        const pending = ctrl
+          .listProposals()
+          .filter((d) => d.proposal.status === "pending");
+        if (pending.length === 0) {
+          const snap = ctrl.getSnapshot();
+          if (
+            snap.run.status === "paused" &&
+            snap.run.pauseReason === "proposal_review"
+          ) {
+            ctx.ui.notify(
+              "All pending proposals resolved. Run /troop resume to continue.",
+              "info",
+            );
+          }
+          return;
+        }
+
+        const actionByLabel = new Map<
+          string,
+          { kind: "approve" | "reject"; diag: ProposalSpliceDiagnostics }
+        >();
+        const options: string[] = [];
+        for (const diag of pending) {
+          const p = diag.proposal;
+          const approveLabel = `Approve ${p.id}: ${p.title}`;
+          const rejectLabel = `Reject ${p.id}: ${p.title}`;
+          actionByLabel.set(approveLabel, { kind: "approve", diag });
+          actionByLabel.set(rejectLabel, { kind: "reject", diag });
+          options.push(approveLabel, rejectLabel);
+        }
+        options.push("Done");
+
+        const choice = await ctx.ui.select(
+          `Review pending task proposals (${pending.length})`,
+          options,
+        );
+        if (!choice || choice === "Done") {
+          return;
+        }
+
+        const selected = actionByLabel.get(choice);
+        if (!selected) {
+          return;
+        }
+
+        const p = selected.diag.proposal;
+        if (selected.kind === "approve") {
+          let approveOpts: ApproveProposalOptions | undefined;
+          if (selected.diag.nonSpliceableBlocks.length > 0) {
+            const nonSpliceableStr = selected.diag.nonSpliceableBlocks
+              .map(
+                (b) =>
+                  `${b.taskId} (${b.status}${b.leaseHeld ? ", leased" : ""})`,
+              )
+              .join(", ");
+            const blocksRaw = await ctx.ui.input(
+              `Override --blocks for ${p.id} (non-spliceable: ${nonSpliceableStr}; comma-separated or blank to clear)`,
+              selected.diag.spliceableBlocks.join(","),
+            );
+            if (blocksRaw === undefined) {
+              continue;
+            }
+            approveOpts = { blocks: parseCsvList(blocksRaw) };
+          }
+          try {
+            const { proposal, task } = await ctrl.approveProposal(
+              p.id,
+              approveOpts,
+            );
+            const snap = ctrl.getSnapshot();
+            syncObservedSnapshot(snap);
+            refreshWidget(ctx, snap);
+            const effectiveBlocks =
+              approveOpts?.blocks !== undefined
+                ? approveOpts.blocks
+                : (proposal.blocks ?? []);
+            ctx.ui.notify(
+              formatProposalApprovedMessage(proposal, task, effectiveBlocks),
+              "info",
+            );
+          } catch (err) {
+            ctx.ui.notify(
+              `Failed to approve proposal ${p.id}: ${formatError(err)}`,
+              "error",
+            );
+          }
+          continue;
+        }
+
+        const reason = await ctx.ui.input(
+          `Rejection reason for ${p.id} (optional)`,
+          "Reason for rejecting proposal",
+        );
+        try {
+          const rejected = await ctrl.rejectProposal(
+            p.id,
+            reason && reason.trim().length > 0 ? reason.trim() : undefined,
+          );
+          const snap = ctrl.getSnapshot();
+          syncObservedSnapshot(snap);
+          refreshWidget(ctx, snap);
+          ctx.ui.notify(
+            `Rejected proposal ${rejected.id}${rejected.rejectionReason ? `: ${rejected.rejectionReason}` : "."}`,
+            "info",
+          );
+        } catch (err) {
+          ctx.ui.notify(
+            `Failed to reject proposal ${p.id}: ${formatError(err)}`,
+            "error",
+          );
+        }
+      }
+    }
+
+    async function runContractAmendmentGate(
+      ctx: ExtensionCommandContext,
+      ctrl: TroopControllerLike,
+      cmd: { manual: boolean; feedback?: string },
+    ): Promise<void> {
+      const snap = ctrl.getSnapshot();
+      if (
+        snap.run.status === "completed" ||
+        snap.run.status === "failed" ||
+        snap.run.status === "aborted"
+      ) {
+        ctx.ui.notify(
+          `Cannot amend contracts on terminal run ${snap.run.id} (${snap.run.status}).`,
+          "error",
+        );
+        return;
+      }
+      if (snap.run.contractVersion < 1) {
+        ctx.ui.notify(
+          "Cannot amend contracts before contract freeze. Edit contracts during contract review instead.",
+          "warning",
+        );
+        return;
+      }
+
+      const activeTasks = snap.tasks.filter(
+        (t) => t.status === "running" || t.status === "verifying",
+      );
+      if (snap.activeWorkers > 0 || activeTasks.length > 0) {
+        const activeSummary =
+          activeTasks.length > 0
+            ? activeTasks.map((t) => `${t.id} (${t.status})`).join(", ")
+            : `${snap.activeWorkers} active worker(s)`;
+        ctx.ui.notify(
+          `Cannot amend contracts while workers are active (${activeSummary}). Run /troop pause (or /troop pause --stop-active) first.`,
+          "warning",
+        );
+        return;
+      }
+      if (snap.run.status !== "paused") {
+        ctx.ui.notify(
+          `Cannot amend contracts while run is "${snap.run.status}". Run /troop pause first.`,
+          "warning",
+        );
+        return;
+      }
+
+      const currentContracts = snap.contractsMarkdown;
+      let draft: ContractAmendmentDraft;
+
+      if (cmd.manual) {
+        if (!ctx.hasUI) {
+          ctx.ui.notify(
+            "Manual contract amendment (/troop amend --manual) requires an interactive session with an editor.",
+            "warning",
+          );
+          return;
+        }
+        const edited = await ctx.ui.editor(
+          "Amend contracts.md (manual)",
+          currentContracts,
+        );
+        if (edited === undefined) {
+          ctx.ui.notify("Contract amendment cancelled.", "info");
+          return;
+        }
+        if (!edited.trim()) {
+          ctx.ui.notify("Amended contracts.md cannot be empty.", "error");
+          return;
+        }
+        draft = {
+          summary: cmd.feedback?.trim() || "Manual contract amendment",
+          amendedContractsMarkdown: edited,
+          contractsUnifiedDiff: computeUnifiedDiff(currentContracts, edited),
+          reconciliationTasks: [],
+          staleTaskDispositions: [],
+        };
+      } else {
+        ctx.ui.notify(
+          "Running read-only scout to draft contract amendment...",
+          "info",
+        );
+        draft = await ctrl.draftAmendment(cmd.feedback);
+        if (draft.contractsUnifiedDiff === undefined) {
+          draft = {
+            ...draft,
+            contractsUnifiedDiff: computeUnifiedDiff(
+              currentContracts,
+              draft.amendedContractsMarkdown,
+            ),
+          };
+        }
+      }
+
+      const initialStaleIds = ctrl
+        .listStaleTasksForAmendment()
+        .map((t) => t.id);
+      ctx.ui.notify(formatAmendmentDraft(draft, initialStaleIds), "info");
+
+      if (!ctx.hasUI) {
+        ctx.ui.notify(
+          "Contract amendment drafted (non-interactive session). Run /troop amend interactively to review and apply.",
+          "info",
+        );
+        return;
+      }
+
+      while (true) {
+        const menuOptions = [
+          "Approve & apply amendment",
+          "Edit amendment draft",
+          ...(cmd.manual ? [] : ["Re-draft with feedback"]),
+          "Cancel",
+        ];
+        const choice = await ctx.ui.select(
+          "pi-troop Contract Amendment Review",
+          menuOptions,
+        );
+
+        if (choice === "Approve & apply amendment") {
+          const staleIds = ctrl
+            .listStaleTasksForAmendment()
+            .map((t) => t.id);
+          let whitelistedTaskIds: string[] = [];
+
+          if (staleIds.length > 0) {
+            const staleSet = new Set(staleIds);
+            const scoutRecommended = draft.staleTaskDispositions
+              .filter((d) => d.action === "whitelist" && staleSet.has(d.taskId))
+              .map((d) => d.taskId);
+            const scoutWhitelistLabel =
+              scoutRecommended.length > 0
+                ? `Whitelist scout-recommended (${scoutRecommended.join(", ")})`
+                : null;
+            const staleOptions = [
+              "Reset all stale tasks (fail-safe default)",
+              ...(scoutWhitelistLabel ? [scoutWhitelistLabel] : []),
+              "Choose stale tasks to whitelist...",
+              "Back to review",
+            ];
+            const staleChoice = await ctx.ui.select(
+              `Handle ${staleIds.length} stale in-progress task(s) (${staleIds.join(", ")})`,
+              staleOptions,
+            );
+            if (!staleChoice || staleChoice === "Back to review") {
+              continue;
+            }
+            if (staleChoice === "Reset all stale tasks (fail-safe default)") {
+              whitelistedTaskIds = [];
+            } else if (
+              scoutWhitelistLabel &&
+              staleChoice === scoutWhitelistLabel
+            ) {
+              whitelistedTaskIds = scoutRecommended;
+            } else if (staleChoice === "Choose stale tasks to whitelist...") {
+              const rawSelected = await ctx.ui.input(
+                `Stale task IDs to whitelist (comma-separated from: ${staleIds.join(", ")}; blank to reset all)`,
+                scoutRecommended.join(","),
+              );
+              if (rawSelected === undefined) {
+                continue;
+              }
+              const parsedIds = parseCsvList(rawSelected);
+              const invalidIds = parsedIds.filter((id) => !staleSet.has(id));
+              if (invalidIds.length > 0) {
+                ctx.ui.notify(
+                  `Invalid whitelist task ID(s): ${invalidIds.join(", ")}. Must be in stale set: ${staleIds.join(", ")}.`,
+                  "error",
+                );
+                continue;
+              }
+              whitelistedTaskIds = parsedIds;
+            }
+          }
+
+          try {
+            const result = await ctrl.applyAmendment(draft, {
+              whitelistedTaskIds,
+            });
+            const nextSnap = ctrl.getSnapshot();
+            syncObservedSnapshot(nextSnap);
+            refreshWidget(ctx, nextSnap);
+            ctx.ui.notify(formatAmendmentApplied(result), "info");
+            return;
+          } catch (err) {
+            ctx.ui.notify(
+              `Contract amendment validation failed: ${formatError(err)}. Edit the draft or cancel.`,
+              "error",
+            );
+            continue;
+          }
+        }
+
+        if (choice === "Edit amendment draft") {
+          const edited = await ctx.ui.editor(
+            "Edit contract amendment draft",
+            serializeAmendmentForEditor(draft),
+          );
+          if (edited !== undefined) {
+            const parsed = parseAmendmentFromEditor(edited, draft);
+            if (!parsed.ok) {
+              ctx.ui.notify(parsed.error, "error");
+            } else {
+              draft = {
+                ...parsed.draft,
+                contractsUnifiedDiff: computeUnifiedDiff(
+                  currentContracts,
+                  parsed.draft.amendedContractsMarkdown,
+                ),
+              };
+              const staleIds = ctrl
+                .listStaleTasksForAmendment()
+                .map((t) => t.id);
+              ctx.ui.notify(
+                `Updated contract amendment draft.\n\n${formatAmendmentDraft(draft, staleIds)}`,
+                "info",
+              );
+            }
+          }
+          continue;
+        }
+
+        if (choice === "Re-draft with feedback" && !cmd.manual) {
+          const feedback = await ctx.ui.input(
+            "Amendment re-draft feedback",
+            "Describe what should change in contracts.md or reconciliation tasks",
+          );
+          if (feedback && feedback.trim().length > 0) {
+            ctx.ui.notify(
+              "Re-drafting contract amendment with feedback...",
+              "info",
+            );
+            draft = await ctrl.draftAmendment(feedback.trim());
+            if (draft.contractsUnifiedDiff === undefined) {
+              draft = {
+                ...draft,
+                contractsUnifiedDiff: computeUnifiedDiff(
+                  currentContracts,
+                  draft.amendedContractsMarkdown,
+                ),
+              };
+            }
+            const staleIds = ctrl
+              .listStaleTasksForAmendment()
+              .map((t) => t.id);
+            ctx.ui.notify(formatAmendmentDraft(draft, staleIds), "info");
+          }
+          continue;
+        }
+
+        ctx.ui.notify("Contract amendment cancelled.", "info");
+        return;
+      }
+    }
+
     pi.on("session_start", async (_event, ctx: ExtensionContext) => {
-      await teardownSession(activeCtx ?? undefined);
+      if (activeCtx !== null) {
+        await teardownSession(activeCtx);
+      }
       activeCtx = ctx;
       ensureSessionServices(ctx);
 
@@ -461,6 +956,7 @@ export function createPiTroopExtension(
         if (opened) {
           controller = opened;
           const snap = opened.getSnapshot();
+          syncObservedSnapshot(snap);
           refreshWidget(ctx, snap);
           if (
             snap.run.status === "paused" &&
@@ -469,6 +965,15 @@ export function createPiTroopExtension(
             ctx.ui.notify(
               `Recovered pi-troop run ${snap.run.id} (paused). Run /troop status or /troop resume.`,
               "info",
+            );
+          } else if (
+            snap.run.status === "paused" &&
+            (snap.run.pauseReason === "proposal_review" ||
+              snap.run.pauseReason === "contract_amendment")
+          ) {
+            ctx.ui.notify(
+              formatPauseReasonMessage(snap.run.pauseReason, snap),
+              "warning",
             );
           }
         }
@@ -481,6 +986,14 @@ export function createPiTroopExtension(
     });
 
     pi.on("session_shutdown", async (_event, ctx: ExtensionContext) => {
+      if (unsubscribeRpcReady) {
+        try {
+          unsubscribeRpcReady();
+        } catch {
+          // Ignore unsubscribe errors.
+        }
+        unsubscribeRpcReady = null;
+      }
       await teardownSession(ctx);
     });
 
@@ -557,7 +1070,9 @@ export function createPiTroopExtension(
               },
             );
             controller = startedCtrl;
-            refreshWidget(ctx, startedCtrl.getSnapshot());
+            const startedSnap = startedCtrl.getSnapshot();
+            syncObservedSnapshot(startedSnap);
+            refreshWidget(ctx, startedSnap);
 
             await runContractReviewGate(ctx, startedCtrl, draft, {
               mode: cmd.kind,
@@ -709,6 +1224,79 @@ export function createPiTroopExtension(
                   "info",
                 );
               }
+              break;
+            }
+
+            case "proposals": {
+              if (cmd.action === "list") {
+                const diagnostics = ctrl.listProposals();
+                ctx.ui.notify(formatProposalsList(diagnostics), "info");
+                if (
+                  ctx.hasUI &&
+                  diagnostics.some((d) => d.proposal.status === "pending")
+                ) {
+                  await runProposalsInteractiveLoop(ctx, ctrl);
+                }
+                break;
+              }
+
+              if (cmd.action === "approve") {
+                const approveOpts: ApproveProposalOptions = {};
+                if (cmd.dependsOn !== undefined) {
+                  approveOpts.dependsOn = cmd.dependsOn;
+                }
+                if (cmd.blocks !== undefined) {
+                  approveOpts.blocks = cmd.blocks;
+                }
+                if (cmd.ownedPaths !== undefined) {
+                  approveOpts.ownedPaths = cmd.ownedPaths;
+                }
+                const { proposal, task } = await ctrl.approveProposal(
+                  cmd.proposalId,
+                  approveOpts,
+                );
+                const snap = ctrl.getSnapshot();
+                syncObservedSnapshot(snap);
+                refreshWidget(ctx, snap);
+                const effectiveBlocks =
+                  cmd.blocks !== undefined
+                    ? cmd.blocks
+                    : (proposal.blocks ?? []);
+                ctx.ui.notify(
+                  formatProposalApprovedMessage(proposal, task, effectiveBlocks),
+                  "info",
+                );
+                break;
+              }
+
+              const rejected = await ctrl.rejectProposal(
+                cmd.proposalId,
+                cmd.reason,
+              );
+              const snap = ctrl.getSnapshot();
+              syncObservedSnapshot(snap);
+              refreshWidget(ctx, snap);
+              ctx.ui.notify(
+                `Rejected proposal ${rejected.id}${rejected.rejectionReason ? `: ${rejected.rejectionReason}` : "."}`,
+                "info",
+              );
+              break;
+            }
+
+            case "amend": {
+              await runContractAmendmentGate(ctx, ctrl, cmd);
+              break;
+            }
+
+            case "steer": {
+              await ctrl.steerTask(cmd.taskId, cmd.message);
+              const snap = ctrl.getSnapshot();
+              syncObservedSnapshot(snap);
+              refreshWidget(ctx, snap);
+              ctx.ui.notify(
+                `Sent live steer message to running task ${cmd.taskId}.`,
+                "info",
+              );
               break;
             }
 

@@ -4,25 +4,28 @@ Contract-first DAG + blackboard swarm orchestration extension for [Pi](https://p
 
 ## Status
 
-**Phase 1 MVP implemented** (per [RFC-0001](./rfcs/0001-swarm-architecture.md)):
+**Phase 1 + Phase 2 implemented** (per [RFC-0001](./rfcs/0001-swarm-architecture.md)):
 
 - Read-only `troop-scout` in a clean detached worktree at `baseCommit` with interactive `contract_review` (`$EDITOR` editing, re-scout feedback loop, and `swarmRecommendation` single-agent exit)
 - Restricted decidable `ownedPaths` + `protectedPaths` lease scheduler with anti-starvation and merge-eligible backpressure
 - Single-writer `node:sqlite` WAL state store (`<repoRoot>/.pi/troop/<runId>/state.sqlite`), `contracts.md` SHA-256 pinning, and `events.jsonl` audit log
 - Controller-mediated worker blackboard (`troop_blackboard_read` / `troop_blackboard_post`) with `provisional` -> `committed` / `discarded` lifecycle
+- Worker task proposals (`troop_propose_task` / `/troop proposals`) with deterministic DAG splicing (`blocks` holds, `human_gate` default + opt-in `auto_admit`, live and paused review, and verifier prompt visibility)
+- Mid-run contract amendments (`/troop amend` & `--manual`) with read-only scout drafting, unified diff & editor review, `contractVersion` bumping, reconciliation tasks, and fail-safe stale task reset/whitelisting
 - Serialized Step 0–5 merge & verification queue (`git merge --squash`, strict scope check + in-scope retry pre-restoration, split per-merge/final checks, fresh-context `troop-verifier` with structured escalations, `git update-ref` CAS)
+- Opt-in detached RPC workers (`workerExecutionMode: "rpc_detached"`) with authenticated local Unix domain socket IPC (`0600`), `/reload` survival, and live worker steering (`/troop steer`)
 - Crash & `/reload` reconciliation (including split-brain post-CAS recovery), stall detection (`stallTimeoutMs`), budget/spawn ceilings, and `/troop diagnose` remediation drafting
 
-*Phase 2 planned:* worker task proposals (`troop_propose_task` / `/troop proposals`), mid-run contract amendments (`/troop amend`), and opt-in detached RPC workers (`workerExecutionMode: "rpc_detached"`). In Phase 1, `contract_amendment` escalations pause the run with diagnostics for manual `/troop add-task` + `/troop resume` (or `/troop abort`).
+*Deferred post-v0:* OS-level worker sandboxing (Seatbelt/Bubblewrap/Landlock), `proposalPolicy: "architect_assisted"`, best-of-N parallel candidate retries, dynamic lease expansion (`troop_request_lease`), and parent-session conversational inspection tools.
 
 ## Architecture Direction
 
 **Contract-First DAG + Lightweight Blackboard + Serialized Verify/Merge Queue**
 
-1. **Contract Freeze** — Scout the repository in a clean detached worktree and lock down shared interfaces, conventions, file ownership, and verification commands before parallel execution.
-2. **DAG + Controller-Mediated Blackboard** — Dispatch ready non-overlapping tasks to `pi-troop`-managed worktree workers while sharing runtime discoveries through a single-writer SQLite WAL blackboard.
+1. **Contract Freeze** — Scout the repository in a clean detached worktree and lock down shared interfaces, conventions, file ownership, and verification commands before parallel execution (with explicit mid-run amendments via `/troop amend` when `contract_blocker`s arise).
+2. **DAG + Controller-Mediated Blackboard** — Dispatch ready non-overlapping tasks to `pi-troop`-managed worktree workers while sharing runtime discoveries and worker task proposals through a single-writer SQLite WAL store.
 3. **Serialized Verify & Merge Gate** — Squash-merge completed worktree diffs sequentially inside a clean verification worktree onto an unchecked-out integration branch (`git update-ref` CAS), run split deterministic checks (per-merge + full final verification), and run a fresh-context adversarial verifier before accepting or bouncing back.
-4. **Runner Adapter** — Integrates with `pi-subagents` (zero-wake `delegation` default, FleetView `external-runs`, run-scoped cost accounting) behind a thin Git-agnostic runner interface so other backends can be plugged in later.
+4. **Runner Adapter** — Integrates with `pi-subagents` (zero-wake `delegation` default and opt-in detached `rpc_detached` with `/reload` survival + live `steer`, FleetView integration, run-scoped cost accounting) behind a thin Git-agnostic runner interface so other backends can be plugged in later.
 
 ## Prerequisites
 
@@ -49,8 +52,8 @@ pi -e .
 
 | Command | Description |
 | --- | --- |
-| `/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]` | Scout repo, review/edit contracts, and start swarm on approval |
-| `/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]` | Scout, freeze contracts, and run swarm to completion |
+| `/troop plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate\|auto_admit>] [--worker-mode <delegation\|rpc_detached>]` | Scout repo, review/edit contracts, and start swarm on approval |
+| `/troop run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate\|auto_admit>] [--worker-mode <delegation\|rpc_detached>]` | Scout, freeze contracts, and run swarm to completion |
 | `/troop status` | Show current run status, task DAG states, and budget usage |
 | `/troop diff [taskId]` | Inspect diff for the integration branch or a specific task |
 | `/troop apply [ff\|merge\|cherry-pick\|branch] [branchName]` | Land a completed run's integration branch (refuses dirty tree except `branch`) |
@@ -60,6 +63,9 @@ pi -e .
 | `/troop skip <taskId> [--unblock-dependents]` | Skip a task (blocks dependents unless `--unblock-dependents`) |
 | `/troop add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]` | Inject a task into the active run's DAG |
 | `/troop diagnose` | Run read-only scout diagnosis on `final_verify_failed` or `verifier_escalation` |
+| `/troop proposals [approve <proposalId> [--deps <csv>] [--blocks <csv>] [--paths <csv>] \| reject <proposalId> [reason...]]` | List, approve, or reject pending worker task proposals (live while running or paused) |
+| `/troop amend [--manual] [feedback...]` | Draft (via scout) or manually edit a mid-run contract amendment and reconcile stale tasks |
+| `/troop steer <taskId> <message...>` | Send a live steering message to a running detached worker (`rpc_detached` mode) |
 | `/troop fail [reason]` | Mark a paused run as failed |
 | `/troop abort` | Abort the active swarm run |
 | `/troop clean [--delete-branches]` | Clean up worktrees and temporary refs for a terminal run |

@@ -17,14 +17,28 @@ import {
   formatWidgetLines,
   parseContractReviewFromEditor,
   parseTroopCommand,
+  serializeAmendmentForEditor,
   serializeContractReviewForEditor,
   tokenizeArgs,
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import { resolveRunConfig } from "../src/config.ts";
+import { computeUnifiedDiff } from "../src/diff-util.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
-import { FleetRunsPublisher } from "../src/runner/pi-subagents.ts";
-import type { ScoutDraft, SwarmRun, TaskNode } from "../src/types.ts";
+import {
+  FleetRunsPublisher,
+  SUBAGENT_RPC_READY_EVENT,
+} from "../src/runner/pi-subagents.ts";
+import type {
+  ApplyAmendmentResult,
+  ContractAmendmentDraft,
+  ProposalSpliceDiagnostics,
+  ProposedTask,
+  RunConfig,
+  ScoutDraft,
+  SwarmRun,
+  TaskNode,
+} from "../src/types.ts";
 
 function makeRun(overrides?: Partial<SwarmRun>): SwarmRun {
   return {
@@ -371,6 +385,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
   function makeFakePi() {
     const events = new Map<string, (ev: unknown, ctx: ExtensionContext) => unknown>();
+    const busListeners = new Map<string, Set<(data: unknown) => void>>();
     const commands = new Map<
       string,
       {
@@ -395,13 +410,27 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         commands.set(name, opts);
       },
       events: {
-        emit() {},
-        on() {
-          return () => {};
+        emit(channel: string, data?: unknown) {
+          const handlers = busListeners.get(channel);
+          if (!handlers) return;
+          for (const handler of [...handlers]) {
+            handler(data);
+          }
+        },
+        on(channel: string, handler: (data: unknown) => void) {
+          let set = busListeners.get(channel);
+          if (!set) {
+            set = new Set();
+            busListeners.set(channel, set);
+          }
+          set.add(handler);
+          return () => {
+            set?.delete(handler);
+          };
         },
       },
     } as unknown as ExtensionAPI;
-    return { pi, events, commands };
+    return { pi, events, commands, busListeners };
   }
 
   function makeFakeCtx(opts?: {
@@ -414,6 +443,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const notifications: Array<{ message: string; type?: string }> = [];
     const widgets: Array<{ key: string; content: unknown }> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
+    const selectCalls: Array<{ title: string; options: string[] }> = [];
+    const editorCalls: Array<{ title: string; prefill?: string }> = [];
     const selectQueue = [...(opts?.selects ?? [])];
     const inputQueue = [...(opts?.inputs ?? [])];
     const editorQueue = [...(opts?.editors ?? [])];
@@ -436,13 +467,15 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         setStatus(key: string, text: string | undefined) {
           statuses.push({ key, text });
         },
-        async select() {
+        async select(title: string, options: string[]) {
+          selectCalls.push({ title, options: [...options] });
           return selectQueue.shift();
         },
         async input() {
           return inputQueue.shift();
         },
-        async editor() {
+        async editor(title: string, prefill?: string) {
+          editorCalls.push({ title, prefill });
           return editorQueue.shift();
         },
         async confirm() {
@@ -451,12 +484,91 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       },
     } as unknown as ExtensionCommandContext;
 
-    return { ctx, notifications, widgets, statuses };
+    return {
+      ctx,
+      notifications,
+      widgets,
+      statuses,
+      selectCalls,
+      editorCalls,
+    };
   }
 
-  function makeFakeController(initialSnap = makeSnapshot()) {
+  function makeProposal(overrides?: Partial<ProposedTask>): ProposedTask {
+    return {
+      id: "p1",
+      proposedByTaskId: "t0",
+      proposedByAttempt: 1,
+      title: "Add helper module",
+      description: "Extract shared helper",
+      dependsOn: ["t0"],
+      blocks: ["t2"],
+      ownedPaths: ["src/helper.ts"],
+      acceptanceCriteria: ["Helper tests pass"],
+      rationale: "Avoid duplicated logic across workers",
+      status: "pending",
+      ...overrides,
+    };
+  }
+
+  function makeAmendmentDraft(
+    overrides?: Partial<ContractAmendmentDraft>,
+  ): ContractAmendmentDraft {
+    const amendedContractsMarkdown =
+      "# Contract v2\n\n## Types\nexport type Id = number;\n";
+    return {
+      summary: "Update Id type to number",
+      amendedContractsMarkdown,
+      contractsUnifiedDiff: computeUnifiedDiff(
+        "# Contract v1",
+        amendedContractsMarkdown,
+      ),
+      reconciliationTasks: [
+        {
+          id: "t-rec-1",
+          title: "Migrate callers to numeric Id",
+          description: "Update callers",
+          dependsOn: ["t0"],
+          ownedPaths: ["src/migrate.ts"],
+          acceptanceCriteria: ["Compiles cleanly"],
+        },
+      ],
+      staleTaskDispositions: [
+        {
+          taskId: "t2",
+          action: "whitelist",
+          rationale: "Does not touch Id type",
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function makeFakeController(
+    initialSnap = makeSnapshot(),
+    fakeOpts?: {
+      proposals?: ProposalSpliceDiagnostics[];
+      staleTasks?: TaskNode[];
+      amendmentDraft?: ContractAmendmentDraft;
+      steerError?: Error;
+    },
+  ) {
     let snap = initialSnap;
     const calls: Array<{ method: string; args: unknown[] }> = [];
+    const proposals: ProposalSpliceDiagnostics[] = [
+      ...(fakeOpts?.proposals ?? []),
+    ];
+    let nextAdmittedIdx = 1;
+
+    const recomputePendingCount = () => {
+      const pendingCount = proposals.filter(
+        (d) => d.proposal.status === "pending",
+      ).length;
+      snap = {
+        ...snap,
+        pendingProposalsCount: pendingCount,
+      };
+    };
 
     const ctrl: TroopControllerLike = {
       async rescout(feedback) {
@@ -513,6 +625,114 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       async applyDiagnosis(draft, opts) {
         calls.push({ method: "applyDiagnosis", args: [draft, opts] });
         return [makeTask({ id: "t-fix", title: "Fix" })];
+      },
+      listProposals(status) {
+        calls.push({ method: "listProposals", args: [status] });
+        return status
+          ? proposals.filter((d) => d.proposal.status === status)
+          : [...proposals];
+      },
+      async approveProposal(proposalId, opts) {
+        calls.push({ method: "approveProposal", args: [proposalId, opts] });
+        const diag = proposals.find((d) => d.proposal.id === proposalId);
+        if (!diag) {
+          throw new Error(`Unknown proposal "${proposalId}"`);
+        }
+        const taskId = `p-task-${nextAdmittedIdx++}`;
+        diag.proposal = {
+          ...diag.proposal,
+          status: "approved",
+          admittedTaskId: taskId,
+          dependsOn: opts?.dependsOn ?? diag.proposal.dependsOn,
+          blocks: opts?.blocks ?? diag.proposal.blocks,
+          ownedPaths: opts?.ownedPaths ?? diag.proposal.ownedPaths,
+        };
+        const task = makeTask({
+          id: taskId,
+          title: diag.proposal.title,
+          status: "ready",
+          dependsOn: diag.proposal.dependsOn,
+          ownedPaths: diag.proposal.ownedPaths,
+        });
+        recomputePendingCount();
+        return { proposal: diag.proposal, task };
+      },
+      async rejectProposal(proposalId, reason) {
+        calls.push({ method: "rejectProposal", args: [proposalId, reason] });
+        const diag = proposals.find((d) => d.proposal.id === proposalId);
+        if (!diag) {
+          throw new Error(`Unknown proposal "${proposalId}"`);
+        }
+        diag.proposal = {
+          ...diag.proposal,
+          status: "rejected",
+          rejectionReason: reason ?? "Rejected by operator",
+        };
+        recomputePendingCount();
+        return diag.proposal;
+      },
+      listStaleTasksForAmendment() {
+        calls.push({ method: "listStaleTasksForAmendment", args: [] });
+        if (fakeOpts?.staleTasks) {
+          return [...fakeOpts.staleTasks];
+        }
+        return snap.tasks.filter(
+          (t) =>
+            t.status === "queued_for_merge" ||
+            (t.status === "ready" && t.leaseHeld),
+        );
+      },
+      async draftAmendment(feedback) {
+        calls.push({ method: "draftAmendment", args: [feedback] });
+        const base = fakeOpts?.amendmentDraft ?? makeAmendmentDraft();
+        if (feedback) {
+          return {
+            ...base,
+            summary: `${base.summary} (${feedback})`,
+          };
+        }
+        return base;
+      },
+      async applyAmendment(draft, opts) {
+        calls.push({ method: "applyAmendment", args: [draft, opts] });
+        const stale = ctrl.listStaleTasksForAmendment().map((t) => t.id);
+        const whitelistedTaskIds = [...(opts?.whitelistedTaskIds ?? [])];
+        const wlSet = new Set(whitelistedTaskIds);
+        const resetTaskIds = stale.filter((id) => !wlSet.has(id));
+        const nextVersion = snap.run.contractVersion + 1;
+        snap = {
+          ...snap,
+          run: {
+            ...snap.run,
+            contractVersion: nextVersion,
+            contractSha256: `sha-v${nextVersion}`,
+          },
+          contractsMarkdown: draft.amendedContractsMarkdown,
+          pendingContractBlockersCount: 0,
+        };
+        const addedTasks = draft.reconciliationTasks.map((t) =>
+          makeTask({
+            id: t.id,
+            title: t.title,
+            status: "pending",
+            dependsOn: t.dependsOn,
+            ownedPaths: t.ownedPaths,
+          }),
+        );
+        const result: ApplyAmendmentResult = {
+          run: snap.run,
+          addedTasks,
+          whitelistedTaskIds,
+          resetTaskIds,
+          resolvedBlockersCount: 1,
+        };
+        return result;
+      },
+      async steerTask(taskId, message) {
+        calls.push({ method: "steerTask", args: [taskId, message] });
+        if (fakeOpts?.steerError) {
+          throw fakeOpts.steerError;
+        }
       },
       async diff(taskId) {
         calls.push({ method: "diff", args: [taskId] });
@@ -824,5 +1044,595 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       c3.notifications.some((n) => /Contract validation failed: Task dependency cycle/.test(n.message)),
     );
     assert.equal(retryCtrl.getSnapshot().run.status, "running");
+  });
+
+  it("retries registerRoles on subagents:rpc:v1:ready and unsubscribes on session_shutdown", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const { pi, events, commands, busListeners } = makeFakePi();
+    let regAttempts = 0;
+    let runnerIsAvailable: (() => boolean) | undefined;
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => {
+        regAttempts++;
+        if (regAttempts === 1) {
+          return {
+            ok: false,
+            dispose() {},
+            error: new Error("pi-subagents not loaded yet"),
+          };
+        }
+        return { ok: true, dispose() {} };
+      },
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: (_pi, opts) => {
+        runnerIsAvailable = opts.isAvailable;
+        return new FakeRunnerAdapter();
+      },
+      openActive: async () => null,
+      openLatestRun: async () => null,
+    })(pi);
+
+    assert.equal(busListeners.get(SUBAGENT_RPC_READY_EVENT)?.size, 1);
+
+    const { ctx } = makeFakeCtx();
+    await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+    assert.equal(regAttempts, 1);
+    assert.equal(runnerIsAvailable?.(), false);
+
+    // pi-subagents finishes loading and emits subagents:rpc:v1:ready
+    pi.events.emit(SUBAGENT_RPC_READY_EVENT, { version: 1 });
+    assert.equal(regAttempts, 2);
+    assert.equal(runnerIsAvailable?.(), true);
+
+    // Subsequent ready events are a no-op once roles are registered
+    pi.events.emit(SUBAGENT_RPC_READY_EVENT, { version: 1 });
+    assert.equal(regAttempts, 2);
+
+    // Completions include Phase 2 subcommands
+    const troopCmd = commands.get("troop")!;
+    const propComp = troopCmd.getArgumentCompletions?.("pr") as Array<{ value: string }>;
+    assert.deepEqual(propComp.map((c) => c.value), ["proposals"]);
+    const amendComp = troopCmd.getArgumentCompletions?.("am") as Array<{ value: string }>;
+    assert.deepEqual(amendComp.map((c) => c.value), ["amend"]);
+    const steerComp = troopCmd.getArgumentCompletions?.("st") as Array<{ value: string }>;
+    assert.deepEqual(steerComp.map((c) => c.value).sort(), ["status", "steer"]);
+
+    // session_shutdown unsubscribes ready listener cleanly
+    await events.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
+    assert.equal(busListeners.get(SUBAGENT_RPC_READY_EVENT)?.size ?? 0, 0);
+  });
+
+  it("forwards --proposal-policy and --worker-mode configOverrides on /troop plan and /troop run", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const { pi, commands } = makeFakePi();
+    const capturedConfigs: Array<Partial<RunConfig> | undefined> = [];
+    const { ctrl } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_goal, opts) => {
+        capturedConfigs.push(opts.config);
+        return { controller: ctrl, draft: makeDraft() };
+      },
+    })(pi);
+
+    const troopCmd = commands.get("troop")!;
+    const c1 = makeFakeCtx({ selects: ["Approve & start swarm"] });
+    await troopCmd.handler(
+      'plan --proposal-policy auto_admit --worker-mode rpc_detached "Split service"',
+      c1.ctx,
+    );
+
+    // Make run terminal so /troop run can start a fresh one
+    await ctrl.failRun("reset");
+    const c2 = makeFakeCtx({ hasUI: false });
+    await troopCmd.handler(
+      'run --yes --proposal-policy=human_gate --worker-mode=rpc_detached "Run detached"',
+      c2.ctx,
+    );
+
+    assert.deepEqual(capturedConfigs, [
+      { proposalPolicy: "auto_admit", workerExecutionMode: "rpc_detached" },
+      { proposalPolicy: "human_gate", workerExecutionMode: "rpc_detached" },
+    ]);
+  });
+
+  it("wires /troop proposals direct approve/reject and interactive review (live running and paused)", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const p1 = makeProposal({ id: "p1", title: "Add helper", blocks: ["t2"] });
+    const p2 = makeProposal({ id: "p2", title: "Extra cache", blocks: ["t3"] });
+    const p3 = makeProposal({ id: "p3", title: "Split parser", blocks: ["t4"] });
+    const p4 = makeProposal({ id: "p4", title: "Docs cleanup", blocks: [] });
+
+    const { pi, commands } = makeFakePi();
+    const { ctrl, calls } = makeFakeController(
+      makeSnapshot({
+        run: makeRun({ status: "running" }),
+        pendingProposalsCount: 4,
+      }),
+      {
+        proposals: [
+          { proposal: p1, spliceableBlocks: ["t2"], nonSpliceableBlocks: [] },
+          { proposal: p2, spliceableBlocks: ["t3"], nonSpliceableBlocks: [] },
+          {
+            proposal: p3,
+            spliceableBlocks: [],
+            nonSpliceableBlocks: [{ taskId: "t4", status: "running", leaseHeld: true }],
+          },
+          { proposal: p4, spliceableBlocks: [], nonSpliceableBlocks: [] },
+        ],
+      },
+    );
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => ctrl,
+    })(pi);
+
+    const troopCmd = commands.get("troop")!;
+
+    // 1. Direct approve with --deps, --blocks, --paths overrides
+    const c1 = makeFakeCtx();
+    await troopCmd.handler(
+      "proposals approve p1 --deps t0 --blocks t2 --paths src/helper-v2.ts",
+      c1.ctx,
+    );
+    const approveCall = calls.find((c) => c.method === "approveProposal");
+    assert.deepEqual(approveCall?.args, [
+      "p1",
+      { dependsOn: ["t0"], blocks: ["t2"], ownedPaths: ["src/helper-v2.ts"] },
+    ]);
+    assert.ok(
+      c1.notifications.some((n) =>
+        /Approved proposal p1 -> admitted task p-task-1.*spliced before: t2/.test(
+          n.message,
+        ),
+      ),
+    );
+    assert.ok(c1.widgets.length > 0);
+
+    // 2. Direct reject with reason
+    const c2 = makeFakeCtx();
+    await troopCmd.handler("proposals reject p2 Out of scope", c2.ctx);
+    const rejectCall = calls.find((c) => c.method === "rejectProposal");
+    assert.deepEqual(rejectCall?.args, ["p2", "Out of scope"]);
+    assert.ok(
+      c2.notifications.some((n) =>
+        /Rejected proposal p2: Out of scope/.test(n.message),
+      ),
+    );
+
+    // 3. Interactive /troop proposals while running (live): approve p3 with non-spliceable blocks override, then Done
+    const c3 = makeFakeCtx({
+      selects: ["Approve p3: Split parser", "Done"],
+      inputs: [""],
+    });
+    await troopCmd.handler("proposals", c3.ctx);
+    assert.ok(c3.notifications.some((n) => /Task proposals/.test(n.message)));
+    const p3Approve = calls.find(
+      (c) => c.method === "approveProposal" && c.args[0] === "p3",
+    );
+    assert.deepEqual(p3Approve?.args, ["p3", { blocks: [] }]);
+    assert.ok(
+      c3.notifications.some((n) =>
+        /Approved proposal p3 -> admitted task p-task-2/.test(n.message),
+      ),
+    );
+
+    // 4. Interactive /troop proposals while paused (proposal_review): reject last pending p4 -> prompts /troop resume
+    await ctrl.pause({ reason: "proposal_review" });
+    const c4 = makeFakeCtx({
+      selects: ["Reject p4: Docs cleanup"],
+      inputs: ["Defer to follow-up PR"],
+    });
+    await troopCmd.handler("proposals", c4.ctx);
+    const p4Reject = calls.find(
+      (c) => c.method === "rejectProposal" && c.args[0] === "p4",
+    );
+    assert.deepEqual(p4Reject?.args, ["p4", "Defer to follow-up PR"]);
+    assert.ok(
+      c4.notifications.some((n) =>
+        /All pending proposals resolved\. Run \/troop resume to continue\./.test(
+          n.message,
+        ),
+      ),
+    );
+  });
+
+  it("enforces /troop amend active-worker guard and supports scout draft review (edit, re-draft, whitelist, reset-all, cancel) & --manual flow", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+
+    // 1. Active-worker guard blocks /troop amend and directs user to /troop pause
+    {
+      const { pi, commands } = makeFakePi();
+      const { ctrl, calls } = makeFakeController(
+        makeSnapshot({
+          run: makeRun({ status: "running", contractVersion: 1 }),
+          activeWorkers: 1,
+        }),
+      );
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => ctrl,
+      })(pi);
+
+      const cGuard = makeFakeCtx();
+      await commands.get("troop")!.handler("amend", cGuard.ctx);
+      assert.equal(calls.filter((c) => c.method === "draftAmendment").length, 0);
+      assert.ok(
+        cGuard.notifications.some((n) =>
+          /Cannot amend contracts while workers are active.*\/troop pause/.test(
+            n.message,
+          ),
+        ),
+      );
+    }
+
+    // 2. Scout draft interactive flow: Edit (recomputes unified diff) -> Re-draft -> Approve with scout-recommended whitelist
+    {
+      const { pi, commands } = makeFakePi();
+      const staleTask = makeTask({
+        id: "t2",
+        title: "Worker B",
+        status: "queued_for_merge",
+        leaseHeld: true,
+        activeContractVersion: 1,
+      });
+      const initialDraft = makeAmendmentDraft();
+      const { ctrl, calls } = makeFakeController(
+        makeSnapshot({
+          run: makeRun({
+            status: "paused",
+            pauseReason: "contract_amendment",
+            contractVersion: 1,
+          }),
+          tasks: [
+            makeTask({ id: "t0", status: "integrated" }),
+            staleTask,
+          ],
+          activeWorkers: 0,
+          contractsMarkdown: "# Contract v1\nexport type Id = string;\n",
+          pendingContractBlockersCount: 1,
+        }),
+        { staleTasks: [staleTask], amendmentDraft: initialDraft },
+      );
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => ctrl,
+      })(pi);
+
+      const editedDoc = serializeAmendmentForEditor(initialDraft).replace(
+        "export type Id = number;",
+        "export type Id = bigint;",
+      );
+      const cScout = makeFakeCtx({
+        selects: [
+          "Edit amendment draft",
+          "Re-draft with feedback",
+          "Approve & apply amendment",
+          "Whitelist scout-recommended (t2)",
+        ],
+        editors: [editedDoc],
+        inputs: ["Include migration notes"],
+      });
+
+      await commands.get("troop")!.handler("amend Fix schema drift", cScout.ctx);
+
+      const draftCalls = calls.filter((c) => c.method === "draftAmendment");
+      assert.deepEqual(
+        draftCalls.map((c) => c.args[0]),
+        ["Fix schema drift", "Include migration notes"],
+      );
+      // Verify recomputed unified diff appeared after editing
+      assert.ok(
+        cScout.notifications.some((n) =>
+          /\+export type Id = bigint;/.test(n.message),
+        ),
+      );
+
+      const applyCall = calls.find((c) => c.method === "applyAmendment");
+      assert.ok(applyCall);
+      assert.deepEqual(applyCall.args[1], { whitelistedTaskIds: ["t2"] });
+      assert.ok(
+        cScout.notifications.some((n) =>
+          /Applied contract amendment.*Contract v2/.test(n.message),
+        ),
+      );
+      assert.equal(ctrl.getSnapshot().run.contractVersion, 2);
+    }
+
+    // 3. Fail-safe reset-all default + custom whitelist input + cancel
+    {
+      const { pi, commands } = makeFakePi();
+      const staleTask = makeTask({
+        id: "t2",
+        status: "queued_for_merge",
+        leaseHeld: true,
+        activeContractVersion: 1,
+      });
+      const { ctrl, calls } = makeFakeController(
+        makeSnapshot({
+          run: makeRun({ status: "paused", contractVersion: 1 }),
+          tasks: [staleTask],
+          activeWorkers: 0,
+        }),
+        { staleTasks: [staleTask] },
+      );
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => ctrl,
+      })(pi);
+
+      // Cancel without applying
+      const cCancel = makeFakeCtx({ selects: ["Cancel"] });
+      await commands.get("troop")!.handler("amend", cCancel.ctx);
+      assert.equal(calls.filter((c) => c.method === "applyAmendment").length, 0);
+      assert.ok(
+        cCancel.notifications.some((n) => /cancelled/i.test(n.message)),
+      );
+
+      // Fail-safe reset-all default passes whitelistedTaskIds: []
+      const cResetAll = makeFakeCtx({
+        selects: [
+          "Approve & apply amendment",
+          "Reset all stale tasks (fail-safe default)",
+        ],
+      });
+      await commands.get("troop")!.handler("amend", cResetAll.ctx);
+      const resetApply = calls.find((c) => c.method === "applyAmendment");
+      assert.deepEqual(resetApply?.args[1], { whitelistedTaskIds: [] });
+
+      // Custom whitelist selection
+      const cCustom = makeFakeCtx({
+        selects: [
+          "Approve & apply amendment",
+          "Choose stale tasks to whitelist...",
+        ],
+        inputs: ["t2"],
+      });
+      await commands.get("troop")!.handler("amend", cCustom.ctx);
+      const customApplies = calls.filter((c) => c.method === "applyAmendment");
+      assert.deepEqual(customApplies[1]?.args[1], {
+        whitelistedTaskIds: ["t2"],
+      });
+    }
+
+    // 4. --manual flow: edits contracts.md directly, computes unified diff, empty reconciliationTasks & staleTaskDispositions, no re-draft option
+    {
+      const { pi, commands } = makeFakePi();
+      const { ctrl, calls } = makeFakeController(
+        makeSnapshot({
+          run: makeRun({ status: "paused", contractVersion: 1 }),
+          tasks: [makeTask({ id: "t0", status: "integrated" })],
+          activeWorkers: 0,
+          contractsMarkdown: "# Contract v1\nexport const v = 1;\n",
+        }),
+        { staleTasks: [] },
+      );
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => ctrl,
+      })(pi);
+
+      const cManual = makeFakeCtx({
+        editors: ["# Contract v2\nexport const v = 2;\n"],
+        selects: ["Approve & apply amendment"],
+      });
+      await commands
+        .get("troop")!
+        .handler("amend --manual Bump constant to 2", cManual.ctx);
+
+      assert.equal(calls.filter((c) => c.method === "draftAmendment").length, 0);
+      assert.equal(
+        cManual.editorCalls[0]?.prefill,
+        "# Contract v1\nexport const v = 1;\n",
+      );
+      assert.ok(
+        !cManual.selectCalls[0]?.options.includes("Re-draft with feedback"),
+      );
+
+      const manualApply = calls.find((c) => c.method === "applyAmendment");
+      assert.ok(manualApply);
+      const appliedDraft = manualApply.args[0] as ContractAmendmentDraft;
+      assert.equal(appliedDraft.summary, "Bump constant to 2");
+      assert.deepEqual(appliedDraft.reconciliationTasks, []);
+      assert.deepEqual(appliedDraft.staleTaskDispositions, []);
+      assert.match(appliedDraft.contractsUnifiedDiff ?? "", /\+export const v = 2;/);
+      assert.deepEqual(manualApply.args[1], { whitelistedTaskIds: [] });
+    }
+  });
+
+  it("wires /troop steer for live running workers and reports errors cleanly", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+
+    // 1. Successful steer
+    const { pi: pi1, commands: cmds1 } = makeFakePi();
+    const { ctrl: ctrl1, calls: calls1 } = makeFakeController(
+      makeSnapshot({
+        run: makeRun({
+          status: "running",
+          config: resolveRunConfig({ workerExecutionMode: "rpc_detached" }),
+        }),
+      }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => ctrl1,
+    })(pi1);
+
+    const c1 = makeFakeCtx();
+    await cmds1
+      .get("troop")!
+      .handler("steer t1 Focus on unit tests first", c1.ctx);
+    assert.deepEqual(
+      calls1.find((c) => c.method === "steerTask")?.args,
+      ["t1", "Focus on unit tests first"],
+    );
+    assert.ok(
+      c1.notifications.some((n) =>
+        /Sent live steer message to running task t1/.test(n.message),
+      ),
+    );
+    assert.ok(c1.widgets.length > 0);
+
+    // 2. Error reported cleanly (e.g., delegation mode)
+    const { pi: pi2, commands: cmds2 } = makeFakePi();
+    const { ctrl: ctrl2 } = makeFakeController(makeSnapshot(), {
+      steerError: new Error(
+        'Active runner does not support live steer (start run with workerExecutionMode: "rpc_detached")',
+      ),
+    });
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => ctrl2,
+    })(pi2);
+
+    const c2 = makeFakeCtx();
+    await cmds2.get("troop")!.handler("steer t1 Try again", c2.ctx);
+    assert.ok(
+      c2.notifications.some(
+        (n) => n.type === "error" && /does not support live steer/.test(n.message),
+      ),
+    );
+  });
+
+  it("refreshes widget and notifies on proposal, contract amendment, and alert controller callbacks", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const { pi, events } = makeFakePi();
+    const { ctrl } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "running", contractVersion: 1 }) }),
+    );
+    let onStateChangeCb:
+      | ((snap: TroopStatusSnapshotLike) => void)
+      | undefined;
+    let onAlertCb:
+      | ((message: string, level: "info" | "warning" | "error") => void)
+      | undefined;
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async (opts) => {
+        onStateChangeCb = opts.onStateChange;
+        onAlertCb = opts.onAlert;
+        return ctrl;
+      },
+    })(pi);
+
+    const { ctx, notifications, widgets } = makeFakeCtx();
+    await events.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
+    assert.ok(onStateChangeCb);
+    assert.ok(onAlertCb);
+
+    // 1. proposal_created -> pendingProposalsCount rises 0 -> 1
+    onStateChangeCb(
+      makeSnapshot({
+        run: makeRun({ status: "running", contractVersion: 1 }),
+        pendingProposalsCount: 1,
+      }),
+    );
+    assert.ok(
+      notifications.some(
+        (n) =>
+          n.type === "info" &&
+          /1 pending task proposal.*\/troop proposals/.test(n.message),
+      ),
+    );
+    const lastWidgetAfterCreate = widgets[widgets.length - 1].content as string[];
+    assert.ok(lastWidgetAfterCreate.some((line) => /1 proposal/.test(line)));
+
+    // 2. Quiescence pause for proposal_review notifies once (deduped on repeat)
+    const propPauseSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "proposal_review" }),
+      pendingProposalsCount: 1,
+    });
+    onStateChangeCb(propPauseSnap);
+    onStateChangeCb(propPauseSnap);
+    const propPauseNotifs = notifications.filter((n) =>
+      /paused \(proposal_review\)/.test(n.message),
+    );
+    assert.equal(propPauseNotifs.length, 1);
+
+    // 3. proposal_resolved -> widget updates without proposal badge
+    onStateChangeCb(
+      makeSnapshot({
+        run: makeRun({ status: "running", contractVersion: 1 }),
+        pendingProposalsCount: 0,
+      }),
+    );
+    const widgetAfterResolve = widgets[widgets.length - 1].content as string[];
+    assert.ok(!widgetAfterResolve.some((line) => /proposal/.test(line)));
+
+    // 4. contract_amendment pause + contract_amended version bump -> widget reflects v2
+    onStateChangeCb(
+      makeSnapshot({
+        run: makeRun({
+          status: "paused",
+          pauseReason: "contract_amendment",
+          contractVersion: 1,
+        }),
+        pendingContractBlockersCount: 1,
+      }),
+    );
+    assert.ok(
+      notifications.some(
+        (n) =>
+          n.type === "warning" &&
+          /paused \(contract_amendment\).*\/troop amend/.test(n.message),
+      ),
+    );
+
+    onStateChangeCb(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "user", contractVersion: 2 }),
+        pendingContractBlockersCount: 0,
+      }),
+    );
+    const widgetAfterAmend = widgets[widgets.length - 1].content as string[];
+    assert.ok(widgetAfterAmend.some((line) => /v2/.test(line)));
+
+    // 5. Controller onAlert forwards alerts cleanly
+    onAlertCb("Worker stalled on t1 — use /troop steer t1 <message>", "warning");
+    assert.ok(
+      notifications.some(
+        (n) =>
+          n.type === "warning" && /\/troop steer t1/.test(n.message),
+      ),
+    );
   });
 });
