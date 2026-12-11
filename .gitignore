@@ -1,5 +1,8 @@
 node_modules/
 dist/
+coverage/
 .DS_Store
 .pi/hive/
 *.log
+*.tsbuildinfo
+

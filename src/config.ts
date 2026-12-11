@@ -1,0 +1,158 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { HiveRole, RoleModelOverride, RunConfig } from "./types.ts";
+
+export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
+  ".pi/**",
+  ".git/**",
+  ".github/**",
+  ".githooks/**",
+  ".husky/**",
+  ".gitignore",
+  ".gitmodules",
+  ".gitattributes",
+]);
+
+export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
+  maxConcurrency: 4,
+  maxQueuedForMerge: 4,
+  maxRetriesPerTask: 2,
+  maxInterruptionsPerTask: 3,
+  maxVerifierRetries: 1,
+  scoutToolBudget: Object.freeze({ soft: 25, hard: 40 }),
+  verifierToolBudget: Object.freeze({ soft: 12, hard: 20 }),
+  maxTotalSpawns: 32,
+  stallTimeoutMs: 300_000,
+  perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
+  finalVerifyCommands: Object.freeze([]) as unknown as string[],
+  worktreeNodeModulesMode: "auto",
+  requireFreshVerifier: true,
+  scopePolicy: "strict",
+  protectedPaths: DEFAULT_PROTECTED_PATHS as unknown as string[],
+  onTaskFailure: "continue_independent",
+  workerExecutionMode: "delegation",
+});
+
+export const VALID_ID_REGEX = /^[a-z0-9][a-z0-9_-]*$/;
+
+export function assertValidId(id: string, label = "id"): void {
+  if (typeof id !== "string" || !VALID_ID_REGEX.test(id)) {
+    throw new Error(
+      `Invalid ${label} "${String(id)}": must match ${VALID_ID_REGEX.source}`,
+    );
+  }
+}
+
+export function generateRunId(): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = [
+    now.getUTCFullYear(),
+    pad(now.getUTCMonth() + 1),
+    pad(now.getUTCDate()),
+    "-",
+    pad(now.getUTCHours()),
+    pad(now.getUTCMinutes()),
+    pad(now.getUTCSeconds()),
+  ].join("");
+  const suffix = randomBytes(3).toString("hex");
+  return `${stamp}-${suffix}`;
+}
+
+export function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function cloneRoleModels(
+  roleModels: Partial<Record<HiveRole, RoleModelOverride>> | undefined,
+): Partial<Record<HiveRole, RoleModelOverride>> | undefined {
+  if (!roleModels) return undefined;
+  const result: Partial<Record<HiveRole, RoleModelOverride>> = {};
+  for (const role of ["hive-scout", "hive-worker", "hive-verifier"] as const) {
+    const override = roleModels[role];
+    if (override) {
+      result[role] = { ...override };
+    }
+  }
+  return result;
+}
+
+export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
+  const maxConcurrency =
+    partial?.maxConcurrency ?? DEFAULT_RUN_CONFIG.maxConcurrency;
+  const maxQueuedForMerge = partial?.maxQueuedForMerge ?? maxConcurrency;
+
+  const config: RunConfig = {
+    maxConcurrency,
+    maxQueuedForMerge,
+    maxRetriesPerTask:
+      partial?.maxRetriesPerTask ?? DEFAULT_RUN_CONFIG.maxRetriesPerTask,
+    maxInterruptionsPerTask:
+      partial?.maxInterruptionsPerTask ??
+      DEFAULT_RUN_CONFIG.maxInterruptionsPerTask,
+    maxVerifierRetries:
+      partial?.maxVerifierRetries ?? DEFAULT_RUN_CONFIG.maxVerifierRetries,
+    scoutToolBudget: {
+      soft:
+        partial?.scoutToolBudget?.soft ?? DEFAULT_RUN_CONFIG.scoutToolBudget.soft,
+      hard:
+        partial?.scoutToolBudget?.hard ?? DEFAULT_RUN_CONFIG.scoutToolBudget.hard,
+    },
+    verifierToolBudget: {
+      soft:
+        partial?.verifierToolBudget?.soft ??
+        DEFAULT_RUN_CONFIG.verifierToolBudget.soft,
+      hard:
+        partial?.verifierToolBudget?.hard ??
+        DEFAULT_RUN_CONFIG.verifierToolBudget.hard,
+    },
+    maxTotalSpawns:
+      partial?.maxTotalSpawns ?? DEFAULT_RUN_CONFIG.maxTotalSpawns,
+    stallTimeoutMs:
+      partial?.stallTimeoutMs ?? DEFAULT_RUN_CONFIG.stallTimeoutMs,
+    perMergeVerifyCommands: [
+      ...(partial?.perMergeVerifyCommands ??
+        DEFAULT_RUN_CONFIG.perMergeVerifyCommands),
+    ],
+    finalVerifyCommands: [
+      ...(partial?.finalVerifyCommands ??
+        DEFAULT_RUN_CONFIG.finalVerifyCommands),
+    ],
+    worktreeNodeModulesMode:
+      partial?.worktreeNodeModulesMode ??
+      DEFAULT_RUN_CONFIG.worktreeNodeModulesMode,
+    requireFreshVerifier:
+      partial?.requireFreshVerifier ?? DEFAULT_RUN_CONFIG.requireFreshVerifier,
+    scopePolicy: "strict",
+    protectedPaths: [
+      ...(partial?.protectedPaths ?? DEFAULT_PROTECTED_PATHS),
+    ],
+    onTaskFailure: partial?.onTaskFailure ?? DEFAULT_RUN_CONFIG.onTaskFailure,
+    workerExecutionMode:
+      partial?.workerExecutionMode ?? DEFAULT_RUN_CONFIG.workerExecutionMode,
+  };
+
+  if (partial?.maxBudgetUsd !== undefined) {
+    config.maxBudgetUsd = partial.maxBudgetUsd;
+  }
+  if (partial?.worktreeSetupCommand !== undefined) {
+    config.worktreeSetupCommand = partial.worktreeSetupCommand;
+  }
+  if (partial?.preserveVerifyCachePaths !== undefined) {
+    config.preserveVerifyCachePaths = [...partial.preserveVerifyCachePaths];
+  }
+  if (partial?.proposalPolicy !== undefined) {
+    config.proposalPolicy = partial.proposalPolicy;
+  }
+  if (partial?.maxProposedTasksPerRun !== undefined) {
+    config.maxProposedTasksPerRun = partial.maxProposedTasksPerRun;
+  }
+  if (partial?.maxProposalDepth !== undefined) {
+    config.maxProposalDepth = partial.maxProposalDepth;
+  }
+  const roleModels = cloneRoleModels(partial?.roleModels);
+  if (roleModels !== undefined) {
+    config.roleModels = roleModels;
+  }
+
+  return config;
+}
