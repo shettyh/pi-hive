@@ -2,9 +2,9 @@
 
 Contract-first DAG + blackboard swarm orchestration extension for [Pi](https://pi.dev), focused on large implementation splitting, cross-cutting refactors, and structured verification.
 
-## Status
+## Features
 
-**Phase 1 + Phase 2 implemented** (per [RFC-0001](./rfcs/0001-swarm-architecture.md)):
+Implemented per [RFC-0001](./rfcs/0001-swarm-architecture.md):
 
 - Read-only `troop-scout` in a clean detached worktree at `baseCommit` with interactive `contract_review` (`$EDITOR` editing, re-scout feedback loop, and `swarmRecommendation` single-agent exit)
 - Restricted decidable `ownedPaths` + `protectedPaths` lease scheduler with anti-starvation and merge-eligible backpressure
@@ -102,7 +102,7 @@ Grading exports the target Git commit into a clean temporary directory before ov
 
 ## RFCs
 
-Design proposals follow a SlateDB-style RFC process under [`rfcs/`](./rfcs/):
+Design proposals follow an RFC process under [`rfcs/`](./rfcs/):
 
 - [`rfcs/0000-template.md`](./rfcs/0000-template.md) — RFC template
 - [`rfcs/0001-swarm-architecture.md`](./rfcs/0001-swarm-architecture.md) — Core swarm architecture (Draft)

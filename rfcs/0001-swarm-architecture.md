@@ -881,7 +881,6 @@ Delivery is staged in **two phases** with an **early-dogfood priority** so the c
 - [pi-subagents Extension & Integration API](https://github.com/nicobailon/pi-subagents/blob/main/docs/extension-api.md)
 - [Anthropic: How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)
 - [Why Do Multi-Agent LLM Systems Fail? (MAST Taxonomy)](https://arxiv.org/abs/2503.13657)
-- [SlateDB RFC Process & Template](https://github.com/slatedb/slatedb/blob/main/rfcs/0000-template.md)
 
 ## Updates
 
