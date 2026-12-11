@@ -16,7 +16,10 @@ import type {
   VerifierBlockerCategory,
   VerifierEscalation,
   VerifierVerdict,
+  WorkerRetryContext,
 } from "./types.ts";
+
+export type { WorkerRetryContext };
 
 export type ValidationResult<T> =
   | { ok: true; value: T }
@@ -914,22 +917,6 @@ export function selectRetryFailureContext(
   return interruptedCount > 0
     ? { kind: "interrupted_only", interruptedCount }
     : { kind: "initial" };
-}
-
-export interface WorkerRetryContext {
-  lastFailedAttempt?: TaskAttempt;
-  interruptedCountSinceLastFailure?: number;
-  attemptRef?: string;
-  inScopeRestored?: boolean;
-  violatingPaths?: readonly string[];
-  conflictingPaths?: readonly string[];
-  conflictDiff?: string;
-  failedCommand?: string;
-  exitCode?: number;
-  commandOutput?: string;
-  dirtyPaths?: readonly string[];
-  diffSummary?: string;
-  contractAmendedNote?: string;
 }
 
 export interface WorkerPromptInput {

@@ -143,7 +143,20 @@ interface PinnedRunIntegrity {
 interface PendingDelegationWaiter {
   requestId: string;
   runId?: string;
+  role: HiveRole;
+  taskId?: string;
   resolve: (event: RunnerEvent) => void;
+}
+
+interface ChildWatchdogEntry {
+  requestId: string;
+  role: HiveRole;
+  taskId?: string;
+  runnerRunId?: string;
+  label: string;
+  lastActivityAt: number;
+  stallAlerted: boolean;
+  timer?: NodeJS.Timeout;
 }
 
 interface ActiveWorkerMeta {
@@ -198,7 +211,6 @@ export class HiveController {
   private pinned?: PinnedRunIntegrity;
   private currentDraft?: ScoutDraft;
   private lastDiagnostic?: string;
-  private lastEscalatedTaskId?: string;
 
   private readonly pendingDelegations = new Map<
     string,
@@ -207,7 +219,8 @@ export class HiveController {
   private readonly pendingDelegationByRunId = new Map<string, string>();
   private readonly activeWorkersByRequest = new Map<string, ActiveWorkerMeta>();
   private readonly activeWorkersByRunId = new Map<string, ActiveWorkerMeta>();
-  private readonly retryDetailsByTask = new Map<string, WorkerRetryContext>();
+  private readonly watchdogsByRequest = new Map<string, ChildWatchdogEntry>();
+  private readonly watchdogRequestByRunId = new Map<string, string>();
 
   private mergeLanePromise: Promise<void> | null = null;
   private finalVerifyPromise: Promise<void> | null = null;
@@ -465,6 +478,13 @@ export class HiveController {
         if (activeRunId) {
           this.activeWorkersByRunId.set(activeRunId, meta);
         }
+        this.armStallWatchdog({
+          requestId: meta.requestId,
+          role: "hive-worker",
+          taskId: task.id,
+          runnerRunId: activeRunId,
+          label: `hive ${task.id} #${nextAttempt}`,
+        });
         this.appendAudit({
           type: "recovery_action",
           action: "reattached_running_worker",
@@ -565,6 +585,10 @@ export class HiveController {
           task.activeContractVersion ?? run.contractVersion,
       });
       this.store.commitAttemptBlackboard(task.id, attemptNum);
+      this.store.setTaskRetryContext(task.id, null);
+      if (this.store.getLastEscalatedTaskId() === task.id) {
+        this.store.setLastEscalatedTaskId(null);
+      }
       this.applyRecomputedStates();
     });
 
@@ -1145,7 +1169,7 @@ export class HiveController {
     // 3. Same-contract scope_violation pre-restoration of validated in-scope A/M/D edits.
     const retryState = selectRetryFailureContext(task, run.contractVersion);
     let retryContext: WorkerRetryContext | undefined =
-      this.retryDetailsByTask.get(task.id);
+      this.store.getTaskRetryContext(task.id);
     if (retryState.kind === "failed_attempt") {
       const lastFailed = retryState.attempt;
       if (
@@ -1271,12 +1295,19 @@ export class HiveController {
       contractVersion: run.contractVersion,
     };
     this.activeWorkersByRequest.set(requestId, meta);
+    this.armStallWatchdog({
+      requestId,
+      role: "hive-worker",
+      taskId: task.id,
+      label: spawnReq.label ?? `hive ${task.id} #${attemptNum}`,
+    });
     this.emitStateChange();
 
     try {
       const { runId: runnerRunId } = await this.runner.spawn(spawnReq);
       meta.runnerRunId = runnerRunId;
       this.activeWorkersByRunId.set(runnerRunId, meta);
+      this.attachWatchdogRunId(requestId, runnerRunId);
       // Only update activeRunId if the task is still running (it might have completed synchronously).
       const liveTask = this.store.getTask(task.id);
       if (liveTask && liveTask.status === "running") {
@@ -1291,6 +1322,7 @@ export class HiveController {
         agent: "hive-worker",
       });
     } catch (err) {
+      this.clearStallWatchdog(requestId);
       this.activeWorkersByRequest.delete(requestId);
       this.store.revokeAttemptTokens(task.id, attemptNum);
       const msg = err instanceof Error ? err.message : String(err);
@@ -1316,6 +1348,7 @@ export class HiveController {
           : undefined) ?? this.activeWorkersByRunId.get(event.runId);
       if (!meta) return;
 
+      this.clearStallWatchdog(meta.requestId);
       this.activeWorkersByRequest.delete(meta.requestId);
       if (meta.runnerRunId) {
         this.activeWorkersByRunId.delete(meta.runnerRunId);
@@ -1387,6 +1420,7 @@ export class HiveController {
             endedAt: now,
           });
           this.store.discardAttemptBlackboard(task.id, meta.attempt, true);
+          this.store.setTaskRetryContext(task.id, null);
           this.store.updateTask(task.id, {
             status: "ready",
             leaseHeld: !zeroUnmerged,
@@ -1585,6 +1619,7 @@ export class HiveController {
         endedAt: now,
       });
       this.store.discardAttemptBlackboard(task.id, meta.attempt, false);
+      this.store.setTaskRetryContext(task.id, opts?.retryContext ?? null);
     });
 
     this.appendAudit({
@@ -1600,10 +1635,6 @@ export class HiveController {
     const refreshed = this.store.getTask(task.id)!;
     const failedAttempts = countFailedAttempts(refreshed);
     const willRetry = failedAttempts <= run.config.maxRetriesPerTask;
-
-    if (opts?.retryContext) {
-      this.retryDetailsByTask.set(task.id, opts.retryContext);
-    }
 
     const rollbackTarget = opts?.rollbackTargetSha ?? defaultRollbackSha;
     if (willRetry) {
@@ -1743,6 +1774,7 @@ export class HiveController {
             endedAt: now,
           });
           this.store.discardAttemptBlackboard(task.id, attemptNum, false);
+          this.store.setTaskRetryContext(task.id, null);
           this.store.updateTask(task.id, {
             status: "ready",
             leaseHeld: false,
@@ -2100,7 +2132,7 @@ export class HiveController {
             reason: reviewOutcome.diagnostic,
           });
           if (reviewOutcome.pauseReason === "verifier_escalation") {
-            this.lastEscalatedTaskId = task.id;
+            this.store.setLastEscalatedTaskId(task.id);
           }
           if (reviewOutcome.diagnostic) {
             this.setLastDiagnostic(reviewOutcome.diagnostic);
@@ -2222,6 +2254,10 @@ export class HiveController {
           task.id,
           attemptNum,
         );
+        this.store.setTaskRetryContext(task.id, null);
+        if (this.store.getLastEscalatedTaskId() === task.id) {
+          this.store.setLastEscalatedTaskId(null);
+        }
         const trs = this.applyRecomputedStates();
         return { committedCount, trs };
       });
@@ -2229,7 +2265,6 @@ export class HiveController {
       if (this.pinned) {
         this.pinned.expectedIntegrationSha = candidateCommitSha;
       }
-      this.retryDetailsByTask.delete(task.id);
 
       this.appendAudit({
         type: "integration_advanced",
@@ -2802,6 +2837,12 @@ export class HiveController {
           const nextAttemptNum = this.nextAttemptNumber(task);
           this.store.discardAttemptBlackboard(task.id, nextAttemptNum, false);
         }
+        if (staleContract) {
+          this.store.setTaskRetryContext(task.id, null);
+        }
+        if (this.store.getLastEscalatedTaskId() === task.id) {
+          this.store.setLastEscalatedTaskId(null);
+        }
         const nextTask = this.store.updateTask(task.id, {
           status: "ready",
           retryResetAttempt: latestAttemptNum,
@@ -2852,6 +2893,10 @@ export class HiveController {
 
       const updated = this.store.transaction(() => {
         this.store.discardAttemptBlackboard(task.id, nextAttemptNum, false);
+        this.store.setTaskRetryContext(task.id, null);
+        if (this.store.getLastEscalatedTaskId() === task.id) {
+          this.store.setLastEscalatedTaskId(null);
+        }
         const nextTask = this.store.updateTask(task.id, {
           status: "skipped",
           leaseHeld: false,
@@ -3032,13 +3077,14 @@ export class HiveController {
         .filter(Boolean);
 
       let effectiveBeforeTaskId = opts?.beforeTaskId;
+      const persistedEscalatedTaskId = this.store.getLastEscalatedTaskId();
       if (!effectiveBeforeTaskId && run.pauseReason === "verifier_escalation") {
         const existingMap = new Map(existingTasks.map((t) => [t.id, t]));
         if (
-          this.lastEscalatedTaskId &&
-          existingMap.get(this.lastEscalatedTaskId)?.status === "queued_for_merge"
+          persistedEscalatedTaskId &&
+          existingMap.get(persistedEscalatedTaskId)?.status === "queued_for_merge"
         ) {
-          effectiveBeforeTaskId = this.lastEscalatedTaskId;
+          effectiveBeforeTaskId = persistedEscalatedTaskId;
         } else {
           effectiveBeforeTaskId = existingTasks.find((t) =>
             isMergeEligible(t, existingMap),
@@ -3081,8 +3127,11 @@ export class HiveController {
         return createdIds.map((id) => this.store.getTask(id)!);
       });
 
-      if (effectiveBeforeTaskId && effectiveBeforeTaskId === this.lastEscalatedTaskId) {
-        this.lastEscalatedTaskId = undefined;
+      if (
+        effectiveBeforeTaskId &&
+        effectiveBeforeTaskId === persistedEscalatedTaskId
+      ) {
+        this.store.setLastEscalatedTaskId(null);
       }
 
       for (const task of inserted) {
@@ -3175,6 +3224,7 @@ export class HiveController {
         return run;
       }
       this.verifyAbortController.abort();
+      this.clearAllStallWatchdogs();
       unregisterRunBridge(this.runId);
       const updated = this.store.updateRun({
         status: "failed",
@@ -3201,6 +3251,7 @@ export class HiveController {
         return run;
       }
       this.verifyAbortController.abort();
+      this.clearAllStallWatchdogs();
       unregisterRunBridge(this.runId);
       const updated = this.store.updateRun({
         status: "aborted",
@@ -3264,6 +3315,7 @@ export class HiveController {
     if (this.closed) return;
     this.closed = true;
     this.verifyAbortController.abort();
+    this.clearAllStallWatchdogs();
     this.unsubscribeRunner?.();
     this.unsubscribeRunner = undefined;
     unregisterRunBridge(this.runId);
@@ -3393,6 +3445,7 @@ export class HiveController {
             "Invalid or inactive worker token for hive_blackboard_read",
           );
         }
+        this.touchWorkerWatchdogByTask(validated.taskId);
         const run = this.requireRun();
         const entries = this.store.readBlackboard({
           sinceId: params.sinceId,
@@ -3413,6 +3466,7 @@ export class HiveController {
             "Invalid or inactive worker token for hive_blackboard_post",
           );
         }
+        this.touchWorkerWatchdogByTask(validated.taskId);
         const entry: BlackboardEntry = this.store.postBlackboardEntry({
           taskId: validated.taskId,
           attempt: validated.attempt,
@@ -3450,7 +3504,10 @@ export class HiveController {
         event.type === "completed" ||
         event.type === "failed" ||
         event.type === "stopped";
-      if (!isTerminal) return;
+      if (!isTerminal) {
+        this.touchStallWatchdog(event.requestId, event.runId);
+        return;
+      }
 
       // 1. Check one-shot delegation waiters (scout / verifier) first.
       const waiterReqId =
@@ -3458,6 +3515,7 @@ export class HiveController {
           ? event.requestId
           : undefined) ?? this.pendingDelegationByRunId.get(event.runId);
       if (waiterReqId) {
+        this.clearStallWatchdog(waiterReqId, event.runId);
         const waiter = this.pendingDelegations.get(waiterReqId);
         if (waiter) {
           this.pendingDelegations.delete(waiterReqId);
@@ -3469,6 +3527,9 @@ export class HiveController {
         }
         return;
       }
+
+      // Clear watchdog immediately on worker terminal event before lock queue.
+      this.clearStallWatchdog(event.requestId, event.runId);
 
       // 2. Otherwise handle worker terminal event inside serialized lock.
       void this.handleWorkerTerminalEvent(event).catch((err) => {
@@ -3496,20 +3557,32 @@ export class HiveController {
       };
     });
 
+    const taskIdFromNode =
+      req.agent === "hive-verifier" ? req.nodeId.split(":")[0] : undefined;
     const waiter: PendingDelegationWaiter = {
       requestId: req.requestId,
+      role: req.agent,
+      taskId: taskIdFromNode,
       resolve: resolveWaiter,
     };
     this.pendingDelegations.set(req.requestId, waiter);
+    this.armStallWatchdog({
+      requestId: req.requestId,
+      role: req.agent,
+      taskId: taskIdFromNode,
+      label: req.label ?? `${req.agent}:${req.nodeId}`,
+    });
 
     try {
       const { runId } = await this.runner.spawn(req);
       waiter.runId = runId;
       if (!settled) {
         this.pendingDelegationByRunId.set(runId, req.requestId);
+        this.attachWatchdogRunId(req.requestId, runId);
       }
       return await waitPromise;
     } catch (err) {
+      this.clearStallWatchdog(req.requestId);
       this.pendingDelegations.delete(req.requestId);
       if (waiter.runId) {
         this.pendingDelegationByRunId.delete(waiter.runId);
@@ -3522,6 +3595,149 @@ export class HiveController {
         error: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  private resolveStallTimeoutMs(): number {
+    if (this.closed) return 0;
+    try {
+      const ms = this.store.getRun()?.config.stallTimeoutMs ?? 0;
+      return Number.isFinite(ms) && ms > 0 ? ms : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private armStallWatchdog(entry: {
+    requestId: string;
+    role: HiveRole;
+    taskId?: string;
+    runnerRunId?: string;
+    label: string;
+  }): void {
+    this.clearStallWatchdog(entry.requestId);
+    if (this.closed) return;
+
+    const record: ChildWatchdogEntry = {
+      requestId: entry.requestId,
+      role: entry.role,
+      taskId: entry.taskId,
+      runnerRunId: entry.runnerRunId,
+      label: entry.label,
+      lastActivityAt: Date.now(),
+      stallAlerted: false,
+    };
+    this.watchdogsByRequest.set(entry.requestId, record);
+    if (entry.runnerRunId) {
+      this.watchdogRequestByRunId.set(entry.runnerRunId, entry.requestId);
+    }
+    this.scheduleStallTimer(record);
+  }
+
+  private scheduleStallTimer(record: ChildWatchdogEntry): void {
+    if (record.timer) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    const timeoutMs = this.resolveStallTimeoutMs();
+    if (this.closed || timeoutMs <= 0) return;
+
+    const timer = setTimeout(() => {
+      this.handleChildStall(record.requestId);
+    }, timeoutMs);
+    timer.unref();
+    record.timer = timer;
+  }
+
+  private attachWatchdogRunId(requestId: string, runnerRunId: string): void {
+    const record = this.watchdogsByRequest.get(requestId);
+    if (!record) return;
+    record.runnerRunId = runnerRunId;
+    this.watchdogRequestByRunId.set(runnerRunId, requestId);
+  }
+
+  private resolveWatchdogRequestId(
+    requestId?: string,
+    runnerRunId?: string,
+  ): string | undefined {
+    if (requestId && this.watchdogsByRequest.has(requestId)) {
+      return requestId;
+    }
+    if (runnerRunId) {
+      return this.watchdogRequestByRunId.get(runnerRunId);
+    }
+    return undefined;
+  }
+
+  private touchStallWatchdog(requestId?: string, runnerRunId?: string): void {
+    if (this.closed) return;
+    const reqId = this.resolveWatchdogRequestId(requestId, runnerRunId);
+    if (!reqId) return;
+    const record = this.watchdogsByRequest.get(reqId);
+    if (!record) return;
+    record.lastActivityAt = Date.now();
+    record.stallAlerted = false;
+    this.scheduleStallTimer(record);
+  }
+
+  private touchWorkerWatchdogByTask(taskId: string): void {
+    for (const record of this.watchdogsByRequest.values()) {
+      if (record.role === "hive-worker" && record.taskId === taskId) {
+        this.touchStallWatchdog(record.requestId);
+      }
+    }
+  }
+
+  private clearStallWatchdog(requestId?: string, runnerRunId?: string): void {
+    const reqId = this.resolveWatchdogRequestId(requestId, runnerRunId);
+    if (!reqId) return;
+    const record = this.watchdogsByRequest.get(reqId);
+    if (!record) return;
+    if (record.timer) {
+      clearTimeout(record.timer);
+      record.timer = undefined;
+    }
+    if (record.runnerRunId) {
+      this.watchdogRequestByRunId.delete(record.runnerRunId);
+    }
+    this.watchdogsByRequest.delete(reqId);
+  }
+
+  private clearAllStallWatchdogs(): void {
+    for (const record of this.watchdogsByRequest.values()) {
+      if (record.timer) {
+        clearTimeout(record.timer);
+        record.timer = undefined;
+      }
+    }
+    this.watchdogsByRequest.clear();
+    this.watchdogRequestByRunId.clear();
+  }
+
+  private handleChildStall(requestId: string): void {
+    if (this.closed) return;
+    const record = this.watchdogsByRequest.get(requestId);
+    if (!record || record.stallAlerted) return;
+
+    record.stallAlerted = true;
+    record.timer = undefined;
+    const idleMs = Math.max(0, Date.now() - record.lastActivityAt);
+    const idleSec = Math.max(1, Math.round(idleMs / 1000));
+    const targetDesc = record.taskId
+      ? `${record.label} (${record.role}, task "${record.taskId}")`
+      : `${record.label} (${record.role})`;
+
+    this.appendAudit({
+      type: "stall_detected",
+      role: record.role,
+      taskId: record.taskId,
+      requestId: record.requestId,
+      runnerRunId: record.runnerRunId,
+      idleMs,
+    });
+    this.onAlert?.(
+      `Stall detected: ${targetDesc} has produced no progress for ${idleSec}s. Use /hive pause --stop-active to cancel and retry, or /hive abort.`,
+      "warning",
+    );
   }
 
   private async stopAllActiveRunners(): Promise<void> {

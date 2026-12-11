@@ -144,6 +144,22 @@ export interface VerifierVerdict {
   nonBlockingNotes: string[];
 }
 
+export interface WorkerRetryContext {
+  lastFailedAttempt?: TaskAttempt;
+  interruptedCountSinceLastFailure?: number;
+  attemptRef?: string;
+  inScopeRestored?: boolean;
+  violatingPaths?: readonly string[];
+  conflictingPaths?: readonly string[];
+  conflictDiff?: string;
+  failedCommand?: string;
+  exitCode?: number;
+  commandOutput?: string;
+  dirtyPaths?: readonly string[];
+  diffSummary?: string;
+  contractAmendedNote?: string;
+}
+
 export interface TaskAttempt {
   attempt: number;
   runId?: string;
@@ -426,6 +442,14 @@ export type HiveEvent =
       action: string;
       taskId?: string;
       details?: string;
+    })
+  | (HiveEventBase & {
+      type: "stall_detected";
+      role: HiveRole;
+      taskId?: string;
+      requestId: string;
+      runnerRunId?: string;
+      idleMs: number;
     })
   | (HiveEventBase & {
       type: "error";

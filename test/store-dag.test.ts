@@ -579,6 +579,55 @@ describe("HiveStore SQLite WAL persistence & transactions", () => {
       store.close();
     }
   });
+
+  it("persists task retry context and lastEscalatedTaskId in SQLite across reopens", () => {
+    const repo = makeTempRepo();
+    const store = new HiveStore(repo, "run-persist-meta");
+    try {
+      store.createRun({ goal: "persist meta", baseCommit: "abc123" });
+      store.insertTasks([
+        {
+          id: "t1",
+          title: "Task 1",
+          description: "Do 1",
+          dependsOn: [],
+          ownedPaths: ["src/1.ts"],
+          acceptanceCriteria: ["ok"],
+        },
+      ]);
+
+      assert.equal(store.getTaskRetryContext("t1"), undefined);
+      assert.equal(store.getLastEscalatedTaskId(), undefined);
+
+      store.setTaskRetryContext("t1", {
+        failedCommand: "npm test",
+        exitCode: 1,
+        commandOutput: "AssertionError: expected 2 to equal 1",
+        dirtyPaths: ["tmp/out.log"],
+      });
+      store.setLastEscalatedTaskId("t1");
+    } finally {
+      store.close();
+    }
+
+    const reopened = new HiveStore(repo, "run-persist-meta");
+    try {
+      assert.deepEqual(reopened.getTaskRetryContext("t1"), {
+        failedCommand: "npm test",
+        exitCode: 1,
+        commandOutput: "AssertionError: expected 2 to equal 1",
+        dirtyPaths: ["tmp/out.log"],
+      });
+      assert.equal(reopened.getLastEscalatedTaskId(), "t1");
+
+      reopened.setTaskRetryContext("t1", null);
+      reopened.setLastEscalatedTaskId(null);
+      assert.equal(reopened.getTaskRetryContext("t1"), undefined);
+      assert.equal(reopened.getLastEscalatedTaskId(), undefined);
+    } finally {
+      reopened.close();
+    }
+  });
 });
 
 describe("DAG validation, state recomputation, and attempt accounting", () => {

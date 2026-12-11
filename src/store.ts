@@ -35,6 +35,7 @@ import type {
   TaskNode,
   TaskStatus,
   VerifierVerdict,
+  WorkerRetryContext,
 } from "./types.ts";
 
 export const MAX_BLACKBOARD_SUMMARY_LENGTH = 2048;
@@ -58,6 +59,7 @@ CREATE TABLE IF NOT EXISTS runs (
   contract_sha256 TEXT NOT NULL,
   status TEXT NOT NULL,
   pause_reason TEXT,
+  last_escalated_task_id TEXT,
   config_json TEXT NOT NULL,
   budget_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -87,7 +89,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   attempt_base_sha TEXT,
   worktree_path TEXT,
   worktree_branch TEXT,
-  candidate_commit_sha TEXT
+  candidate_commit_sha TEXT,
+  retry_context_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -519,6 +522,20 @@ export class HiveStore {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
+    this.ensureAdditiveColumns();
+  }
+
+  private ensureAdditiveColumns(): void {
+    const ensureColumn = (table: string, column: string, definition: string) => {
+      const cols = this.db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all() as unknown as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+    ensureColumn("runs", "last_escalated_task_id", "TEXT");
+    ensureColumn("tasks", "retry_context_json", "TEXT");
   }
 
   transaction<T>(fn: () => T): T {
@@ -1050,6 +1067,50 @@ export class HiveStore {
 
       return attempt;
     });
+  }
+
+  setTaskRetryContext(
+    taskId: string,
+    context: WorkerRetryContext | null,
+  ): void {
+    this.transaction(() => {
+      const sanitized = context ? { ...context } : null;
+      if (sanitized) {
+        // Authoritative attempt history lives in the attempts table; avoid duplicating it.
+        delete sanitized.lastFailedAttempt;
+      }
+      const res = this.db
+        .prepare("UPDATE tasks SET retry_context_json = ? WHERE id = ?")
+        .run(sanitized ? JSON.stringify(sanitized) : null, taskId);
+      if (Number(res.changes) === 0) {
+        throw new Error(`Task "${taskId}" does not exist`);
+      }
+    });
+  }
+
+  getTaskRetryContext(taskId: string): WorkerRetryContext | undefined {
+    const row = this.db
+      .prepare("SELECT retry_context_json FROM tasks WHERE id = ?")
+      .get(taskId) as { retry_context_json: string | null } | undefined;
+    if (!row || row.retry_context_json === null) {
+      return undefined;
+    }
+    return JSON.parse(row.retry_context_json) as WorkerRetryContext;
+  }
+
+  setLastEscalatedTaskId(taskId: string | null): void {
+    this.transaction(() => {
+      this.db
+        .prepare("UPDATE runs SET last_escalated_task_id = ? WHERE id = ?")
+        .run(taskId, this.runId);
+    });
+  }
+
+  getLastEscalatedTaskId(): string | undefined {
+    const row = this.db
+      .prepare("SELECT last_escalated_task_id FROM runs WHERE id = ?")
+      .get(this.runId) as { last_escalated_task_id: string | null } | undefined;
+    return row?.last_escalated_task_id ?? undefined;
   }
 
   postBlackboardEntry(input: PostBlackboardInput): BlackboardEntry {

@@ -1,15 +1,68 @@
 # pi-hive
 
-Swarm orchestration extension for [Pi](https://pi.dev) focused on large implementation splitting, refactors, and verification.
+Contract-first DAG + blackboard swarm orchestration extension for [Pi](https://pi.dev), focused on large implementation splitting, cross-cutting refactors, and structured verification.
+
+## Status
+
+**Phase 1 MVP implemented** (per [RFC-0001](./rfcs/0001-swarm-architecture.md)):
+
+- Read-only `hive-scout` in a clean detached worktree at `baseCommit` with interactive `contract_review` (`$EDITOR` editing, re-scout feedback loop, and `swarmRecommendation` single-agent exit)
+- Restricted decidable `ownedPaths` + `protectedPaths` lease scheduler with anti-starvation and merge-eligible backpressure
+- Single-writer `node:sqlite` WAL state store (`<repoRoot>/.pi/hive/<runId>/state.sqlite`), `contracts.md` SHA-256 pinning, and `events.jsonl` audit log
+- Controller-mediated worker blackboard (`hive_blackboard_read` / `hive_blackboard_post`) with `provisional` -> `committed` / `discarded` lifecycle
+- Serialized Step 0–5 merge & verification queue (`git merge --squash`, strict scope check + in-scope retry pre-restoration, split per-merge/final checks, fresh-context `hive-verifier` with structured escalations, `git update-ref` CAS)
+- Crash & `/reload` reconciliation (including split-brain post-CAS recovery), stall detection (`stallTimeoutMs`), budget/spawn ceilings, and `/hive diagnose` remediation drafting
+
+*Phase 2 planned:* worker task proposals (`hive_propose_task` / `/hive proposals`), mid-run contract amendments (`/hive amend`), and opt-in detached RPC workers (`workerExecutionMode: "rpc_detached"`).
 
 ## Architecture Direction
 
 **Contract-First DAG + Lightweight Blackboard + Serialized Verify/Merge Queue**
 
 1. **Contract Freeze** — Scout the repository in a clean detached worktree and lock down shared interfaces, conventions, file ownership, and verification commands before parallel execution.
-2. **DAG + Controller-Mediated Blackboard** — Dispatch ready non-overlapping tasks to `pi-hive`-managed worktree workers while sharing runtime discoveries and follow-up proposals through a single-writer SQLite WAL blackboard.
+2. **DAG + Controller-Mediated Blackboard** — Dispatch ready non-overlapping tasks to `pi-hive`-managed worktree workers while sharing runtime discoveries through a single-writer SQLite WAL blackboard.
 3. **Serialized Verify & Merge Gate** — Squash-merge completed worktree diffs sequentially inside a clean verification worktree onto an unchecked-out integration branch (`git update-ref` CAS), run split deterministic checks (per-merge + full final verification), and run a fresh-context adversarial verifier before accepting or bouncing back.
-4. **Runner Adapter** — Integrates with `pi-subagents` (zero-wake `delegation` default, opt-in detached RPC, FleetView `external-runs`, run-scoped cost accounting) behind a thin Git-agnostic runner interface so other backends can be plugged in later.
+4. **Runner Adapter** — Integrates with `pi-subagents` (zero-wake `delegation` default, FleetView `external-runs`, run-scoped cost accounting) behind a thin Git-agnostic runner interface so other backends can be plugged in later.
+
+## Prerequisites
+
+- **Node.js** `>= 24.0.0` (uses built-in `node:sqlite` and native TypeScript execution)
+- **Pi** (`@earendil-works/pi-coding-agent >= 1.9.0`)
+- **`pi-subagents`** `>= 0.90.0` loaded in your Pi session
+
+## Try locally
+
+```bash
+pi -e .
+```
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `/hive plan <goal> [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]` | Scout repo, review/edit contracts, and start swarm on approval |
+| `/hive run <goal> [--yes] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier]` | Scout, freeze contracts, and run swarm to completion |
+| `/hive status` | Show current run status, task DAG states, and budget usage |
+| `/hive diff [taskId]` | Inspect diff for the integration branch or a specific task |
+| `/hive apply [ff\|merge\|cherry-pick\|branch] [branchName]` | Land a completed run's integration branch (refuses dirty tree except `branch`) |
+| `/hive pause [--stop-active]` | Pause dispatching (drains active workers unless `--stop-active`) |
+| `/hive resume [--max-budget <usd>] [--max-spawns <n>]` | Resume a paused run (optionally raising budget/spawn caps) |
+| `/hive retry <taskId>` | Reset retry budget and re-queue a failed or paused task |
+| `/hive skip <taskId> [--unblock-dependents]` | Skip a task (blocks dependents unless `--unblock-dependents`) |
+| `/hive add-task [--before <taskId>] --title "<t>" --paths "<p1,p2>" [--deps "<d1,d2>"] [--criteria "<c1;c2>"] [--description "<d>"]` | Inject a task into the active run's DAG |
+| `/hive diagnose` | Run read-only scout diagnosis on `final_verify_failed` or `verifier_escalation` |
+| `/hive fail [reason]` | Mark a paused run as failed |
+| `/hive abort` | Abort the active swarm run |
+| `/hive clean [--delete-branches]` | Clean up worktrees and temporary refs for a terminal run |
+| `/hive help` | Show `/hive` command help |
+
+## Development
+
+```bash
+npm install
+npm run typecheck
+npm test
+```
 
 ## RFCs
 
@@ -17,9 +70,3 @@ Design proposals follow a SlateDB-style RFC process under [`rfcs/`](./rfcs/):
 
 - [`rfcs/0000-template.md`](./rfcs/0000-template.md) — RFC template
 - [`rfcs/0001-swarm-architecture.md`](./rfcs/0001-swarm-architecture.md) — Core swarm architecture (Draft)
-
-## Try locally
-
-```bash
-pi -e .
-```

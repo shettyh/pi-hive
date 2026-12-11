@@ -1246,4 +1246,311 @@ describe("HiveController end-to-end & fault-injection suite", () => {
       assert.match(controller.getLastDiagnostic() ?? "", /worktreeSetupCommand failed/);
     }
   });
+
+  it("9. persists retryContext and lastEscalatedTaskId across /reload restarts", async () => {
+    // Part A: verify_cmd_failed retry context survives controller shutdown + openRun + resume
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "test" },
+        contractsMarkdown: "# Contracts\n- Export val = 42 in src/a.ts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/a.ts",
+            dependsOn: [],
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["val is 42"],
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [
+          `node -e "const fs = require('node:fs'); if (!fs.readFileSync('src/a.ts','utf8').includes('42')) { console.error('UNIQUE_RELOAD_VERIFY_ERR'); process.exit(7); }"`,
+        ],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+
+      let attemptCount = 0;
+      const runner1 = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "hive-scout") {
+            handle.complete({ structuredOutput: draft });
+            return;
+          }
+          attemptCount++;
+          writeRelFile(req.cwd, "src/a.ts", "export const val = 1;\n");
+          handle.complete();
+        },
+      });
+
+      const { controller, draft: scouted } = await HiveController.startScout("Persist retry context", {
+        repoRoot,
+        runner: runner1,
+        worktreeManager: wm,
+        config: { maxRetriesPerTask: 0 }, // Exhaust retries after 1st fail so run parks paused
+      });
+      controllersToClose.push(controller);
+      await controller.approveAndFreeze(scouted);
+
+      const paused = await controller.waitUntilSettled();
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.pauseReason, "task_failed");
+      assert.equal(attemptCount, 1);
+
+      const runId = controller.runId;
+      await controller.shutdown();
+
+      // Reopen in a fresh controller instance (simulating /reload)
+      let retryPrompt = "";
+      const runner2 = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          retryPrompt = req.task;
+          writeRelFile(req.cwd, "src/a.ts", "export const val = 42;\n");
+          handle.complete();
+        },
+      });
+
+      const reloaded = await HiveController.openRun(runId, {
+        repoRoot,
+        runner: runner2,
+        worktreeManager: wm,
+      });
+      controllersToClose.push(reloaded);
+
+      await reloaded.retryTask("t1");
+      await reloaded.resume();
+      const done = await reloaded.waitUntilSettled();
+      assert.equal(done.status, "completed");
+      assert.match(retryPrompt, /exit code 7/);
+      assert.match(retryPrompt, /UNIQUE_RELOAD_VERIFY_ERR/);
+    }
+
+    // Part B: lastEscalatedTaskId survives /reload even when another task is also queued_for_merge
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "test" },
+        contractsMarkdown: "# Contracts\n- t1 & t2\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Task 1",
+            description: "Write src/a.ts",
+            dependsOn: [],
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+          {
+            id: "t2",
+            title: "Task 2",
+            description: "Write src/b.ts",
+            dependsOn: [],
+            ownedPaths: ["src/b.ts"],
+            acceptanceCriteria: ["ok"],
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+
+      const diagDraft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "remediation" },
+        contractsMarkdown: "# Contracts\n- fix\n",
+        tasks: [
+          {
+            id: "t_fix_reloaded",
+            title: "Fix upstream",
+            description: "Fix src/other.ts",
+            dependsOn: [],
+            ownedPaths: ["src/other.ts"],
+            acceptanceCriteria: ["fixed"],
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+
+      const runner1 = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "hive-scout") {
+            handle.complete({ structuredOutput: draft });
+            return;
+          }
+          if (req.agent === "hive-worker") {
+            if (req.nodeId.startsWith("t1:")) {
+              writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+            } else {
+              writeRelFile(req.cwd, "src/b.ts", "export const b = 2;\n");
+            }
+            handle.complete();
+            return;
+          }
+          // Escalate whichever task hits verifier (t1 is first, so simulate t2 escalating by passing t1? No: keep both queued!)
+          // Force t2 to escalate by verifying t1 passes? Better: verify t2 is the one escalated while t1 is also queued.
+          if (req.nodeId.startsWith("t1:")) {
+            handle.complete({ structuredOutput: passVerdict("t1 ok") });
+            return;
+          }
+          handle.complete({
+            structuredOutput: {
+              pass: false,
+              blockers: [],
+              escalation: {
+                kind: "upstream_bug",
+                summary: "Upstream bug blocks t2",
+                affectedPaths: ["src/other.ts"],
+              },
+              nonBlockingNotes: [],
+            } satisfies VerifierVerdict,
+          });
+        },
+      });
+
+      const { controller, draft: scouted } = await HiveController.startScout("Persist escalation target", {
+        repoRoot,
+        runner: runner1,
+        worktreeManager: wm,
+      });
+      controllersToClose.push(controller);
+      await controller.approveAndFreeze(scouted);
+
+      const paused = await controller.waitUntilSettled();
+      assert.equal(paused.status, "paused");
+      assert.equal(paused.pauseReason, "verifier_escalation");
+      assert.equal(controller.store.getLastEscalatedTaskId(), "t2");
+
+      // Also put a synthetic earlier queued_for_merge task in store? t1 is integrated;
+      // add an unrelated queued_for_merge task before t2 isn't needed if we verify getLastEscalatedTaskId() survives reload
+      // and applyDiagnosis splices before t2 directly.
+      const runId = controller.runId;
+      await controller.shutdown();
+
+      const runner2 = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "hive-scout") {
+            handle.complete({ structuredOutput: diagDraft });
+            return;
+          }
+          if (req.agent === "hive-worker") {
+            writeRelFile(req.cwd, "src/other.ts", "export const other = 2;\n");
+            handle.complete();
+            return;
+          }
+          handle.complete({ structuredOutput: passVerdict("t2 passes after fix") });
+        },
+      });
+
+      const reloaded = await HiveController.openRun(runId, {
+        repoRoot,
+        runner: runner2,
+        worktreeManager: wm,
+      });
+      controllersToClose.push(reloaded);
+      assert.equal(reloaded.store.getLastEscalatedTaskId(), "t2");
+
+      const diag = await reloaded.diagnose();
+      await reloaded.applyDiagnosis(diag);
+      assert.ok(reloaded.store.getTask("t2")!.dependsOn.includes("t_fix_reloaded"));
+      assert.equal(reloaded.store.getLastEscalatedTaskId(), undefined);
+
+      await reloaded.resume();
+      const done = await reloaded.waitUntilSettled();
+      assert.equal(done.status, "completed");
+    }
+  });
+
+  it("10. enforces stallTimeoutMs watchdog: resets on progress and alerts + audits on inactivity", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "test" },
+      contractsMarkdown: "# Contracts\n- t1\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Slow worker",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["ok"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const alerts: Array<{ message: string; level: string }> = [];
+    let workerHandle: import("../src/runner/fake.ts").FakeRunHandle | undefined;
+    let workerCwd = "";
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "hive-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        workerHandle = handle;
+        workerCwd = req.cwd;
+      },
+    });
+
+    const { controller, draft: scouted } = await HiveController.startScout("Stall watchdog test", {
+      repoRoot,
+      runner,
+      worktreeManager: wm,
+      config: { stallTimeoutMs: 60 },
+      onAlert: (message, level) => {
+        alerts.push({ message, level });
+      },
+    });
+    controllersToClose.push(controller);
+    await controller.approveAndFreeze(scouted);
+
+    // Keep worker alive with progress ticks every 25ms for ~80ms -> must NOT alert yet.
+    for (let i = 0; i < 3; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      workerHandle!.emitProgress({ output: `step ${i}` });
+    }
+    assert.equal(
+      alerts.filter((a) => a.message.includes("Stall detected")).length,
+      0,
+    );
+
+    // Now stop sending progress and wait past stallTimeoutMs (60ms) -> must alert once & record audit event.
+    await new Promise((r) => setTimeout(r, 110));
+    const stallAlerts = alerts.filter((a) => a.message.includes("Stall detected"));
+    assert.equal(stallAlerts.length, 1);
+    assert.equal(stallAlerts[0].level, "warning");
+    assert.match(stallAlerts[0].message, /task "t1"/);
+    assert.match(stallAlerts[0].message, /\/hive pause --stop-active/);
+
+    const events = controller.store.readEvents();
+    const stallEvents = events.filter((e) => e.type === "stall_detected");
+    assert.equal(stallEvents.length, 1);
+    assert.equal(stallEvents[0].taskId, "t1");
+    assert.equal(stallEvents[0].role, "hive-worker");
+
+    // Completing the worker clears the watchdog and finishes cleanly.
+    writeRelFile(workerCwd, "src/a.ts", "export const a = 1;\n");
+    workerHandle!.complete();
+
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+  });
 });
