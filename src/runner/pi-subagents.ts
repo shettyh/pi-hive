@@ -890,16 +890,7 @@ export class PiSubagentsAdapter implements RunnerAdapter {
       return snapshot;
     }
 
-    if (
-      this.defaultWorkerExecutionMode === "rpc_detached" ||
-      this.rpcClient.isReady() ||
-      this.rpcClient.hasRun(runIdOrAlias) ||
-      runIdOrAlias.startsWith("rpc-spawn-")
-    ) {
-      return this.rpcClient.status(runIdOrAlias);
-    }
-
-    return { runId: runIdOrAlias, state: "unknown" };
+    return this.rpcClient.status(runIdOrAlias);
   }
 
   async steer(runId: string, message: string): Promise<void> {
@@ -911,17 +902,7 @@ export class PiSubagentsAdapter implements RunnerAdapter {
         "PiSubagentsAdapter (delegation mode) does not support live steer; use stop() and retry",
       );
     }
-    if (
-      this.rpcClient.hasRun(runId) ||
-      this.rpcClient.isReady() ||
-      this.defaultWorkerExecutionMode === "rpc_detached"
-    ) {
-      await this.rpcClient.steer(runId, message);
-      return;
-    }
-    throw new Error(
-      "PiSubagentsAdapter (delegation mode) does not support live steer; use stop() and retry",
-    );
+    await this.rpcClient.steer(runId, message);
   }
 
   async stop(runId: string): Promise<void> {
@@ -940,13 +921,7 @@ export class PiSubagentsAdapter implements RunnerAdapter {
       return;
     }
 
-    if (
-      this.rpcClient.hasRun(runId) ||
-      this.rpcClient.isReady() ||
-      this.defaultWorkerExecutionMode === "rpc_detached"
-    ) {
-      await this.rpcClient.stop(runId);
-    }
+    await this.rpcClient.stop(runId);
   }
 
   onEvent(handler: (event: RunnerEvent) => void): () => void {

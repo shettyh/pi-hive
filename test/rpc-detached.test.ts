@@ -951,6 +951,47 @@ describe("PiSubagentsAdapter hybrid delegation + rpc_detached execution", () => 
     server.dispose();
   });
 
+  it("adopts, steers, and stops surviving detached runs on /reload even with default delegation adapter options (no ready event)", async () => {
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+
+    const activeTs = Date.parse("2026-12-11T16:00:00.000Z");
+    server.seedRun({
+      runId: "detached-live-default-1",
+      toolCallId: "rpc-spawn-req-default-1",
+      agent: "troop-worker",
+      state: "running",
+      lastActivityAt: activeTs,
+      inSnapshot: true,
+    });
+
+    // Production wiring in extensions/index.ts constructs PiSubagentsAdapter with
+    // default workerExecutionMode ("delegation") and no prior ready event.
+    const reloaded = new PiSubagentsAdapter({ events: bus });
+    assert.equal(reloaded.supportsSteer, false);
+
+    // Non-prefixed activeRunId probe must lazily ping() and adopt the detached run.
+    const snap = await reloaded.status("detached-live-default-1");
+    assert.equal(snap.runId, "detached-live-default-1");
+    assert.equal(snap.state, "running");
+    assert.equal(snap.lastActivityAt, new Date(activeTs).toISOString());
+    assert.equal(reloaded.supportsSteer, true);
+
+    await reloaded.steer("detached-live-default-1", "focus on tests");
+    assert.deepEqual(server.steers, [
+      { id: "detached-live-default-1", message: "focus on tests", mode: "steer" },
+    ]);
+
+    // Also verify stop() works on an unadopted detached run from a fresh default adapter
+    const reloaded2 = new PiSubagentsAdapter({ events: bus });
+    await reloaded2.stop("detached-live-default-1");
+    assert.deepEqual(server.stops, ["detached-live-default-1"]);
+
+    reloaded.dispose();
+    reloaded2.dispose();
+    server.dispose();
+  });
+
   it("handles missing RPC bridge gracefully on status probe without hanging", async () => {
     const { bus } = makeMockEventBus();
     const client = new PiSubagentsRpcClient(

@@ -1343,8 +1343,242 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     await ctrl2.resume();
     const finished = await ctrl2.waitUntilSettled();
     assert.equal(finished.status, "completed");
+    // Fix 4a: UDS socket is already closed & unlinked before waitUntilSettled() resolves!
+    assert.equal(existsSync(sockPath), false);
     assert.equal(ctrl2.store.getTask("t1")?.status, "integrated");
     assert.equal(ctrl2.store.getTask("t2")?.status, "integrated");
     assert.equal(ctrl2.store.getTask("t3")?.status, "integrated");
+  });
+
+  it("6. regressions (#26): pause(--stop-active) on paused(recovered), steer mode/verifier stall gating, actionable pendingProposalsCount, and stale merge-lane audit hygiene", async () => {
+    savedSockDir = process.env.PI_TROOP_SOCK_DIR;
+    const sockDir = makeTempDir("p2-reg-sock-");
+    process.env.PI_TROOP_SOCK_DIR = sockDir;
+
+    // --- Part A: pause({ stopActive: true }) stops re-attached worker on paused(recovered) preserving pauseReason ---
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+    const draft1: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "Single task" },
+      contractsMarkdown: "# Contracts v1\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Detached worker",
+          description: "Runs detached",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runnerA1 = new FakeRunnerAdapter({
+      supportsSteer: true,
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft1 });
+        }
+      },
+    });
+    const { controller: cA1 } = await TroopController.startScout("Pause stopActive", {
+      repoRoot,
+      worktreeManager: wm,
+      runner: runnerA1,
+      config: { workerExecutionMode: "rpc_detached" },
+    });
+    controllersToClose.push(cA1);
+    await cA1.approveAndFreeze(draft1);
+    await waitForCondition(
+      () => cA1.store.getTask("t1")?.status === "running" && Boolean(cA1.store.getTask("t1")?.activeRunId),
+    );
+    const t1RunId = cA1.store.getTask("t1")!.activeRunId!;
+    const runIdA = cA1.runId;
+    await cA1.shutdown();
+
+    const runnerA2 = new FakeRunnerAdapter({ supportsSteer: true });
+    runnerA2.seedDetachedRun({
+      runId: t1RunId,
+      agent: "troop-worker",
+      nodeId: "t1:work:1",
+      state: "running",
+    });
+    const cA2 = await TroopController.openRun(runIdA, {
+      repoRoot,
+      worktreeManager: wm,
+      runner: runnerA2,
+    });
+    controllersToClose.push(cA2);
+    assert.equal(cA2.store.getRun()?.status, "paused");
+    assert.equal(cA2.store.getRun()?.pauseReason, "recovered");
+    assert.equal(cA2.store.getTask("t1")?.status, "running");
+
+    // Plain pause() is still a no-op; pause({ stopActive: true }) stops t1 and preserves pauseReason: "recovered"!
+    await cA2.pause();
+    assert.deepEqual(runnerA2.stops, []);
+    await cA2.pause({ stopActive: true });
+    assert.deepEqual(runnerA2.stops, [t1RunId]);
+    await waitForCondition(() => cA2.store.getTask("t1")?.status !== "running");
+    assert.equal(cA2.store.getRun()?.status, "paused");
+    assert.equal(cA2.store.getRun()?.pauseReason, "recovered");
+    await cA2.shutdown();
+
+    // --- Part B: delegation steerTask rejection, no /troop steer hint on delegation worker or verifier stalls,
+    //             and pendingProposalsCount stays 0 while proposer is running/verifying ---
+    const { repoRoot: repo2, cacheRoot: cache2 } = initTempGitRepo();
+    const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
+    const alerts2: string[] = [];
+    let workerHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
+    let verifierHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
+
+    const runnerB = new FakeRunnerAdapter({
+      // Simulate PiSubagentsAdapter where RPC bridge is ready (supportsSteer === true)
+      // even though this run uses workerExecutionMode: "delegation".
+      supportsSteer: true,
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft1 });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          verifierHandle = handle;
+          return;
+        }
+        const binding = readWorkerBinding(req.cwd);
+        const bridge = getRunBridge(binding.runId)!;
+        writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+        await bridge.proposeTask!(binding.token, {
+          title: "In-flight proposal",
+          description: "Not actionable until t1 integrates",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/b.ts"],
+          acceptanceCriteria: ["src/b.ts exists"],
+          rationale: "Check pendingProposalsCount gating",
+        });
+        workerHandle = handle;
+      },
+    });
+
+    const { controller: cB } = await TroopController.startScout("Delegation checks", {
+      repoRoot: repo2,
+      worktreeManager: wm2,
+      runner: runnerB,
+      config: {
+        workerExecutionMode: "delegation",
+        proposalPolicy: "human_gate",
+        stallTimeoutMs: 60,
+      },
+      onAlert: (msg) => alerts2.push(msg),
+    });
+    controllersToClose.push(cB);
+    await cB.approveAndFreeze(draft1);
+    await waitForCondition(() => Boolean(workerHandle));
+
+    // Fix 4b: Proposal posted by still-running t1 is NOT yet counted as actionable!
+    assert.equal(cB.getSnapshot().pendingProposalsCount, 0);
+
+    // Fix 3: steerTask rejects in delegation mode even when runner.supportsSteer === true
+    await assert.rejects(
+      () => cB.steerTask("t1", "try steer"),
+      /workerExecutionMode "delegation"/,
+    );
+
+    // Wait for delegation worker stall -> alert MUST NOT suggest /troop steer
+    await waitForCondition(() =>
+      cB.store.readEvents().some((e) => e.type === "stall_detected" && e.role === "troop-worker"),
+    );
+    assert.ok(alerts2.some((a) => a.includes("Stall detected") && !a.includes("/troop steer")));
+
+    // Complete worker -> verifier runs and stalls -> pendingProposalsCount STILL 0 while verifying,
+    // and verifier stall alert MUST NOT suggest /troop steer!
+    workerHandle!.complete({ output: "t1 done" });
+    await waitForCondition(() => Boolean(verifierHandle));
+    assert.equal(cB.getSnapshot().pendingProposalsCount, 0);
+
+    await waitForCondition(() =>
+      cB.store.readEvents().some((e) => e.type === "stall_detected" && e.role === "troop-verifier"),
+    );
+    assert.equal(
+      alerts2.some((a) => a.includes("/troop steer")),
+      false,
+      `Expected no /troop steer hint on delegation worker or verifier stalls: ${alerts2.join(" | ")}`,
+    );
+
+    // Complete verifier -> t1 integrates -> NOW pendingProposalsCount === 1!
+    verifierHandle!.complete({ structuredOutput: passVerdict() });
+    const parkedB = await cB.waitUntilSettled();
+    assert.equal(parkedB.status, "paused");
+    assert.equal(parkedB.pauseReason, "proposal_review");
+    assert.equal(cB.getSnapshot().pendingProposalsCount, 1);
+    await cB.shutdown();
+
+    // --- Part C: Stale-contract defense-in-depth bounce in runMergeLane clears transient fields & emits audit events ---
+    const { repoRoot: repo3, cacheRoot: cache3 } = initTempGitRepo();
+    const wm3 = await WorktreeManager.create(repo3, { cacheRoot: cache3 });
+    const runnerC = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft1 });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+          return;
+        }
+        writeRelFile(req.cwd, "src/a.ts", "export const a = 2;\n");
+        handle.complete({ output: "done" });
+      },
+    });
+    const { controller: cC } = await TroopController.startScout("Stale merge bounce", {
+      repoRoot: repo3,
+      worktreeManager: wm3,
+      runner: runnerC,
+    });
+    controllersToClose.push(cC);
+    await cC.approveAndFreeze(draft1);
+    await cC.pause({ stopActive: true });
+    await cC.waitUntilSettled();
+
+    // Manually seed a stale v1 task in queued_for_merge under contractVersion v2
+    const intSha3 = cC.store.getRun()!.expectedIntegrationSha;
+    await wm3.ensureWorkerWorktree(cC.runId, "t1", intSha3);
+    const { sha256: v2Sha } = cC.store.writeContracts("# Contracts v2\n");
+    cC.store.updateRun({ contractVersion: 2, contractSha256: v2Sha });
+    cC.store.updateTask("t1", {
+      status: "queued_for_merge",
+      leaseHeld: true,
+      activeContractVersion: 1,
+      pendingSpawnRequestId: "stale-req-1",
+      candidateCommitSha: intSha3,
+      attemptBaseSha: intSha3,
+    });
+
+    await cC.resume();
+    const doneC = await cC.waitUntilSettled();
+    assert.equal(doneC.status, "completed");
+
+    const eventsC = cC.store.readEvents();
+    assert.ok(
+      eventsC.some(
+        (e) =>
+          e.type === "attempt_recorded" &&
+          e.taskId === "t1" &&
+          e.outcome === "contract_blocked",
+      ),
+    );
+    assert.ok(
+      eventsC.some(
+        (e) =>
+          e.type === "lease_released" &&
+          e.taskId === "t1" &&
+          e.reason === "stale_contract_version",
+      ),
+    );
+    assert.equal(cC.store.getTask("t1")?.pendingSpawnRequestId, undefined);
+    assert.equal(cC.store.getTask("t1")?.candidateCommitSha, undefined);
   });
 });

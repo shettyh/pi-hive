@@ -1163,7 +1163,7 @@ export class TroopController {
 
         // No dispatchable work left and no tasks failed/integrated (e.g., all skipped).
         if (nonSkipped.length === 0) {
-          this.completeRunLocked();
+          await this.completeRunLocked();
           return;
         }
       }
@@ -1927,6 +1927,7 @@ export class TroopController {
     ) {
       await this.withLock(async () => {
         const now = nowIso();
+        const staleSummary = `Stale contractVersion v${task.activeContractVersion} < v${run.contractVersion}`;
         await this.worktree.rollbackWorkerWorktree(
           this.runId,
           task.id,
@@ -1941,16 +1942,12 @@ export class TroopController {
             attemptBaseSha,
             verifiedIntegrationSha: expectedIntegrationSha,
             outcome: "contract_blocked",
-            summary: `Stale contractVersion v${task.activeContractVersion} < v${run.contractVersion}`,
+            summary: staleSummary,
             startedAt: meta.startedAt,
             endedAt: now,
           });
           this.store.discardAttemptBlackboard(task.id, attemptNum, false);
-          this.store.discardAttemptProposals(
-            task.id,
-            attemptNum,
-            `Stale contractVersion v${task.activeContractVersion} < v${run.contractVersion}`,
-          );
+          this.store.discardAttemptProposals(task.id, attemptNum, staleSummary);
           this.store.setTaskRetryContext(task.id, {
             contractAmendedNote: `Contract amended to v${run.contractVersion}; prior work under v${task.activeContractVersion} was reset cleanly.`,
           });
@@ -1959,9 +1956,28 @@ export class TroopController {
             leaseHeld: false,
             activeContractVersion: null,
             activeRunId: null,
+            pendingSpawnRequestId: null,
+            candidateCommitSha: null,
             attemptBaseSha: expectedIntegrationSha,
           });
+          this.applyRecomputedStates();
         });
+        this.appendAudit({
+          type: "attempt_recorded",
+          taskId: task.id,
+          attempt: attemptNum,
+          outcome: "contract_blocked",
+          summary: staleSummary,
+          verifiedIntegrationSha: expectedIntegrationSha,
+        });
+        if (task.leaseHeld) {
+          this.appendAudit({
+            type: "lease_released",
+            taskId: task.id,
+            ownedPaths: [...task.ownedPaths],
+            reason: "stale_contract_version",
+          });
+        }
         this.emitStateChange();
       });
       return;
@@ -2809,17 +2825,17 @@ export class TroopController {
     await this.withLock(async () => {
       const live = this.requireRun();
       if (live.status !== "verifying_final") return;
-      this.completeRunLocked();
+      await this.completeRunLocked();
     });
   }
 
-  private completeRunLocked(): void {
+  private async completeRunLocked(): Promise<void> {
     const current = this.requireRun();
     const updated = this.store.updateRun({
       status: "completed",
       pauseReason: null,
     });
-    void this.uninstallBridge();
+    await this.uninstallBridge();
     this.appendAudit({
       type: "run_status_changed",
       from: current.status,
@@ -2882,9 +2898,12 @@ export class TroopController {
       if (isRunTerminal(run.status)) {
         throw new Error(`Cannot pause terminal run "${this.runId}" (${run.status})`);
       }
-      if (run.status === "paused") return;
+      const wasPaused = run.status === "paused";
+      if (wasPaused && !opts?.stopActive) return;
 
-      this.pendingDrainPauseReason = reason;
+      if (!wasPaused) {
+        this.pendingDrainPauseReason = reason;
+      }
       if (opts?.stopActive) {
         this.verifyAbortController.abort();
         this.verifyAbortController = new AbortController();
@@ -2912,6 +2931,13 @@ export class TroopController {
     }
 
     await this.withLock(async () => {
+      const liveRun = this.requireRun();
+      if (liveRun.status === "paused") {
+        // Preserve existing pauseReason when stopping active workers on an already-paused run.
+        this.emitStateChange();
+        this.maybeResolveSettled(liveRun);
+        return;
+      }
       const tasks = this.store.listTasks();
       const activeCount = tasks.filter(
         (t) => t.status === "running" || t.status === "verifying",
@@ -3981,6 +4007,12 @@ export class TroopController {
     if (!trimmed) {
       throw new Error("Steer message must be a non-empty string");
     }
+    const currentRun = this.requireRun();
+    if (currentRun.config.workerExecutionMode !== "rpc_detached") {
+      throw new Error(
+        `Cannot steer task "${taskId}" in workerExecutionMode "${currentRun.config.workerExecutionMode}" (requires "rpc_detached")`,
+      );
+    }
     if (!this.runner.supportsSteer) {
       throw new Error(
         'Active runner does not support live steer (start run with workerExecutionMode: "rpc_detached")',
@@ -4105,9 +4137,10 @@ export class TroopController {
     const blackboardCount = this.store.readBlackboard({
       includeProvisional: true,
     }).length;
-    const pendingProposalsCount = this.store.listProposals({
-      status: "pending",
-    }).length;
+    const pendingProposalsCount = this.store
+      .listProposals({ status: "pending" })
+      .filter((p) => taskMap.get(p.proposedByTaskId)?.status === "integrated")
+      .length;
     const pendingContractBlockersCount =
       this.store.listPendingContractBlockers().length;
     let contractsMarkdown = "";
@@ -4643,44 +4676,43 @@ export class TroopController {
     const record = this.watchdogsByRequest.get(requestId);
     if (!record || record.stallAlerted) return;
 
+    let isRpcDetached = false;
+    try {
+      isRpcDetached =
+        this.store.getRun()?.config.workerExecutionMode === "rpc_detached";
+    } catch {
+      isRpcDetached = false;
+    }
+
     // For rpc_detached workers (especially headless pi -p where jobsChanged is
     // absent), probe runner.status(activeRunId) before firing a stall alert so
     // live file-editing workers whose lastActivityAt advanced refresh cleanly.
-    if (record.role === "troop-worker" && record.runnerRunId) {
-      let isRpcDetached = false;
+    if (record.role === "troop-worker" && record.runnerRunId && isRpcDetached) {
       try {
-        isRpcDetached =
-          this.store.getRun()?.config.workerExecutionMode === "rpc_detached";
-      } catch {
-        isRpcDetached = false;
-      }
-      if (isRpcDetached) {
-        try {
-          const snap = await this.runner.status(record.runnerRunId);
-          if (this.closed) return;
-          const liveRecord = this.watchdogsByRequest.get(requestId);
-          if (!liveRecord || liveRecord.stallAlerted) return;
+        const snap = await this.runner.status(record.runnerRunId);
+        if (this.closed) return;
+        const liveRecord = this.watchdogsByRequest.get(requestId);
+        if (!liveRecord || liveRecord.stallAlerted) return;
+        if (
+          snap.state === "completed" ||
+          snap.state === "failed" ||
+          snap.state === "stopped"
+        ) {
+          return;
+        }
+        if (snap.state === "running" && snap.lastActivityAt) {
+          const parsedMs = Date.parse(snap.lastActivityAt);
           if (
-            snap.state === "completed" ||
-            snap.state === "failed" ||
-            snap.state === "stopped"
+            Number.isFinite(parsedMs) &&
+            parsedMs > liveRecord.lastActivityAt
           ) {
+            liveRecord.lastActivityAt = parsedMs;
+            this.scheduleStallTimer(liveRecord);
             return;
           }
-          if (snap.state === "running" && snap.lastActivityAt) {
-            const parsedMs = Date.parse(snap.lastActivityAt);
-            if (
-              Number.isFinite(parsedMs) &&
-              parsedMs > liveRecord.lastActivityAt
-            ) {
-              liveRecord.lastActivityAt = parsedMs;
-              this.scheduleStallTimer(liveRecord);
-              return;
-            }
-          }
-        } catch {
-          // Fall through to stall alert if status probe fails.
         }
+      } catch {
+        // Fall through to stall alert if status probe fails.
       }
     }
 
@@ -4704,7 +4736,10 @@ export class TroopController {
       idleMs,
     });
     const steerHint =
-      this.runner.supportsSteer && currentRecord.taskId
+      currentRecord.role === "troop-worker" &&
+      isRpcDetached &&
+      this.runner.supportsSteer &&
+      currentRecord.taskId
         ? `Use /troop steer ${currentRecord.taskId} "<message>", /troop pause --stop-active to cancel and retry, or /troop abort.`
         : `Use /troop pause --stop-active to cancel and retry, or /troop abort.`;
     this.onAlert?.(
