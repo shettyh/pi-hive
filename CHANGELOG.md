@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0](https://github.com/shettyh/pi-troop/compare/v0.1.0...v0.2.0) (2026-12-11)
+
+
+### Features
+
+* **phase2:** amendment scout prompts, unified diff util, and proposal prompt wiring ([374f0da](https://github.com/shettyh/pi-troop/commit/374f0daebaca4d571770d829f3e9c6a9de7ddca2))
+* **phase2:** CLI parsers and formatters for proposals, amend, and steer ([be4d134](https://github.com/shettyh/pi-troop/commit/be4d1341071d7673ae48061cbab31a908a1fa443))
+* **phase2:** controller proposals, contract amendments, and rpc_detached lifecycle ([382e62a](https://github.com/shettyh/pi-troop/commit/382e62af9d24d989a0c4d89183a592b2bf9b3952))
+* **phase2:** foundation types, config, DAG holds, and proposal store ([86641b7](https://github.com/shettyh/pi-troop/commit/86641b75113efc6f20e4ab6a62a91eb63cf01fb6))
+* **phase2:** Pi extension commands for proposals, amend, steer, and docs ([995a134](https://github.com/shettyh/pi-troop/commit/995a1346ddff4b934f8d2c29a50e7bdf5066cc2b))
+* **phase2:** pi-subagents rpc_detached worker runner ([0c3b17b](https://github.com/shettyh/pi-troop/commit/0c3b17b8165ad152d9ad0ab0f9c471337e3aef30))
+* **phase2:** UDS IPC bridge and troop_propose_task worker tool ([dc5e39e](https://github.com/shettyh/pi-troop/commit/dc5e39e9d9cfae3cf718d9dab29088de0266c2e8))
+
+
+### Bug Fixes
+
+* **phase2:** address Stage 4 verification findings on reload adoption, pause, steer, and lifecycle ([401e852](https://github.com/shettyh/pi-troop/commit/401e8524e1e0901fa837081572f76073ff5881ec))
+
 ## [0.1.0](https://github.com/shettyh/pi-troop/compare/v0.0.1...v0.1.0) (2026-12-11)
 
 
