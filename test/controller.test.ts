@@ -1476,6 +1476,19 @@ describe("HiveController end-to-end & fault-injection suite", () => {
         "completed",
         `Part B expected completed, got status=${done.status} pauseReason=${done.pauseReason ?? "none"} diagnostic=${JSON.stringify(reloaded.getLastDiagnostic())} tasks=${JSON.stringify(reloaded.store.listTasks().map((t) => ({ id: t.id, status: t.status, dependsOn: t.dependsOn, attempts: t.attempts.map((a) => ({ attempt: a.attempt, outcome: a.outcome, summary: a.summary })) })))} recentEvents=${JSON.stringify(reloaded.store.readEvents().slice(-15))}`,
       );
+      assert.equal(reloaded.store.getTask("t1")!.status, "integrated");
+      assert.equal(reloaded.store.getTask("t_fix_reloaded")!.status, "integrated");
+      assert.equal(reloaded.store.getTask("t2")!.status, "integrated");
+      assert.equal(
+        reloaded.store.getTask("t2")!.attempts.length,
+        1,
+        "t2 should integrate cleanly on attempt 1 after remediation without spurious rebase_conflict retries",
+      );
+      assert.equal(
+        runner2.getRequestsForAgent("hive-worker").length,
+        1,
+        "only t_fix_reloaded should spawn a worker after reload",
+      );
     }
   });
 

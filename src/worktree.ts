@@ -702,9 +702,12 @@ export async function applyIntegration(
   }
 
   if (mode === "ff") {
-    const res = await gitExec(repoRoot, ["merge", "--ff-only", targetSha], {
-      allowFailure: true,
-    });
+    const identityArgs = await resolveFallbackIdentityArgs(repoRoot);
+    const res = await gitExec(
+      repoRoot,
+      [...identityArgs, "merge", "--ff-only", targetSha],
+      { allowFailure: true },
+    );
     if (res.code !== 0) {
       return {
         ok: false,
@@ -766,10 +769,10 @@ export async function applyIntegration(
 async function resolveFallbackIdentityArgs(cwd: string): Promise<string[]> {
   const args: string[] = [];
   const hasNameEnv = Boolean(
-    process.env.GIT_AUTHOR_NAME && process.env.GIT_COMMITTER_NAME,
+    process.env.GIT_AUTHOR_NAME?.trim() && process.env.GIT_COMMITTER_NAME?.trim(),
   );
   const hasEmailEnv = Boolean(
-    process.env.GIT_AUTHOR_EMAIL && process.env.GIT_COMMITTER_EMAIL,
+    process.env.GIT_AUTHOR_EMAIL?.trim() && process.env.GIT_COMMITTER_EMAIL?.trim(),
   );
 
   if (!hasNameEnv) {
@@ -2342,9 +2345,11 @@ export class WorktreeManager {
       { baseCommit: opts.baseCommit },
     );
 
+    const identityArgs = await resolveFallbackIdentityArgs(verifyPath);
     const mergeRes = await gitExec(
       verifyPath,
       [
+        ...identityArgs,
         "-c",
         "merge.renames=false",
         "merge",
@@ -2364,6 +2369,18 @@ export class WorktreeManager {
       .split("\0")
       .map((s) => s.trim())
       .filter(Boolean);
+
+    if (mergeRes.code !== 0 && mergeRes.code !== 1 && conflictingPaths.length === 0) {
+      await this.resetVerifyWorktree(
+        opts.runId,
+        opts.expectedIntegrationSha,
+        opts.config,
+        { baseCommit: opts.baseCommit },
+      );
+      throw new Error(
+        `git merge --squash --no-commit failed (code ${mergeRes.code}): ${mergeRes.stderr.trim() || mergeRes.stdout.trim() || "unknown error"}`,
+      );
+    }
 
     if (mergeRes.code !== 0 || conflictingPaths.length > 0) {
       const summary = await this.buildConflictSummary(

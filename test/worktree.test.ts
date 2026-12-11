@@ -830,6 +830,104 @@ describe("Step 2, Step 3, <verifyWt> cache preservation & Step 5 CAS", () => {
     }
   });
 
+  it("performs a clean 3-way squash merge without configured git identity (user.useConfigOnly=true)", async () => {
+    const repo = await createTempRepo();
+    const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const prevNoSys = process.env.GIT_CONFIG_NOSYSTEM;
+    const prevAuthorName = process.env.GIT_AUTHOR_NAME;
+    const prevAuthorEmail = process.env.GIT_AUTHOR_EMAIL;
+    const prevCommitterName = process.env.GIT_COMMITTER_NAME;
+    const prevCommitterEmail = process.env.GIT_COMMITTER_EMAIL;
+    try {
+      // Remove local identity and disable GECOS auto-detection (mirrors Linux CI runners with empty GECOS)
+      await git(repo.root, ["config", "--unset", "user.name"]);
+      await git(repo.root, ["config", "--unset", "user.email"]);
+      await git(repo.root, ["config", "user.useConfigOnly", "true"]);
+
+      process.env.GIT_CONFIG_GLOBAL = "/dev/null";
+      process.env.GIT_CONFIG_NOSYSTEM = "1";
+      delete process.env.GIT_AUTHOR_NAME;
+      delete process.env.GIT_AUTHOR_EMAIL;
+      delete process.env.GIT_COMMITTER_NAME;
+      delete process.env.GIT_COMMITTER_EMAIL;
+
+      const wm = await WorktreeManager.create(repo.root, {
+        cacheRoot: repo.cacheRoot,
+      });
+      const config = resolveRunConfig();
+      await wm.initIntegrationBranch("r-s2-ident", repo.baseCommit);
+
+      // Advance integration with t1 (fast-forward)
+      const wt1 = await wm.ensureWorkerWorktree("r-s2-ident", "t1", repo.baseCommit);
+      await fs.writeFile(path.join(wt1, "src/a.ts"), "export const a = 100;\n");
+      const snap1 = await wm.snapshotWorkerWorktree({
+        runId: "r-s2-ident",
+        taskId: "t1",
+        attemptBaseSha: repo.baseCommit,
+        expectedIntegrationSha: repo.baseCommit,
+      });
+      assert.ok(snap1.ok, snap1.ok ? "" : snap1.summary);
+
+      const cand1 = await wm.createCandidateCommit({
+        runId: "r-s2-ident",
+        taskId: "t1",
+        workerHeadSha: snap1.workerHeadSha,
+        expectedIntegrationSha: repo.baseCommit,
+        ownedPaths: ["src/a.ts"],
+        protectedPaths: config.protectedPaths,
+        config,
+        baseCommit: repo.baseCommit,
+      });
+      assert.equal(cand1.status, "ok");
+      if (cand1.status !== "ok") throw new Error("expected t1 candidate ok");
+      await wm.advanceIntegrationRefCas(
+        "r-s2-ident",
+        cand1.candidateCommitSha,
+        repo.baseCommit,
+      );
+
+      // Now merge t2 branched from baseCommit onto cand1 -> forces a real 3-way squash merge!
+      const wt2 = await wm.ensureWorkerWorktree("r-s2-ident", "t2", repo.baseCommit);
+      await fs.writeFile(path.join(wt2, "src/b.ts"), "export const b = 200;\n");
+      const snap2 = await wm.snapshotWorkerWorktree({
+        runId: "r-s2-ident",
+        taskId: "t2",
+        attemptBaseSha: repo.baseCommit,
+        expectedIntegrationSha: cand1.candidateCommitSha,
+      });
+      assert.ok(snap2.ok, snap2.ok ? "" : snap2.summary);
+
+      const cand2 = await wm.createCandidateCommit({
+        runId: "r-s2-ident",
+        taskId: "t2",
+        workerHeadSha: snap2.workerHeadSha,
+        expectedIntegrationSha: cand1.candidateCommitSha,
+        ownedPaths: ["src/b.ts"],
+        protectedPaths: config.protectedPaths,
+        config,
+        baseCommit: repo.baseCommit,
+      });
+      assert.equal(cand2.status, "ok");
+      if (cand2.status === "ok") {
+        assert.ok(cand2.diffText.includes("export const b = 200;"));
+      }
+
+      await wm.cleanupRunWorktrees("r-s2-ident", true);
+    } finally {
+      const restore = (k: string, v: string | undefined) => {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      };
+      restore("GIT_CONFIG_GLOBAL", prevGlobal);
+      restore("GIT_CONFIG_NOSYSTEM", prevNoSys);
+      restore("GIT_AUTHOR_NAME", prevAuthorName);
+      restore("GIT_AUTHOR_EMAIL", prevAuthorEmail);
+      restore("GIT_COMMITTER_NAME", prevCommitterName);
+      restore("GIT_COMMITTER_EMAIL", prevCommitterEmail);
+      await repo.cleanup();
+    }
+  });
+
   it("preserves root-anchored preserveVerifyCachePaths & node_modules while wiping nested/non-preserved files", async () => {
     const repo = await createTempRepo({
       ".gitignore": "target/\npackages/app/.turbo/\ndist/\nnode_modules/\n",
