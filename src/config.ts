@@ -5,7 +5,31 @@ import type {
   RunConfig,
   TroopRole,
   WorkerExecutionMode,
+  WorktreeNodeModulesMode,
 } from "./types.ts";
+
+export const VALID_ROLES = Object.freeze([
+  "troop-scout",
+  "troop-worker",
+  "troop-verifier",
+] as const satisfies readonly TroopRole[]);
+
+export const VALID_PROPOSAL_POLICIES = Object.freeze([
+  "human_gate",
+  "auto_admit",
+] as const satisfies readonly ProposalPolicy[]);
+
+export const VALID_WORKER_MODES = Object.freeze([
+  "delegation",
+  "rpc_detached",
+] as const satisfies readonly WorkerExecutionMode[]);
+
+export const VALID_NODE_MODULES_MODES = Object.freeze([
+  "auto",
+  "setup_command",
+  "cow_clone",
+  "symlink",
+] as const satisfies readonly WorktreeNodeModulesMode[]);
 
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
   ".pi/**",
@@ -77,7 +101,7 @@ function cloneRoleModels(
 ): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
   if (!roleModels) return undefined;
   const result: Partial<Record<TroopRole, RoleModelOverride>> = {};
-  for (const role of ["troop-scout", "troop-worker", "troop-verifier"] as const) {
+  for (const role of VALID_ROLES) {
     const override = roleModels[role];
     if (override) {
       result[role] = { ...override };

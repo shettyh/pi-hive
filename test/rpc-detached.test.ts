@@ -1224,4 +1224,77 @@ describe("FakeRunnerAdapter detached reload helpers", () => {
     assert.equal(doneSnap.usage?.costUsd, 0.02);
     assert.equal(doneSnap.lastActivityAt, ts);
   });
+
+  it("normalizes uppercase thinking in formatRpcModelWithThinking, exposes hasRun, cancels in-flight calls on dispose, and rolls back sync emit throws", async () => {
+    // 1. Case normalization in formatRpcModelWithThinking
+    assert.equal(
+      formatRpcModelWithThinking("claude-sonnet", "HIGH"),
+      "claude-sonnet:high",
+    );
+    assert.equal(
+      formatRpcModelWithThinking("claude-sonnet:high", "LOW"),
+      "claude-sonnet:high",
+    );
+
+    // 2. PiSubagentsRpcClient.hasRun parity & dispose() cancelling in-flight ping/call
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+    const client = new PiSubagentsRpcClient({ events: bus });
+    await client.ping();
+    const { runId } = await client.spawn(
+      makeWorkerSpawnReq({ requestId: "req-hasrun-1" }),
+    );
+    assert.equal(client.hasRun(runId), true);
+    assert.equal(client.hasRun("rpc-spawn-req-hasrun-1"), true);
+    assert.equal(client.hasRun("nonexistent-run"), false);
+    client.dispose();
+    server.dispose();
+
+    // In-flight call/ping rejected cleanly on dispose() without flipping ready=true
+    const { bus: silentBus } = makeMockEventBus();
+    const silentClient = new PiSubagentsRpcClient(
+      { events: silentBus },
+      { pingTimeoutMs: 5_000, rpcTimeoutMs: 5_000 },
+    );
+    const inFlightPing = silentClient.ping();
+    silentClient.dispose();
+    await assert.rejects(
+      () => inFlightPing,
+      /disposed/i,
+    );
+    assert.equal(silentClient.isReady(), false);
+
+    // 3. PiSubagentsAdapter.spawn rolls back tracking/fleetPublisher on synchronous emit throw
+    const throwingBus: PiEventBus = {
+      emit(channel) {
+        if (channel === SUBAGENT_DELEGATION_REQUEST_EVENT) {
+          throw new Error("sync delegation listener boom");
+        }
+      },
+      on() {
+        return () => {};
+      },
+    };
+    const fleet = new FleetRunsPublisher("sess-rollback");
+    const adapter = new PiSubagentsAdapter(
+      { events: throwingBus },
+      { fleetPublisher: fleet },
+    );
+    await assert.rejects(
+      () =>
+        adapter.spawn(
+          makeWorkerSpawnReq({
+            requestId: "req-sync-throw",
+            agent: "troop-scout",
+            workerExecutionMode: "delegation",
+            troopBinding: undefined,
+          }),
+        ),
+      /sync delegation listener boom/,
+    );
+    assert.equal((await adapter.status("req-sync-throw")).state, "unknown");
+    assert.equal(fleet.unregister("req-sync-throw"), false);
+    adapter.dispose();
+    fleet.dispose();
+  });
 });

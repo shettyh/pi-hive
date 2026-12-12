@@ -251,87 +251,77 @@ function wildcardOverlapsWildcard(
   );
 }
 
+function normalizeParsedPattern(
+  p: ParsedOwnedPattern,
+  caseInsensitive: boolean,
+): ParsedOwnedPattern {
+  if (!caseInsensitive) return p;
+  if (p.kind === "exact") {
+    return { kind: "exact", raw: p.raw, segments: normalizeSegments(p.segments, true) };
+  }
+  if (p.kind === "subtree") {
+    return {
+      kind: "subtree",
+      raw: p.raw,
+      dirSegments: normalizeSegments(p.dirSegments, true),
+    };
+  }
+  return {
+    kind: "single_dir_wildcard",
+    raw: p.raw,
+    dirSegments: normalizeSegments(p.dirSegments, true),
+    prefix: normalize(p.prefix, true),
+    suffix: normalize(p.suffix, true),
+  };
+}
+
 export function patternsOverlap(
   a: string,
   b: string,
   opts?: PathMatchOptions,
 ): boolean {
   const caseInsensitive = opts?.caseInsensitive ?? false;
-  const pa = parseOwnedPattern(a);
-  const pb = parseOwnedPattern(b);
+  const pa = normalizeParsedPattern(parseOwnedPattern(a), caseInsensitive);
+  const pb = normalizeParsedPattern(parseOwnedPattern(b), caseInsensitive);
 
   if (pa.kind === "exact" && pb.kind === "exact") {
-    const segA = normalizeSegments(pa.segments, caseInsensitive);
-    const segB = normalizeSegments(pb.segments, caseInsensitive);
-    return segmentsPrefix(segA, segB) || segmentsPrefix(segB, segA);
+    return segmentsPrefix(pa.segments, pb.segments) || segmentsPrefix(pb.segments, pa.segments);
   }
-
   if (pa.kind === "subtree" && pb.kind === "subtree") {
-    const dirA = normalizeSegments(pa.dirSegments, caseInsensitive);
-    const dirB = normalizeSegments(pb.dirSegments, caseInsensitive);
-    return segmentsPrefix(dirA, dirB) || segmentsPrefix(dirB, dirA);
+    return (
+      segmentsPrefix(pa.dirSegments, pb.dirSegments) ||
+      segmentsPrefix(pb.dirSegments, pa.dirSegments)
+    );
   }
-
   if (pa.kind === "exact" && pb.kind === "subtree") {
-    return exactOverlapsSubtree(
-      normalizeSegments(pa.segments, caseInsensitive),
-      normalizeSegments(pb.dirSegments, caseInsensitive),
-    );
+    return exactOverlapsSubtree(pa.segments, pb.dirSegments);
   }
-
   if (pa.kind === "subtree" && pb.kind === "exact") {
-    return exactOverlapsSubtree(
-      normalizeSegments(pb.segments, caseInsensitive),
-      normalizeSegments(pa.dirSegments, caseInsensitive),
-    );
+    return exactOverlapsSubtree(pb.segments, pa.dirSegments);
   }
-
   if (pa.kind === "exact" && pb.kind === "single_dir_wildcard") {
-    return exactOverlapsWildcard(
-      normalizeSegments(pa.segments, caseInsensitive),
-      normalizeSegments(pb.dirSegments, caseInsensitive),
-      normalize(pb.prefix, caseInsensitive),
-      normalize(pb.suffix, caseInsensitive),
-    );
+    return exactOverlapsWildcard(pa.segments, pb.dirSegments, pb.prefix, pb.suffix);
   }
-
   if (pa.kind === "single_dir_wildcard" && pb.kind === "exact") {
-    return exactOverlapsWildcard(
-      normalizeSegments(pb.segments, caseInsensitive),
-      normalizeSegments(pa.dirSegments, caseInsensitive),
-      normalize(pa.prefix, caseInsensitive),
-      normalize(pa.suffix, caseInsensitive),
-    );
+    return exactOverlapsWildcard(pb.segments, pa.dirSegments, pa.prefix, pa.suffix);
   }
-
   if (pa.kind === "single_dir_wildcard" && pb.kind === "subtree") {
-    return wildcardOverlapsSubtree(
-      normalizeSegments(pa.dirSegments, caseInsensitive),
-      normalize(pa.prefix, caseInsensitive),
-      normalize(pa.suffix, caseInsensitive),
-      normalizeSegments(pb.dirSegments, caseInsensitive),
-    );
+    return wildcardOverlapsSubtree(pa.dirSegments, pa.prefix, pa.suffix, pb.dirSegments);
   }
-
   if (pa.kind === "subtree" && pb.kind === "single_dir_wildcard") {
-    return wildcardOverlapsSubtree(
-      normalizeSegments(pb.dirSegments, caseInsensitive),
-      normalize(pb.prefix, caseInsensitive),
-      normalize(pb.suffix, caseInsensitive),
-      normalizeSegments(pa.dirSegments, caseInsensitive),
-    );
+    return wildcardOverlapsSubtree(pb.dirSegments, pb.prefix, pb.suffix, pa.dirSegments);
   }
 
   // Both single_dir_wildcard
   const wa = pa as Extract<ParsedOwnedPattern, { kind: "single_dir_wildcard" }>;
   const wb = pb as Extract<ParsedOwnedPattern, { kind: "single_dir_wildcard" }>;
   return wildcardOverlapsWildcard(
-    normalizeSegments(wa.dirSegments, caseInsensitive),
-    normalize(wa.prefix, caseInsensitive),
-    normalize(wa.suffix, caseInsensitive),
-    normalizeSegments(wb.dirSegments, caseInsensitive),
-    normalize(wb.prefix, caseInsensitive),
-    normalize(wb.suffix, caseInsensitive),
+    wa.dirSegments,
+    wa.prefix,
+    wa.suffix,
+    wb.dirSegments,
+    wb.prefix,
+    wb.suffix,
   );
 }
 

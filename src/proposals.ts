@@ -254,6 +254,55 @@ export function validateProposalStage1(
   };
 }
 
+function commitAdmittedProposal(
+  store: TroopStore,
+  runId: string,
+  proposal: ProposedTask,
+  existingTasks: readonly TaskNode[],
+  proposerDepth: number,
+  stage1: ProposalStage1Result,
+): { proposal: ProposedTask; task: TaskNode } {
+  const newTaskId = allocateProposalTaskId(existingTasks);
+  const [inserted] = store.insertTasks([
+    {
+      id: newTaskId,
+      title: proposal.title,
+      description: proposal.description,
+      dependsOn: stage1.dependsOn,
+      ownedPaths: stage1.ownedPaths,
+      acceptanceCriteria: [...proposal.acceptanceCriteria],
+      proposalDepth: proposerDepth + 1,
+      leaseHeld: false,
+      status: "pending",
+      worktreeBranch: taskBranch(runId, newTaskId),
+    },
+  ]);
+
+  const taskMap = new Map(existingTasks.map((t) => [t.id, t]));
+  for (const targetId of stage1.spliceableBlocks) {
+    const target = taskMap.get(targetId);
+    if (!target) continue;
+    const nextDeps = target.dependsOn.includes(newTaskId)
+      ? [...target.dependsOn]
+      : [...target.dependsOn, newTaskId];
+    store.updateTask(targetId, {
+      dependsOn: nextDeps,
+      status: target.status === "ready" ? "pending" : target.status,
+    });
+  }
+
+  const updatedProposal = store.updateProposalStatus(proposal.id, {
+    status: "approved",
+    admittedTaskId: inserted.id,
+    rejectionReason: null,
+  });
+
+  return {
+    proposal: updatedProposal,
+    task: store.getTask(inserted.id)!,
+  };
+}
+
 /**
  * Admits a pending `ProposedTask` into the task DAG atomically inside the
  * caller's active SQLite transaction. Re-validates all Stage 1 invariants,
@@ -304,45 +353,14 @@ export function admitProposalInTransaction(
     );
   }
 
-  const newTaskId = allocateProposalTaskId(existingTasks);
-  const [inserted] = store.insertTasks([
-    {
-      id: newTaskId,
-      title: proposal.title,
-      description: proposal.description,
-      dependsOn: stage1.dependsOn,
-      ownedPaths: stage1.ownedPaths,
-      acceptanceCriteria: [...proposal.acceptanceCriteria],
-      proposalDepth: proposerDepth + 1,
-      leaseHeld: false,
-      status: "pending",
-      worktreeBranch: taskBranch(runId, newTaskId),
-    },
-  ]);
-
-  const taskMap = new Map(existingTasks.map((t) => [t.id, t]));
-  for (const targetId of stage1.spliceableBlocks) {
-    const target = taskMap.get(targetId);
-    if (!target) continue;
-    const nextDeps = target.dependsOn.includes(newTaskId)
-      ? [...target.dependsOn]
-      : [...target.dependsOn, newTaskId];
-    store.updateTask(targetId, {
-      dependsOn: nextDeps,
-      status: target.status === "ready" ? "pending" : target.status,
-    });
-  }
-
-  const updatedProposal = store.updateProposalStatus(proposal.id, {
-    status: "approved",
-    admittedTaskId: inserted.id,
-    rejectionReason: null,
-  });
-
-  return {
-    proposal: updatedProposal,
-    task: store.getTask(inserted.id)!,
-  };
+  return commitAdmittedProposal(
+    store,
+    runId,
+    proposal,
+    existingTasks,
+    proposerDepth,
+    stage1,
+  );
 }
 
 /**
@@ -407,14 +425,16 @@ export function arbitrateAttemptProposalsOnIntegrate(
       config.proposalPolicy === "auto_admit" &&
       stage1.nonSpliceableBlocks.length === 0
     ) {
-      const admitted = admitProposalInTransaction(store, runId, proposal, {
-        protectedPaths: config.protectedPaths,
-        maxProposalDepth: config.maxProposalDepth,
-        maxProposedTasksPerRun: config.maxProposedTasksPerRun,
-        caseInsensitive: opts?.caseInsensitive,
-        requireAllBlocksSpliceable: true,
-      });
-      result.autoAdmitted.push(admitted);
+      result.autoAdmitted.push(
+        commitAdmittedProposal(
+          store,
+          runId,
+          proposal,
+          existingTasks,
+          proposerDepth,
+          stage1,
+        ),
+      );
       continue;
     }
 

@@ -6,6 +6,11 @@ import type {
   RunnerStatusSnapshot,
   SpawnRequest,
 } from "../types.ts";
+import {
+  dispatchRunnerEvent,
+  isTerminalRunnerState,
+  stripRpcSpawnPrefix,
+} from "./common.ts";
 
 export interface FakeRunCompletion {
   output?: string;
@@ -85,10 +90,6 @@ interface FakeRunRecord {
   terminal: boolean;
 }
 
-function isTerminalState(state: RunnerStatusSnapshot["state"]): boolean {
-  return state === "completed" || state === "failed" || state === "stopped";
-}
-
 export class FakeRunnerAdapter implements RunnerAdapter {
   readonly name = "fake";
   readonly supportsSteer: boolean;
@@ -156,7 +157,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
         },
         state,
         started: state !== "queued",
-        terminal: isTerminalState(state),
+        terminal: isTerminalRunnerState(state),
       };
       this.runs.set(runId, record);
       this.requestIdToRunId.set(requestId, runId);
@@ -168,7 +169,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     if (patch.state !== undefined) {
       record.state = patch.state;
       record.started = patch.state !== "queued" && patch.state !== "unknown";
-      record.terminal = isTerminalState(patch.state);
+      record.terminal = isTerminalRunnerState(patch.state);
     }
     if (patch.usage !== undefined) {
       record.usage = { ...patch.usage };
@@ -436,8 +437,8 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     const byReqId = this.requestIdToRunId.get(runIdOrAlias);
     if (byReqId) return this.runs.get(byReqId);
 
-    if (runIdOrAlias.startsWith("rpc-spawn-")) {
-      const stripped = runIdOrAlias.slice("rpc-spawn-".length);
+    const stripped = stripRpcSpawnPrefix(runIdOrAlias);
+    if (stripped) {
       const mapped = this.requestIdToRunId.get(stripped);
       if (mapped) return this.runs.get(mapped);
     }
@@ -485,7 +486,7 @@ export class FakeRunnerAdapter implements RunnerAdapter {
       }
     }
 
-    if (isTerminalState(this.runs.get(handle.runId)?.state ?? "unknown")) {
+    if (isTerminalRunnerState(this.runs.get(handle.runId)?.state ?? "unknown")) {
       return;
     }
 
@@ -503,8 +504,6 @@ export class FakeRunnerAdapter implements RunnerAdapter {
   }
 
   private dispatch(event: RunnerEvent): void {
-    for (const listener of [...this.listeners]) {
-      listener(event);
-    }
+    dispatchRunnerEvent(this.listeners, event);
   }
 }

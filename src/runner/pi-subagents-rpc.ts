@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isPlainObject } from "../io.ts";
 import type {
   RunUsage,
   RunnerEvent,
@@ -6,128 +7,66 @@ import type {
   SpawnRequest,
   TroopRole,
 } from "../types.ts";
+import {
+  RPC_SPAWN_TOOL_CALL_PREFIX,
+  dispatchRunnerEvent,
+  isTerminalRunnerState,
+  stripRpcSpawnPrefix,
+} from "./common.ts";
+import {
+  DEFAULT_PROCESS_TERMINAL_GRACE_MS,
+  DEFAULT_SUBAGENT_RPC_EVENTS,
+  SUBAGENT_RPC_PROTOCOL_VERSION,
+  SUBAGENT_RPC_READY_EVENT,
+  SUBAGENT_RPC_REPLY_EVENT_PREFIX,
+  SUBAGENT_RPC_REQUEST_EVENT,
+  SubagentRpcCallError,
+  buildRpcSpawnParams,
+  classifyAsyncCompleteOutcome,
+  extractAsyncCompleteError,
+  extractAsyncCompleteOutput,
+  extractAsyncCompleteUsage,
+  mapRpcUsage,
+  normalizeTimestampIso,
+  parseRpcStatusReply,
+  type PiSubagentsRpcClientOptions,
+  type RpcPiLike,
+  type SubagentRpcEventNames,
+  type SubagentRpcMethod,
+  type SubagentRpcPingData,
+  type SubagentRpcReplyEnvelope,
+  type SubagentRpcRequestEnvelope,
+} from "./pi-subagents-rpc-protocol.ts";
 
-export const SUBAGENT_RPC_PROTOCOL_VERSION = 1;
-export const SUBAGENT_RPC_REQUEST_EVENT = "subagents:rpc:v1:request";
-export const SUBAGENT_RPC_READY_EVENT = "subagents:rpc:v1:ready";
-export const SUBAGENT_RPC_REPLY_EVENT_PREFIX = "subagents:rpc:v1:reply:";
-
-export const DEFAULT_SUBAGENT_RPC_EVENTS = Object.freeze({
-  asyncStarted: "subagent:async-started",
-  childStatus: "subagent:child-status",
-  asyncComplete: "subagent:async-complete",
-  processTerminal: "subagent:process-terminal",
-  jobsChanged: "subagent:jobs-changed",
-});
+export {
+  DEFAULT_PROCESS_TERMINAL_GRACE_MS,
+  DEFAULT_SUBAGENT_RPC_EVENTS,
+  SUBAGENT_RPC_PROTOCOL_VERSION,
+  SUBAGENT_RPC_READY_EVENT,
+  SUBAGENT_RPC_REPLY_EVENT_PREFIX,
+  SUBAGENT_RPC_REQUEST_EVENT,
+  SubagentRpcCallError,
+  buildRpcSpawnParams,
+  formatRpcModelWithThinking,
+  mapRpcStatusState,
+  mapRpcUsage,
+  parseRpcStatusReply,
+  type PiSubagentsRpcClientOptions,
+  type RpcEventBusLike,
+  type RpcPiLike,
+  type SubagentRpcEventNames,
+  type SubagentRpcMethod,
+  type SubagentRpcPingData,
+  type SubagentRpcReplyEnvelope,
+  type SubagentRpcRequestEnvelope,
+} from "./pi-subagents-rpc-protocol.ts";
 
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 const DEFAULT_RPC_PING_TIMEOUT_MS = 1_000;
-export const DEFAULT_PROCESS_TERMINAL_GRACE_MS = 4_000;
 const MAX_PROCESS_TERMINAL_REPOLLS = 2;
 const MAX_PROCESS_TERMINAL_REPOLL_DELAY_MS = 1_000;
 const DEFAULT_JOBS_CHANGED_COALESCE_MS = 250;
-const MAX_RPC_LABEL_LEN = 80;
 const MAX_RECENT_UNTRACKED_COMPLETIONS = 64;
-
-const VALID_THINKING_LEVELS = new Set([
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-] as const);
-
-const MODEL_THINKING_SUFFIX_RE = /:(off|minimal|low|medium|high|xhigh|max)$/;
-
-export interface RpcEventBusLike {
-  emit(channel: string, data: unknown): void;
-  on(channel: string, handler: (data: unknown) => void): () => void;
-}
-
-export interface RpcPiLike {
-  events: RpcEventBusLike;
-}
-
-export type SubagentRpcMethod =
-  | "ping"
-  | "status"
-  | "spawn"
-  | "steer"
-  | "stop"
-  | "cost";
-
-export interface SubagentRpcEventNames {
-  asyncStarted: string;
-  childStatus: string;
-  asyncComplete: string;
-  processTerminal: string;
-  jobsChanged: string;
-}
-
-export interface SubagentRpcPingData {
-  version: number;
-  methods?: readonly string[];
-  capabilities?: {
-    asyncSpawn?: boolean;
-    steer?: boolean;
-    nonRecoveringSteer?: boolean;
-    stop?: boolean;
-    status?: boolean;
-    cost?: { version: number } | boolean;
-    [key: string]: unknown;
-  };
-  events?: Partial<SubagentRpcEventNames> & Record<string, unknown>;
-}
-
-export interface SubagentRpcRequestEnvelope {
-  version: typeof SUBAGENT_RPC_PROTOCOL_VERSION;
-  requestId: string;
-  method: SubagentRpcMethod;
-  params?: Record<string, unknown>;
-  source: { extension: "pi-troop" };
-}
-
-export type SubagentRpcReplyEnvelope<T = unknown> =
-  | {
-      version: number;
-      requestId: string;
-      method?: string;
-      success: true;
-      data: T;
-    }
-  | {
-      version: number;
-      requestId: string;
-      method?: string;
-      success: false;
-      error: {
-        code: string;
-        message: string;
-      };
-    };
-
-export class SubagentRpcCallError extends Error {
-  readonly code: string;
-  readonly method: SubagentRpcMethod;
-
-  constructor(method: SubagentRpcMethod, code: string, message: string) {
-    super(message);
-    this.name = "SubagentRpcCallError";
-    this.method = method;
-    this.code = code;
-  }
-}
-
-export interface PiSubagentsRpcClientOptions {
-  rpcTimeoutMs?: number;
-  pingTimeoutMs?: number;
-  defaultTimeoutMs?: number;
-  processTerminalGraceMs?: number;
-  jobsChangedCoalesceMs?: number;
-  onJobsChanged?: () => void;
-}
 
 interface TrackedRpcRun {
   runId?: string;
@@ -155,412 +94,6 @@ interface RecentUntrackedCompletion {
   error?: string;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function finiteNonNeg(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? value
-    : undefined;
-}
-
-function normalizeTimestampIso(value: unknown): string | undefined {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return new Date(value).toISOString();
-  }
-  if (typeof value === "string" && value.trim().length > 0) {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return new Date(parsed).toISOString();
-    }
-  }
-  return undefined;
-}
-
-/**
- * In pi-subagents@0.90.0, top-level `thinking` is watchdog-only and ignored by
- * dispatch; child thinking overrides are passed as a `:<level>` suffix on `model`.
- */
-export function formatRpcModelWithThinking(
-  model?: string,
-  thinking?: string,
-): string | undefined {
-  const trimmedModel = typeof model === "string" ? model.trim() : "";
-  if (!trimmedModel) return undefined;
-
-  const trimmedThinking = typeof thinking === "string" ? thinking.trim() : "";
-  if (
-    trimmedThinking &&
-    VALID_THINKING_LEVELS.has(
-      trimmedThinking as
-        | "off"
-        | "minimal"
-        | "low"
-        | "medium"
-        | "high"
-        | "xhigh"
-        | "max",
-    ) &&
-    !MODEL_THINKING_SUFFIX_RE.test(trimmedModel)
-  ) {
-    return `${trimmedModel}:${trimmedThinking}`;
-  }
-
-  return trimmedModel;
-}
-
-/**
- * Builds a strictly valid `SubagentFlatParams` payload for `subagents:rpc:v1:request`
- * `spawn` (omitting delegation-only fields like `intercomBridge` and watchdog-only `thinking`).
- */
-export function buildRpcSpawnParams(
-  req: SpawnRequest,
-  opts?: { timeoutMs?: number },
-): Record<string, unknown> {
-  const params: Record<string, unknown> = {
-    agent: req.agent,
-    task: req.task,
-    cwd: req.cwd,
-    context: "fresh",
-    async: true,
-    acceptance: false,
-  };
-
-  if (typeof req.label === "string") {
-    const label = req.label.trim().slice(0, MAX_RPC_LABEL_LEN);
-    if (label.length > 0) {
-      params.label = label;
-    }
-  }
-
-  const formattedModel = formatRpcModelWithThinking(req.model, req.thinking);
-  if (formattedModel !== undefined) {
-    params.model = formattedModel;
-  }
-
-  if (
-    opts?.timeoutMs !== undefined &&
-    Number.isInteger(opts.timeoutMs) &&
-    opts.timeoutMs >= 1 &&
-    opts.timeoutMs <= 2_147_483_647
-  ) {
-    params.timeoutMs = opts.timeoutMs;
-  }
-
-  if (req.toolBudget !== undefined) {
-    const hard = Math.max(1, Math.floor(req.toolBudget.hard));
-    const budget: Record<string, unknown> = { hard };
-    if (req.toolBudget.soft !== undefined) {
-      const soft = Math.floor(req.toolBudget.soft);
-      if (soft >= 1 && soft <= hard) {
-        budget.soft = soft;
-      }
-    }
-    if (req.toolBudget.block !== undefined) {
-      budget.block = Array.isArray(req.toolBudget.block)
-        ? [...req.toolBudget.block]
-        : req.toolBudget.block;
-    }
-    params.toolBudget = budget;
-  }
-
-  if (req.troopBinding !== undefined) {
-    const bindingPayload: Record<string, unknown> = {
-      runId: req.troopBinding.runId,
-      taskId: req.troopBinding.taskId,
-      attempt: req.troopBinding.attempt,
-      token: req.troopBinding.token,
-      transport: req.troopBinding.transport,
-    };
-    if (req.troopBinding.socketPath !== undefined) {
-      bindingPayload.socketPath = req.troopBinding.socketPath;
-    }
-    params.extensionBindings = {
-      "pi-troop/1": bindingPayload,
-    };
-  }
-
-  return params;
-}
-
-export function mapRpcStatusState(
-  raw: string | undefined,
-): RunnerStatusSnapshot["state"] {
-  if (!raw || typeof raw !== "string") return "unknown";
-  switch (raw.trim().toLowerCase()) {
-    case "queued":
-    case "pending":
-      return "queued";
-    case "running":
-    case "stopping":
-      return "running";
-    case "complete":
-    case "completed":
-      return "completed";
-    case "stopped":
-    case "paused":
-    case "cancelled":
-    case "canceled":
-    case "interrupted":
-      return "stopped";
-    case "failed":
-    case "rejected":
-    case "partial":
-    case "error":
-      return "failed";
-    default:
-      return "unknown";
-  }
-}
-
-function isTerminalState(state: RunnerStatusSnapshot["state"]): boolean {
-  return state === "completed" || state === "failed" || state === "stopped";
-}
-
-export function mapRpcUsage(raw: unknown): RunUsage | undefined {
-  if (!isRecord(raw)) return undefined;
-
-  const inputTokens =
-    finiteNonNeg(raw.inputTokens) ?? finiteNonNeg(raw.input);
-  const outputTokens =
-    finiteNonNeg(raw.outputTokens) ?? finiteNonNeg(raw.output);
-  const costUsd =
-    finiteNonNeg(raw.costUsd) ??
-    finiteNonNeg(raw.cost) ??
-    finiteNonNeg(raw.totalCostUsd);
-  const cacheReadTokens =
-    finiteNonNeg(raw.cacheReadTokens) ?? finiteNonNeg(raw.cacheRead);
-  const cacheWriteTokens =
-    finiteNonNeg(raw.cacheWriteTokens) ?? finiteNonNeg(raw.cacheWrite);
-  const turns = finiteNonNeg(raw.turns);
-
-  if (
-    inputTokens === undefined &&
-    outputTokens === undefined &&
-    costUsd === undefined &&
-    cacheReadTokens === undefined &&
-    cacheWriteTokens === undefined &&
-    turns === undefined
-  ) {
-    return undefined;
-  }
-
-  const usage: RunUsage = {
-    inputTokens: inputTokens ?? 0,
-    outputTokens: outputTokens ?? 0,
-    costUsd: costUsd ?? 0,
-  };
-  if (cacheReadTokens !== undefined) usage.cacheReadTokens = cacheReadTokens;
-  if (cacheWriteTokens !== undefined) usage.cacheWriteTokens = cacheWriteTokens;
-  if (turns !== undefined) usage.turns = turns;
-  return usage;
-}
-
-function findSnapshotRun(
-  data: Record<string, unknown>,
-  resolvedRunId: string,
-  alias: string,
-): Record<string, unknown> | undefined {
-  const asyncSnapshot = isRecord(data.asyncSnapshot)
-    ? data.asyncSnapshot
-    : undefined;
-  const runs = Array.isArray(asyncSnapshot?.runs)
-    ? asyncSnapshot.runs
-    : undefined;
-  if (!runs) return undefined;
-
-  for (const item of runs) {
-    if (!isRecord(item)) continue;
-    if (
-      item.id === resolvedRunId ||
-      item.runId === resolvedRunId ||
-      item.id === alias ||
-      item.toolCallId === alias
-    ) {
-      return item;
-    }
-  }
-  return undefined;
-}
-
-/**
- * Parses a `subagents:rpc:v1:request` `status` reply.
- *
- * State resolution:
- * - In `pi-subagents@0.90.0`, targeted `status` reconciles `data.text`
- *   (`/^State:\s*(\S+)/m`) from disk `status.json`, while
- *   `data.asyncSnapshot.runs[]` can still hold a stale in-memory
- *   `"queued"` / `"running"` state until async delivery catches up.
- * - Any terminal state (`completed` / `failed` / `stopped`) from
- *   `data.details.state` or `data.text` ALWAYS wins over a non-terminal
- *   `data.asyncSnapshot` state.
- * - When all present states are non-terminal, precedence falls back to
- *   `data.asyncSnapshot.runs[]` > `data.details.state` > `data.text`.
- */
-export function parseRpcStatusReply(
-  runIdOrAlias: string,
-  data: unknown,
-): RunnerStatusSnapshot {
-  if (!isRecord(data)) {
-    return { runId: runIdOrAlias, state: "unknown" };
-  }
-
-  const details = isRecord(data.details) ? data.details : undefined;
-  const detailsRunId =
-    typeof details?.runId === "string" && details.runId.trim().length > 0
-      ? details.runId.trim()
-      : typeof details?.asyncId === "string" && details.asyncId.trim().length > 0
-        ? details.asyncId.trim()
-        : undefined;
-
-  let resolvedRunId = detailsRunId ?? runIdOrAlias;
-  const snapshotRun = findSnapshotRun(data, resolvedRunId, runIdOrAlias);
-  if (!detailsRunId && typeof snapshotRun?.id === "string" && snapshotRun.id) {
-    resolvedRunId = snapshotRun.id;
-  }
-
-  const rawSnapshotState =
-    typeof snapshotRun?.state === "string"
-      ? snapshotRun.state
-      : typeof snapshotRun?.status === "string"
-        ? snapshotRun.status
-        : undefined;
-  const rawDetailsState =
-    typeof details?.state === "string"
-      ? details.state
-      : typeof details?.status === "string"
-        ? details.status
-        : undefined;
-  let rawTextState: string | undefined;
-  if (typeof data.text === "string") {
-    const match = /^State:\s*(\S+)/m.exec(data.text);
-    if (match?.[1]) {
-      rawTextState = match[1];
-    }
-  }
-
-  const snapshotState = mapRpcStatusState(rawSnapshotState);
-  const detailsState = mapRpcStatusState(rawDetailsState);
-  const textState = mapRpcStatusState(rawTextState);
-
-  let state: RunnerStatusSnapshot["state"] = "unknown";
-  if (isTerminalState(detailsState)) {
-    state = detailsState;
-  } else if (isTerminalState(textState)) {
-    state = textState;
-  } else if (isTerminalState(snapshotState)) {
-    state = snapshotState;
-  } else if (snapshotState !== "unknown") {
-    state = snapshotState;
-  } else if (detailsState !== "unknown") {
-    state = detailsState;
-  } else {
-    state = textState;
-  }
-
-  // Fallback: extract `Run: <id>` from text if details omitted runId.
-  if (resolvedRunId === runIdOrAlias && typeof data.text === "string") {
-    const runMatch = /^Run:\s*(\S+)/m.exec(data.text);
-    if (runMatch?.[1]) {
-      resolvedRunId = runMatch[1];
-    }
-  }
-
-  const lastActivityAt =
-    normalizeTimestampIso(snapshotRun?.lastActivityAt) ??
-    normalizeTimestampIso(snapshotRun?.updatedAt) ??
-    normalizeTimestampIso(snapshotRun?.lastUpdate) ??
-    normalizeTimestampIso(details?.lastActivityAt) ??
-    normalizeTimestampIso(details?.updatedAt);
-
-  const usage =
-    mapRpcUsage(details?.usage) ??
-    mapRpcUsage(snapshotRun?.usage) ??
-    mapRpcUsage(snapshotRun?.tokens);
-
-  const snapshot: RunnerStatusSnapshot = {
-    runId: resolvedRunId,
-    state,
-  };
-  if (usage) snapshot.usage = usage;
-  if (lastActivityAt) snapshot.lastActivityAt = lastActivityAt;
-  return snapshot;
-}
-
-function extractAsyncCompleteOutput(
-  payload: Record<string, unknown>,
-): string | undefined {
-  const results = Array.isArray(payload.results) ? payload.results : [];
-  const first = isRecord(results[0]) ? results[0] : undefined;
-  const candidates = [
-    first?.output,
-    first?.summary,
-    payload.output,
-    payload.summary,
-  ];
-  for (const c of candidates) {
-    if (typeof c === "string" && c.trim().length > 0) {
-      return c;
-    }
-  }
-  return undefined;
-}
-
-function extractAsyncCompleteError(
-  payload: Record<string, unknown>,
-): string | undefined {
-  const results = Array.isArray(payload.results) ? payload.results : [];
-  const first = isRecord(results[0]) ? results[0] : undefined;
-  const candidates = [payload.error, first?.error];
-  for (const c of candidates) {
-    if (typeof c === "string" && c.trim().length > 0) {
-      return c.trim();
-    }
-  }
-  return undefined;
-}
-
-function extractAsyncCompleteUsage(
-  payload: Record<string, unknown>,
-): RunUsage | undefined {
-  const results = Array.isArray(payload.results) ? payload.results : [];
-  const first = isRecord(results[0]) ? results[0] : undefined;
-  return mapRpcUsage(first?.usage) ?? mapRpcUsage(payload.usage);
-}
-
-function classifyAsyncCompleteOutcome(
-  payload: Record<string, unknown>,
-): "completed" | "stopped" | "failed" {
-  const results = Array.isArray(payload.results) ? payload.results : [];
-  const first = isRecord(results[0]) ? results[0] : undefined;
-
-  const stoppedFlags =
-    payload.stopped === true ||
-    payload.interrupted === true ||
-    first?.stopped === true ||
-    first?.interrupted === true;
-  if (stoppedFlags) return "stopped";
-
-  const rawStatus =
-    (typeof payload.status === "string" ? payload.status : undefined) ??
-    (typeof payload.state === "string" ? payload.state : undefined) ??
-    (typeof first?.status === "string" ? first.status : undefined) ??
-    (typeof first?.state === "string" ? first.state : undefined);
-
-  if (rawStatus) {
-    const mapped = mapRpcStatusState(rawStatus);
-    if (mapped === "stopped") return "stopped";
-    if (mapped === "completed") return "completed";
-    if (mapped === "failed") return "failed";
-  }
-
-  if (payload.success === true || first?.success === true) {
-    return "completed";
-  }
-  return "failed";
-}
-
 export class PiSubagentsRpcClient {
   private readonly pi: RpcPiLike;
   private readonly rpcTimeoutMs: number;
@@ -585,6 +118,7 @@ export class PiSubagentsRpcClient {
   >();
 
   private readonly listeners = new Set<(event: RunnerEvent) => void>();
+  private readonly activeCallCancels = new Set<() => void>();
   private readyUnsub?: () => void;
   private eventUnsubs: Array<() => void> = [];
   private jobsChangedTimer?: ReturnType<typeof setTimeout>;
@@ -600,8 +134,8 @@ export class PiSubagentsRpcClient {
       options?.jobsChangedCoalesceMs ?? DEFAULT_JOBS_CHANGED_COALESCE_MS;
     this.onJobsChanged = options?.onJobsChanged;
 
-    // Subscribe BEFORE any spawn/status calls so events arriving mid-reconcile
-    // or synchronously during spawn are never dropped.
+    // Subscribe BEFORE any spawn/status calls so synchronous or mid-reconcile
+    // events are never dropped.
     this.readyUnsub = this.pi.events.on(SUBAGENT_RPC_READY_EVENT, (data) => {
       this.handleReady(data);
     });
@@ -635,6 +169,9 @@ export class PiSubagentsRpcClient {
     const data = await this.call<SubagentRpcPingData>("ping", undefined, {
       timeoutMs,
     });
+    if (this.disposed) {
+      return data;
+    }
     this.applyPingData(data);
     return data;
   }
@@ -671,6 +208,7 @@ export class PiSubagentsRpcClient {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       const cleanup = (): void => {
+        this.activeCallCancels.delete(cancelOnDispose);
         if (timer !== undefined) {
           clearTimeout(timer);
           timer = undefined;
@@ -685,12 +223,26 @@ export class PiSubagentsRpcClient {
         }
       };
 
+      const cancelOnDispose = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new SubagentRpcCallError(
+            method,
+            "disposed",
+            `PiSubagentsRpcClient disposed while "${method}" was in flight`,
+          ),
+        );
+      };
+      this.activeCallCancels.add(cancelOnDispose);
+
       unsub = this.pi.events.on(replyChannel, (raw) => {
         if (settled) return;
         settled = true;
         cleanup();
 
-        if (!isRecord(raw)) {
+        if (!isPlainObject(raw)) {
           reject(
             new SubagentRpcCallError(
               method,
@@ -708,11 +260,11 @@ export class PiSubagentsRpcClient {
         }
 
         const errCode =
-          isRecord(reply.error) && typeof reply.error.code === "string"
+          isPlainObject(reply.error) && typeof reply.error.code === "string"
             ? reply.error.code
             : "execution_failed";
         const errMsg =
-          isRecord(reply.error) && typeof reply.error.message === "string"
+          isPlainObject(reply.error) && typeof reply.error.message === "string"
             ? reply.error.message
             : `pi-subagents RPC "${method}" failed`;
         reject(new SubagentRpcCallError(method, errCode, errMsg));
@@ -738,9 +290,7 @@ export class PiSubagentsRpcClient {
         method,
         source: { extension: "pi-troop" },
       };
-      if (params !== undefined) {
-        envelope.params = params;
-      }
+      if (params !== undefined) envelope.params = params;
 
       try {
         this.pi.events.emit(SUBAGENT_RPC_REQUEST_EVENT, envelope);
@@ -757,7 +307,7 @@ export class PiSubagentsRpcClient {
   async spawn(req: SpawnRequest): Promise<{ runId: string }> {
     await this.ensureReady();
 
-    const toolCallId = `rpc-spawn-${req.requestId}`;
+    const toolCallId = `${RPC_SPAWN_TOOL_CALL_PREFIX}${req.requestId}`;
     const entry: TrackedRpcRun = {
       requestId: req.requestId,
       toolCallId,
@@ -779,8 +329,7 @@ export class PiSubagentsRpcClient {
 
     let data: unknown;
     try {
-      // Pass req.requestId as the RPC requestId so pi-subagents tags the run
-      // with toolCallId = "rpc-spawn-" + req.requestId for crash recovery.
+      // Pass req.requestId as RPC requestId so pi-subagents tags toolCallId = "rpc-spawn-" + req.requestId.
       data = await this.call("spawn", params, {
         requestId: req.requestId,
         timeoutMs: this.rpcTimeoutMs,
@@ -790,7 +339,10 @@ export class PiSubagentsRpcClient {
       throw err;
     }
 
-    const details = isRecord(data) && isRecord(data.details) ? data.details : undefined;
+    const details =
+      isPlainObject(data) && isPlainObject(data.details)
+        ? data.details
+        : undefined;
     const rawRunId =
       (typeof details?.runId === "string" && details.runId.trim()) ||
       (typeof details?.asyncId === "string" && details.asyncId.trim()) ||
@@ -822,10 +374,9 @@ export class PiSubagentsRpcClient {
         await this.ping(this.pingTimeoutMs);
       } catch {
         const local = this.resolveTrackedRun(runIdOrAlias);
-        if (local) {
-          return this.snapshotFromTracked(local, runIdOrAlias);
-        }
-        return { runId: runIdOrAlias, state: "unknown" };
+        return local
+          ? this.snapshotFromTracked(local, runIdOrAlias)
+          : { runId: runIdOrAlias, state: "unknown" };
       }
     }
 
@@ -834,15 +385,17 @@ export class PiSubagentsRpcClient {
 
     let data: unknown;
     try {
-      data = await this.call("status", { id: lookupId }, {
-        timeoutMs: this.rpcTimeoutMs,
-      });
+      data = await this.call(
+        "status",
+        { id: lookupId },
+        { timeoutMs: this.rpcTimeoutMs },
+      );
     } catch (err) {
       if (
         err instanceof SubagentRpcCallError &&
         (err.code === "not_found" || err.code === "timeout")
       ) {
-        const recent = this.findRecentUntrackedCompletion(runIdOrAlias);
+        const recent = this.recentUntrackedCompletions.get(runIdOrAlias);
         if (recent) {
           const snap: RunnerStatusSnapshot = {
             runId: recent.runId,
@@ -851,7 +404,7 @@ export class PiSubagentsRpcClient {
           if (recent.usage) snap.usage = { ...recent.usage };
           return snap;
         }
-        if (trackedBefore && isTerminalState(trackedBefore.state)) {
+        if (trackedBefore && isTerminalRunnerState(trackedBefore.state)) {
           return this.snapshotFromTracked(trackedBefore, runIdOrAlias);
         }
         return { runId: runIdOrAlias, state: "unknown" };
@@ -861,7 +414,7 @@ export class PiSubagentsRpcClient {
 
     const parsed = parseRpcStatusReply(lookupId, data);
     if (parsed.state === "unknown") {
-      const recent = this.findRecentUntrackedCompletion(runIdOrAlias);
+      const recent = this.recentUntrackedCompletions.get(runIdOrAlias);
       if (recent) {
         parsed.runId = recent.runId;
         parsed.state = recent.state;
@@ -869,9 +422,8 @@ export class PiSubagentsRpcClient {
       }
     }
 
-    // Populate child-scoped usage on terminal status if status reply omitted it.
-    if (isTerminalState(parsed.state) && !parsed.usage && parsed.runId) {
-      const recent = this.findRecentUntrackedCompletion(parsed.runId);
+    if (isTerminalRunnerState(parsed.state) && !parsed.usage && parsed.runId) {
+      const recent = this.recentUntrackedCompletions.get(parsed.runId);
       if (recent?.usage) {
         parsed.usage = { ...recent.usage };
       } else {
@@ -880,8 +432,6 @@ export class PiSubagentsRpcClient {
       }
     }
 
-    // Adopt live or recovered runs (e.g. after /reload) so subsequent async
-    // events, steer(), and stop() correlate cleanly.
     if (parsed.state !== "unknown" && parsed.runId) {
       const entry = this.adoptOrUpdateRun(parsed, runIdOrAlias, data);
       if (parsed.usage) entry.usage = { ...parsed.usage };
@@ -906,20 +456,14 @@ export class PiSubagentsRpcClient {
 
     const tracked = this.resolveTrackedRun(runId);
     const targetId = tracked?.runId ?? runId;
-    await this.call("steer", {
-      id: targetId,
-      message: trimmed,
-      mode: "steer",
-    });
+    await this.call("steer", { id: targetId, message: trimmed, mode: "steer" });
   }
 
   async stop(runId: string): Promise<void> {
     if (this.disposed) return;
 
     const tracked = this.resolveTrackedRun(runId);
-    if (tracked?.terminal) {
-      return;
-    }
+    if (tracked?.terminal) return;
 
     if (!this.ready) {
       try {
@@ -929,14 +473,11 @@ export class PiSubagentsRpcClient {
       }
     }
 
-    if (tracked) {
-      tracked.stopRequested = true;
-    }
+    if (tracked) tracked.stopRequested = true;
 
     const targetId = tracked?.runId ?? runId;
     try {
       // Reply { state: "stopping" } is an acceptance receipt, NOT terminal proof.
-      // Actual terminal transition arrives via asyncComplete or processTerminal.
       await this.call("stop", { id: targetId });
     } catch (err) {
       if (
@@ -954,14 +495,16 @@ export class PiSubagentsRpcClient {
     if (this.pingData?.capabilities?.cost === false) return undefined;
 
     try {
-      const data = await this.call<unknown>("cost", {}, {
-        timeoutMs: this.rpcTimeoutMs,
-      });
-      if (!isRecord(data) || !Array.isArray(data.children)) {
+      const data = await this.call<unknown>(
+        "cost",
+        {},
+        { timeoutMs: this.rpcTimeoutMs },
+      );
+      if (!isPlainObject(data) || !Array.isArray(data.children)) {
         return undefined;
       }
       for (const child of data.children) {
-        if (!isRecord(child)) continue;
+        if (!isPlainObject(child)) continue;
         if (child.runId === runId || child.id === runId) {
           return mapRpcUsage(child.usage);
         }
@@ -975,6 +518,11 @@ export class PiSubagentsRpcClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+
+    for (const cancel of [...this.activeCallCancels]) {
+      cancel();
+    }
+    this.activeCallCancels.clear();
 
     if (this.jobsChangedTimer !== undefined) {
       clearTimeout(this.jobsChangedTimer);
@@ -1004,7 +552,7 @@ export class PiSubagentsRpcClient {
   // -------------------------------------------------------------------------
 
   private handleReady(raw: unknown): void {
-    if (this.disposed || !isRecord(raw)) return;
+    if (this.disposed || !isPlainObject(raw)) return;
     this.applyPingData(raw as unknown as SubagentRpcPingData);
   }
 
@@ -1013,37 +561,24 @@ export class PiSubagentsRpcClient {
     this.ready = true;
 
     const ev = data.events;
-    if (!ev || !isRecord(ev)) return;
+    if (!ev || !isPlainObject(ev)) return;
+
+    const pick = (key: keyof SubagentRpcEventNames): string =>
+      typeof ev[key] === "string" && ev[key].trim()
+        ? ev[key].trim()
+        : this.eventNames[key];
 
     const nextNames: SubagentRpcEventNames = {
-      asyncStarted:
-        typeof ev.asyncStarted === "string" && ev.asyncStarted.trim()
-          ? ev.asyncStarted.trim()
-          : this.eventNames.asyncStarted,
-      childStatus:
-        typeof ev.childStatus === "string" && ev.childStatus.trim()
-          ? ev.childStatus.trim()
-          : this.eventNames.childStatus,
-      asyncComplete:
-        typeof ev.asyncComplete === "string" && ev.asyncComplete.trim()
-          ? ev.asyncComplete.trim()
-          : this.eventNames.asyncComplete,
-      processTerminal:
-        typeof ev.processTerminal === "string" && ev.processTerminal.trim()
-          ? ev.processTerminal.trim()
-          : this.eventNames.processTerminal,
-      jobsChanged:
-        typeof ev.jobsChanged === "string" && ev.jobsChanged.trim()
-          ? ev.jobsChanged.trim()
-          : this.eventNames.jobsChanged,
+      asyncStarted: pick("asyncStarted"),
+      childStatus: pick("childStatus"),
+      asyncComplete: pick("asyncComplete"),
+      processTerminal: pick("processTerminal"),
+      jobsChanged: pick("jobsChanged"),
     };
 
-    const changed =
-      nextNames.asyncStarted !== this.eventNames.asyncStarted ||
-      nextNames.childStatus !== this.eventNames.childStatus ||
-      nextNames.asyncComplete !== this.eventNames.asyncComplete ||
-      nextNames.processTerminal !== this.eventNames.processTerminal ||
-      nextNames.jobsChanged !== this.eventNames.jobsChanged;
+    const changed = (
+      Object.keys(nextNames) as Array<keyof SubagentRpcEventNames>
+    ).some((k) => nextNames[k] !== this.eventNames[k]);
 
     if (changed) {
       this.eventNames = nextNames;
@@ -1098,8 +633,8 @@ export class PiSubagentsRpcClient {
     const byToolCall = this.toolCallIdToRunId.get(runIdOrAlias);
     if (byToolCall) return this.runsByRunId.get(byToolCall);
 
-    if (runIdOrAlias.startsWith("rpc-spawn-")) {
-      const stripped = runIdOrAlias.slice("rpc-spawn-".length);
+    const stripped = stripRpcSpawnPrefix(runIdOrAlias);
+    if (stripped !== undefined) {
       const mapped = this.requestIdToRunId.get(stripped);
       if (mapped) return this.runsByRunId.get(mapped);
       const pending = this.pendingByRequestId.get(stripped);
@@ -1119,19 +654,16 @@ export class PiSubagentsRpcClient {
       this.resolveTrackedRun(runIdOrAlias);
 
     const details =
-      isRecord(rawData) && isRecord(rawData.details)
+      isPlainObject(rawData) && isPlainObject(rawData.details)
         ? rawData.details
         : undefined;
     const toolCallId =
       typeof details?.toolCallId === "string" && details.toolCallId.trim()
         ? details.toolCallId.trim()
-        : runIdOrAlias.startsWith("rpc-spawn-")
+        : runIdOrAlias.startsWith(RPC_SPAWN_TOOL_CALL_PREFIX)
           ? runIdOrAlias
           : undefined;
-    const derivedReqId =
-      toolCallId && toolCallId.startsWith("rpc-spawn-")
-        ? toolCallId.slice("rpc-spawn-".length)
-        : undefined;
+    const derivedReqId = toolCallId ? stripRpcSpawnPrefix(toolCallId) : undefined;
 
     if (!entry) {
       entry = {
@@ -1140,7 +672,7 @@ export class PiSubagentsRpcClient {
         toolCallId,
         state: snapshot.state,
         startedEmitted: snapshot.state !== "queued",
-        terminal: isTerminalState(snapshot.state),
+        terminal: isTerminalRunnerState(snapshot.state),
         stopRequested: false,
         reconcilingProcessTerminal: false,
       };
@@ -1149,9 +681,7 @@ export class PiSubagentsRpcClient {
       entry.runId = snapshot.runId;
       if (!entry.toolCallId && toolCallId) entry.toolCallId = toolCallId;
       if (!entry.requestId && derivedReqId) entry.requestId = derivedReqId;
-      if (!entry.terminal) {
-        entry.state = snapshot.state;
-      }
+      if (!entry.terminal) entry.state = snapshot.state;
       this.runsByRunId.set(snapshot.runId, entry);
     }
 
@@ -1191,14 +721,8 @@ export class PiSubagentsRpcClient {
     }
   }
 
-  private findRecentUntrackedCompletion(
-    runIdOrAlias: string,
-  ): RecentUntrackedCompletion | undefined {
-    return this.recentUntrackedCompletions.get(runIdOrAlias);
-  }
-
   private handleAsyncStarted(raw: unknown): void {
-    if (this.disposed || !isRecord(raw)) return;
+    if (this.disposed || !isPlainObject(raw)) return;
 
     const runId =
       typeof raw.id === "string" && raw.id.trim()
@@ -1220,12 +744,8 @@ export class PiSubagentsRpcClient {
     if (runId) {
       entry.runId = runId;
       this.runsByRunId.set(runId, entry);
-      if (entry.requestId) {
-        this.requestIdToRunId.set(entry.requestId, runId);
-      }
-      if (entry.toolCallId) {
-        this.toolCallIdToRunId.set(entry.toolCallId, runId);
-      }
+      if (entry.requestId) this.requestIdToRunId.set(entry.requestId, runId);
+      if (entry.toolCallId) this.toolCallIdToRunId.set(entry.toolCallId, runId);
     }
 
     entry.state = "running";
@@ -1233,18 +753,15 @@ export class PiSubagentsRpcClient {
 
     if (!entry.startedEmitted && entry.runId) {
       entry.startedEmitted = true;
-      const ev: RunnerEvent = {
-        type: "started",
-        runId: entry.runId,
-      };
+      const ev: RunnerEvent = { type: "started", runId: entry.runId };
       if (entry.requestId) ev.requestId = entry.requestId;
       if (entry.nodeId) ev.nodeId = entry.nodeId;
-      this.dispatch(ev);
+      dispatchRunnerEvent(this.listeners, ev);
     }
   }
 
   private handleChildStatus(raw: unknown): void {
-    if (this.disposed || !isRecord(raw)) return;
+    if (this.disposed || !isPlainObject(raw)) return;
     const runId =
       typeof raw.runId === "string" && raw.runId.trim()
         ? raw.runId.trim()
@@ -1256,9 +773,7 @@ export class PiSubagentsRpcClient {
 
     entry.lastActivityAt =
       normalizeTimestampIso(raw.ts) ?? new Date().toISOString();
-    if (entry.state === "queued") {
-      entry.state = "running";
-    }
+    if (entry.state === "queued") entry.state = "running";
 
     const statusLabel =
       typeof raw.status === "string" && raw.status.trim()
@@ -1276,7 +791,7 @@ export class PiSubagentsRpcClient {
     };
     if (entry.requestId) ev.requestId = entry.requestId;
     if (entry.nodeId) ev.nodeId = entry.nodeId;
-    this.dispatch(ev);
+    dispatchRunnerEvent(this.listeners, ev);
   }
 
   private handleJobsChanged(): void {
@@ -1297,7 +812,7 @@ export class PiSubagentsRpcClient {
   }
 
   private handleAsyncComplete(raw: unknown): void {
-    if (this.disposed || !isRecord(raw)) return;
+    if (this.disposed || !isPlainObject(raw)) return;
 
     const runId =
       typeof raw.runId === "string" && raw.runId.trim()
@@ -1319,8 +834,8 @@ export class PiSubagentsRpcClient {
     const error =
       outcome === "completed"
         ? undefined
-        : extractAsyncCompleteError(raw) ??
-          (outcome === "stopped" ? "stopped" : "failed");
+        : (extractAsyncCompleteError(raw) ??
+          (outcome === "stopped" ? "stopped" : "failed"));
     const directUsage = extractAsyncCompleteUsage(raw);
 
     if (!entry) {
@@ -1344,29 +859,20 @@ export class PiSubagentsRpcClient {
     entry.terminal = true;
     entry.state = outcome;
     entry.lastActivityAt = new Date().toISOString();
-    if (directUsage) {
-      entry.usage = { ...directUsage };
-    }
+    if (directUsage) entry.usage = { ...directUsage };
 
-    // Cancel any pending processTerminal grace or re-poll wait immediately
-    // after marking entry.terminal so any in-flight reconcile aborts cleanly.
     this.clearProcessTerminalWait(entry);
 
     const emitTerminal = (usage?: RunUsage): void => {
       if (this.disposed) return;
-      if (usage) {
-        entry.usage = { ...usage };
-      }
-      const ev: RunnerEvent = {
-        type: outcome,
-        runId: effectiveRunId,
-      };
+      if (usage) entry.usage = { ...usage };
+      const ev: RunnerEvent = { type: outcome, runId: effectiveRunId };
       if (entry.requestId) ev.requestId = entry.requestId;
       if (entry.nodeId) ev.nodeId = entry.nodeId;
       if (output !== undefined) ev.output = output;
       if (error !== undefined) ev.error = error;
       if (usage !== undefined) ev.usage = usage;
-      this.dispatch(ev);
+      dispatchRunnerEvent(this.listeners, ev);
     };
 
     if (directUsage || !effectiveRunId || !this.ready) {
@@ -1394,9 +900,7 @@ export class PiSubagentsRpcClient {
     entry: TrackedRpcRun,
     delayMs: number,
   ): Promise<void> {
-    if (this.disposed || entry.terminal) {
-      return Promise.resolve();
-    }
+    if (this.disposed || entry.terminal) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let settled = false;
       const finish = (): void => {
@@ -1419,15 +923,13 @@ export class PiSubagentsRpcClient {
   }
 
   private handleProcessTerminal(raw: unknown): void {
-    if (this.disposed || !isRecord(raw)) return;
+    if (this.disposed || !isPlainObject(raw)) return;
     const runId =
       typeof raw.runId === "string" && raw.runId.trim()
         ? raw.runId.trim()
         : undefined;
     const state = typeof raw.state === "string" ? raw.state : undefined;
-    if (!runId || (state !== "observed" && state !== "unknown")) {
-      return;
-    }
+    if (!runId || (state !== "observed" && state !== "unknown")) return;
 
     const entry = this.resolveTrackedRun(runId);
     if (!entry || entry.terminal) return;
@@ -1483,17 +985,15 @@ export class PiSubagentsRpcClient {
 
         let nonTerminal = false;
         try {
-          const data = await this.call("status", { id: runId }, {
-            timeoutMs: this.rpcTimeoutMs,
-          });
+          const data = await this.call(
+            "status",
+            { id: runId },
+            { timeoutMs: this.rpcTimeoutMs },
+          );
           if (this.disposed || entry.terminal) return;
           const snap = parseRpcStatusReply(runId, data);
           if (snap.usage) usage = snap.usage;
-          if (
-            snap.state === "completed" ||
-            snap.state === "stopped" ||
-            snap.state === "failed"
-          ) {
+          if (isTerminalRunnerState(snap.state)) {
             finalState = snap.state;
             break;
           }
@@ -1503,24 +1003,16 @@ export class PiSubagentsRpcClient {
             break;
           }
         } catch {
-          // Fall back to stopRequested / failed classification below.
           break;
         }
 
-        if (!nonTerminal || attempt >= MAX_PROCESS_TERMINAL_REPOLLS) {
-          break;
-        }
-
+        if (!nonTerminal || attempt >= MAX_PROCESS_TERMINAL_REPOLLS) break;
         await this.waitForProcessTerminalDelay(entry, repollDelayMs);
         if (this.disposed || entry.terminal) return;
       }
 
       if (this.disposed || entry.terminal) return;
-
-      if (!usage) {
-        usage = await this.lookupChildUsage(runId);
-      }
-
+      if (!usage) usage = await this.lookupChildUsage(runId);
       if (this.disposed || entry.terminal) return;
 
       entry.terminal = true;
@@ -1540,15 +1032,9 @@ export class PiSubagentsRpcClient {
           : `Detached worker terminated without completion payload (${diagnostic})`;
       }
       if (usage) ev.usage = usage;
-      this.dispatch(ev);
+      dispatchRunnerEvent(this.listeners, ev);
     } finally {
       entry.reconcilingProcessTerminal = false;
-    }
-  }
-
-  private dispatch(event: RunnerEvent): void {
-    for (const listener of [...this.listeners]) {
-      listener(event);
     }
   }
 }

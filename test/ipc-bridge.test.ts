@@ -1138,4 +1138,51 @@ process.stdout.write("SHUTDOWN_ALIVE\\n");
     assert.equal(sharedState.entries.length, 1);
     assert.equal(sharedState.proposals.length, 1);
   });
+
+  it("supports static UnixSocketBridgeClient.call and safely handles non-serializable handler results", async () => {
+    const tmpDir = createShortTmpDir("pt-static-");
+    tempDirs.push(tmpDir);
+    const socketPath = resolveBridgeSocketPath("/repo/static", "run-static", {
+      env: { PI_TROOP_SOCK_DIR: tmpDir },
+    });
+
+    const { handler } = createInMemoryBridgeHandler();
+    let returnCircular = false;
+    const wrappedHandler: BridgeHandler = {
+      ...handler,
+      async readBlackboard(token, params) {
+        if (returnCircular) {
+          const circular: Record<string, unknown> = { ok: true };
+          circular.self = circular;
+          return circular as unknown as Awaited<
+            ReturnType<BridgeHandler["readBlackboard"]>
+          >;
+        }
+        return handler.readBlackboard(token, params);
+      },
+    };
+    const server = new UnixSocketBridgeServer({
+      socketPath,
+      handler: wrappedHandler,
+    });
+    servers.push(server);
+    await server.start();
+
+    assert.equal(Object.hasOwn(UnixSocketBridgeClient, "call"), true);
+    const res = await UnixSocketBridgeClient.call<{
+      contractVersion: number;
+      entries: unknown[];
+    }>(socketPath, "tok-valid-1", "readBlackboard", {});
+    assert.equal(res.contractVersion, 1);
+    assert.deepEqual(res.entries, []);
+
+    returnCircular = true;
+    await assert.rejects(
+      () => UnixSocketBridgeClient.call(socketPath, "tok-valid-1", "readBlackboard", {}),
+      (err: unknown) =>
+        err instanceof BridgeIpcClientError &&
+        err.code === "handler_error" &&
+        /serialize/i.test(err.message),
+    );
+  });
 });

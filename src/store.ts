@@ -5,11 +5,10 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
-  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { assertNoForbiddenProposalFields } from "./bridge.ts";
 import {
   DEFAULT_PROTECTED_PATHS,
   VALID_ID_REGEX,
@@ -18,14 +17,27 @@ import {
   sha256,
 } from "./config.ts";
 import { validateDag } from "./dag.ts";
+import { writeFileAtomic } from "./io.ts";
 import type { PathMatchOptions } from "./paths.ts";
+import {
+  SCHEMA_SQL,
+  ensureAdditiveColumns,
+  rowToAttempt,
+  rowToBlackboardEntry,
+  rowToProposedTask,
+  rowToSwarmRun,
+  rowToTaskNode,
+  type AttemptRow,
+  type BlackboardRow,
+  type ProposalRow,
+  type RunRow,
+  type TaskRow,
+} from "./store-schema.ts";
 import type {
-  AttemptOutcome,
   BlackboardEntry,
   BlackboardEntryKind,
   BlackboardEntryStatus,
   BudgetState,
-  TroopEvent,
   PauseReason,
   ProposalStatus,
   ProposedTask,
@@ -36,9 +48,10 @@ import type {
   TaskAttempt,
   TaskNode,
   TaskStatus,
-  VerifierVerdict,
+  TroopEvent,
   WorkerRetryContext,
 } from "./types.ts";
+import { integrationBranch } from "./worktree/git.ts";
 
 export const MAX_BLACKBOARD_SUMMARY_LENGTH = 2048;
 export const MAX_BLACKBOARD_ENTRIES_PER_ATTEMPT = 32;
@@ -50,132 +63,6 @@ const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set([
   "failed",
   "aborted",
 ]);
-
-const SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS runs (
-  id TEXT PRIMARY KEY,
-  schema_version INTEGER NOT NULL,
-  goal TEXT NOT NULL,
-  base_commit TEXT NOT NULL,
-  integration_branch TEXT NOT NULL,
-  expected_integration_sha TEXT NOT NULL,
-  contract_version INTEGER NOT NULL,
-  contract_sha256 TEXT NOT NULL,
-  status TEXT NOT NULL,
-  pause_reason TEXT,
-  last_escalated_task_id TEXT,
-  config_json TEXT NOT NULL,
-  budget_json TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  ord INTEGER NOT NULL,
-  title TEXT NOT NULL,
-  description TEXT NOT NULL,
-  depends_on_json TEXT NOT NULL,
-  owned_paths_json TEXT NOT NULL,
-  acceptance_criteria_json TEXT NOT NULL,
-  verify_commands_json TEXT,
-  skip_per_merge_verify INTEGER NOT NULL DEFAULT 0,
-  skip_verifier INTEGER NOT NULL DEFAULT 0,
-  proposal_depth INTEGER NOT NULL DEFAULT 0,
-  lease_held INTEGER NOT NULL DEFAULT 0,
-  unblock_dependents_on_skip INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL,
-  active_contract_version INTEGER,
-  integrated_contract_version INTEGER,
-  retry_reset_attempt INTEGER,
-  pending_spawn_request_id TEXT,
-  active_run_id TEXT,
-  attempt_base_sha TEXT,
-  worktree_path TEXT,
-  worktree_branch TEXT,
-  candidate_commit_sha TEXT,
-  retry_context_json TEXT
-);
-
-CREATE TABLE IF NOT EXISTS attempts (
-  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  attempt INTEGER NOT NULL,
-  run_id TEXT,
-  contract_version INTEGER NOT NULL,
-  base_integration_sha TEXT NOT NULL,
-  attempt_base_sha TEXT NOT NULL,
-  verified_integration_sha TEXT,
-  worker_head_sha TEXT,
-  outcome TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  verdict_json TEXT,
-  started_at TEXT NOT NULL,
-  ended_at TEXT NOT NULL,
-  PRIMARY KEY (task_id, attempt)
-);
-
-CREATE TABLE IF NOT EXISTS blackboard (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  id TEXT NOT NULL UNIQUE,
-  task_id TEXT NOT NULL,
-  attempt INTEGER,
-  status TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  paths_json TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_blackboard_task_attempt
-  ON blackboard(task_id, attempt);
-
-CREATE TABLE IF NOT EXISTS active_tokens (
-  token TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  attempt INTEGER NOT NULL,
-  created_at TEXT NOT NULL,
-  revoked_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_active_tokens_task
-  ON active_tokens(task_id, attempt);
-
-CREATE TABLE IF NOT EXISTS proposals (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  id TEXT NOT NULL UNIQUE,
-  proposed_by_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  proposed_by_attempt INTEGER NOT NULL,
-  title TEXT NOT NULL,
-  description TEXT NOT NULL,
-  depends_on_json TEXT NOT NULL,
-  blocks_json TEXT,
-  owned_paths_json TEXT NOT NULL,
-  acceptance_criteria_json TEXT NOT NULL,
-  rationale TEXT NOT NULL,
-  status TEXT NOT NULL,
-  rejection_reason TEXT,
-  admitted_task_id TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_proposals_task_attempt
-  ON proposals(proposed_by_task_id, proposed_by_attempt);
-
-CREATE INDEX IF NOT EXISTS idx_proposals_status
-  ON proposals(status);
-
-CREATE TABLE IF NOT EXISTS proposal_holds (
-  proposal_id TEXT NOT NULL REFERENCES proposals(id) ON DELETE CASCADE,
-  target_task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  created_at TEXT NOT NULL,
-  PRIMARY KEY (proposal_id, target_task_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_proposal_holds_target
-  ON proposal_holds(target_task_id);
-`;
 
 export interface CreateRunInput {
   goal: string;
@@ -306,96 +193,6 @@ export interface UpdateProposalStatusPatch {
   updatedAt?: string;
 }
 
-interface RunRow {
-  id: string;
-  schema_version: number;
-  goal: string;
-  base_commit: string;
-  integration_branch: string;
-  expected_integration_sha: string;
-  contract_version: number;
-  contract_sha256: string;
-  status: string;
-  pause_reason: string | null;
-  config_json: string;
-  budget_json: string;
-  created_at: string;
-  updated_at: string;
-}
-
-interface TaskRow {
-  id: string;
-  ord: number;
-  title: string;
-  description: string;
-  depends_on_json: string;
-  owned_paths_json: string;
-  acceptance_criteria_json: string;
-  verify_commands_json: string | null;
-  skip_per_merge_verify: number;
-  skip_verifier: number;
-  proposal_depth: number;
-  lease_held: number;
-  unblock_dependents_on_skip: number;
-  status: string;
-  active_contract_version: number | null;
-  integrated_contract_version: number | null;
-  retry_reset_attempt: number | null;
-  pending_spawn_request_id: string | null;
-  active_run_id: string | null;
-  attempt_base_sha: string | null;
-  worktree_path: string | null;
-  worktree_branch: string | null;
-  candidate_commit_sha: string | null;
-}
-
-interface AttemptRow {
-  task_id: string;
-  attempt: number;
-  run_id: string | null;
-  contract_version: number;
-  base_integration_sha: string;
-  attempt_base_sha: string;
-  verified_integration_sha: string | null;
-  worker_head_sha: string | null;
-  outcome: string;
-  summary: string;
-  verdict_json: string | null;
-  started_at: string;
-  ended_at: string;
-}
-
-interface BlackboardRow {
-  seq: number;
-  id: string;
-  task_id: string;
-  attempt: number | null;
-  status: string;
-  kind: string;
-  summary: string;
-  paths_json: string | null;
-  created_at: string;
-}
-
-interface ProposalRow {
-  seq: number;
-  id: string;
-  proposed_by_task_id: string;
-  proposed_by_attempt: number;
-  title: string;
-  description: string;
-  depends_on_json: string;
-  blocks_json: string | null;
-  owned_paths_json: string;
-  acceptance_criteria_json: string;
-  rationale: string;
-  status: string;
-  rejection_reason: string | null;
-  admitted_task_id: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
 export function isRunTerminal(status: RunStatus): boolean {
   return TERMINAL_RUN_STATUSES.has(status);
 }
@@ -409,153 +206,6 @@ export function getRunDir(repoRoot: string, runId: string): string {
   return path.join(getTroopDir(repoRoot), runId);
 }
 
-function rowToSwarmRun(row: RunRow): SwarmRun {
-  if (row.schema_version !== 1) {
-    throw new Error(
-      `Unsupported pi-troop schemaVersion ${row.schema_version} for run "${row.id}"`,
-    );
-  }
-  const run: SwarmRun = {
-    schemaVersion: 1,
-    id: row.id,
-    goal: row.goal,
-    baseCommit: row.base_commit,
-    integrationBranch: row.integration_branch,
-    expectedIntegrationSha: row.expected_integration_sha,
-    contractVersion: row.contract_version,
-    contractSha256: row.contract_sha256,
-    status: row.status as RunStatus,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    config: resolveRunConfig(JSON.parse(row.config_json) as Partial<RunConfig>),
-    budget: JSON.parse(row.budget_json) as BudgetState,
-  };
-  if (row.pause_reason !== null) {
-    run.pauseReason = row.pause_reason as PauseReason;
-  }
-  return run;
-}
-
-function rowToAttempt(row: AttemptRow): TaskAttempt {
-  const attempt: TaskAttempt = {
-    attempt: row.attempt,
-    contractVersion: row.contract_version,
-    baseIntegrationSha: row.base_integration_sha,
-    attemptBaseSha: row.attempt_base_sha,
-    outcome: row.outcome as AttemptOutcome,
-    summary: row.summary,
-    startedAt: row.started_at,
-    endedAt: row.ended_at,
-  };
-  if (row.run_id !== null) attempt.runId = row.run_id;
-  if (row.verified_integration_sha !== null) {
-    attempt.verifiedIntegrationSha = row.verified_integration_sha;
-  }
-  if (row.worker_head_sha !== null) attempt.workerHeadSha = row.worker_head_sha;
-  if (row.verdict_json !== null) {
-    attempt.verdict = JSON.parse(row.verdict_json) as VerifierVerdict;
-  }
-  return attempt;
-}
-
-function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
-  const node: TaskNode = {
-    id: row.id,
-    title: row.title,
-    description: row.description,
-    dependsOn: JSON.parse(row.depends_on_json) as string[],
-    ownedPaths: JSON.parse(row.owned_paths_json) as string[],
-    acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
-    proposalDepth: row.proposal_depth,
-    leaseHeld: row.lease_held !== 0,
-    status: row.status as TaskStatus,
-    attempts,
-  };
-  if (row.verify_commands_json !== null) {
-    node.verifyCommands = JSON.parse(row.verify_commands_json) as string[];
-  }
-  if (row.skip_per_merge_verify !== 0) {
-    node.skipPerMergeVerify = true;
-  }
-  if (row.skip_verifier !== 0) {
-    node.skipVerifier = true;
-  }
-  if (row.unblock_dependents_on_skip !== 0) {
-    node.unblockDependentsOnSkip = true;
-  }
-  if (row.active_contract_version !== null) {
-    node.activeContractVersion = row.active_contract_version;
-  }
-  if (row.integrated_contract_version !== null) {
-    node.integratedContractVersion = row.integrated_contract_version;
-  }
-  if (row.retry_reset_attempt !== null) {
-    node.retryResetAttempt = row.retry_reset_attempt;
-  }
-  if (row.pending_spawn_request_id !== null) {
-    node.pendingSpawnRequestId = row.pending_spawn_request_id;
-  }
-  if (row.active_run_id !== null) {
-    node.activeRunId = row.active_run_id;
-  }
-  if (row.attempt_base_sha !== null) {
-    node.attemptBaseSha = row.attempt_base_sha;
-  }
-  if (row.worktree_path !== null) {
-    node.worktreePath = row.worktree_path;
-  }
-  if (row.worktree_branch !== null) {
-    node.worktreeBranch = row.worktree_branch;
-  }
-  if (row.candidate_commit_sha !== null) {
-    node.candidateCommitSha = row.candidate_commit_sha;
-  }
-  return node;
-}
-
-function rowToBlackboardEntry(row: BlackboardRow): BlackboardEntry {
-  const entry: BlackboardEntry = {
-    id: row.id,
-    taskId: row.task_id,
-    status: row.status as BlackboardEntryStatus,
-    kind: row.kind as BlackboardEntryKind,
-    summary: row.summary,
-    createdAt: row.created_at,
-  };
-  if (row.attempt !== null) entry.attempt = row.attempt;
-  if (row.paths_json !== null) {
-    entry.paths = JSON.parse(row.paths_json) as string[];
-  }
-  return entry;
-}
-
-function rowToProposedTask(row: ProposalRow): ProposedTask {
-  const proposal: ProposedTask = {
-    id: row.id,
-    proposedByTaskId: row.proposed_by_task_id,
-    proposedByAttempt: row.proposed_by_attempt,
-    title: row.title,
-    description: row.description,
-    dependsOn: JSON.parse(row.depends_on_json) as string[],
-    ownedPaths: JSON.parse(row.owned_paths_json) as string[],
-    acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
-    rationale: row.rationale,
-    status: row.status as ProposalStatus,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-  if (row.blocks_json !== null) {
-    proposal.blocks = JSON.parse(row.blocks_json) as string[];
-  }
-  if (row.rejection_reason !== null) {
-    proposal.rejectionReason = row.rejection_reason;
-  }
-  if (row.admitted_task_id !== null) {
-    proposal.admittedTaskId = row.admitted_task_id;
-  }
-  return proposal;
-}
-
 export function listRuns(repoRoot: string): SwarmRun[] {
   const troopDir = getTroopDir(repoRoot);
   if (!existsSync(troopDir)) return [];
@@ -564,8 +214,7 @@ export function listRuns(repoRoot: string): SwarmRun[] {
   const runs: SwarmRun[] = [];
 
   for (const dirent of entries) {
-    if (!dirent.isDirectory()) continue;
-    if (!VALID_ID_REGEX.test(dirent.name)) continue;
+    if (!dirent.isDirectory() || !VALID_ID_REGEX.test(dirent.name)) continue;
 
     const dbPath = path.join(troopDir, dirent.name, "state.sqlite");
     if (!existsSync(dbPath)) continue;
@@ -576,9 +225,7 @@ export function listRuns(repoRoot: string): SwarmRun[] {
       const row = db
         .prepare("SELECT * FROM runs LIMIT 1")
         .get() as RunRow | undefined;
-      if (row) {
-        runs.push(rowToSwarmRun(row));
-      }
+      if (row) runs.push(rowToSwarmRun(row));
     } catch {
       // Ignore unreadable/incomplete run directories during discovery.
     } finally {
@@ -607,6 +254,32 @@ export function findActiveRun(repoRoot: string): SwarmRun | undefined {
   return active[0];
 }
 
+const TASK_PATCH_COLUMNS: ReadonlyArray<
+  [keyof UpdateTaskPatch, string, "raw" | "json" | "bool" | "nullable" | "nullable_json"]
+> = [
+  ["title", "title", "raw"],
+  ["description", "description", "raw"],
+  ["dependsOn", "depends_on_json", "json"],
+  ["ownedPaths", "owned_paths_json", "json"],
+  ["acceptanceCriteria", "acceptance_criteria_json", "json"],
+  ["verifyCommands", "verify_commands_json", "nullable_json"],
+  ["skipPerMergeVerify", "skip_per_merge_verify", "bool"],
+  ["skipVerifier", "skip_verifier", "bool"],
+  ["proposalDepth", "proposal_depth", "raw"],
+  ["leaseHeld", "lease_held", "bool"],
+  ["unblockDependentsOnSkip", "unblock_dependents_on_skip", "bool"],
+  ["status", "status", "raw"],
+  ["activeContractVersion", "active_contract_version", "nullable"],
+  ["integratedContractVersion", "integrated_contract_version", "nullable"],
+  ["retryResetAttempt", "retry_reset_attempt", "nullable"],
+  ["pendingSpawnRequestId", "pending_spawn_request_id", "nullable"],
+  ["activeRunId", "active_run_id", "nullable"],
+  ["attemptBaseSha", "attempt_base_sha", "nullable"],
+  ["worktreePath", "worktree_path", "nullable"],
+  ["worktreeBranch", "worktree_branch", "nullable"],
+  ["candidateCommitSha", "candidate_commit_sha", "nullable"],
+];
+
 export class TroopStore {
   readonly repoRoot: string;
   readonly runId: string;
@@ -634,20 +307,7 @@ export class TroopStore {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA_SQL);
-    this.ensureAdditiveColumns();
-  }
-
-  private ensureAdditiveColumns(): void {
-    const ensureColumn = (table: string, column: string, definition: string) => {
-      const cols = this.db
-        .prepare(`PRAGMA table_info(${table})`)
-        .all() as unknown as Array<{ name: string }>;
-      if (!cols.some((c) => c.name === column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-      }
-    };
-    ensureColumn("runs", "last_escalated_task_id", "TEXT");
-    ensureColumn("tasks", "retry_context_json", "TEXT");
+    ensureAdditiveColumns(this.db);
   }
 
   transaction<T>(fn: () => T): T {
@@ -690,6 +350,10 @@ export class TroopStore {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Run CRUD & Budget
+  // -------------------------------------------------------------------------
+
   createRun(input: CreateRunInput): SwarmRun {
     const status: RunStatus = input.status ?? "scouting";
     if (!isRunTerminal(status)) {
@@ -715,7 +379,7 @@ export class TroopStore {
       id: this.runId,
       goal: input.goal,
       baseCommit: input.baseCommit,
-      integrationBranch: `troop/${this.runId}/integration`,
+      integrationBranch: integrationBranch(this.runId),
       expectedIntegrationSha: input.expectedIntegrationSha ?? input.baseCommit,
       contractVersion: input.contractVersion ?? 0,
       contractSha256: input.contractSha256 ?? "",
@@ -839,7 +503,6 @@ export class TroopStore {
       if (!current) {
         throw new Error(`Run "${this.runId}" does not exist`);
       }
-
       const nextBudget: BudgetState = {
         spawnsUsed: current.budget.spawnsUsed + (incrementSpawn ? 1 : 0),
         inputTokens: current.budget.inputTokens + (usage?.inputTokens ?? 0),
@@ -847,11 +510,14 @@ export class TroopStore {
         estimatedCostUsd:
           current.budget.estimatedCostUsd + (usage?.costUsd ?? 0),
       };
-
       this.updateRun({ budget: nextBudget });
       return nextBudget;
     });
   }
+
+  // -------------------------------------------------------------------------
+  // Task & Attempt CRUD + DAG Splicing
+  // -------------------------------------------------------------------------
 
   insertTasks(tasks: readonly TaskNodeInput[]): TaskNode[] {
     return this.transaction(() => {
@@ -962,11 +628,7 @@ export class TroopStore {
             ownedPaths: t.ownedPaths,
           };
         }
-        return {
-          id: t.id,
-          dependsOn: t.dependsOn,
-          ownedPaths: t.ownedPaths,
-        };
+        return { id: t.id, dependsOn: t.dependsOn, ownedPaths: t.ownedPaths };
       });
       candidateDag.push({
         id: task.id,
@@ -1039,8 +701,8 @@ export class TroopStore {
   updateTask(taskId: string, patch: UpdateTaskPatch): TaskNode {
     return this.transaction(() => {
       const current = this.db
-        .prepare("SELECT * FROM tasks WHERE id = ?")
-        .get(taskId) as TaskRow | undefined;
+        .prepare("SELECT id FROM tasks WHERE id = ?")
+        .get(taskId) as { id: string } | undefined;
       if (!current) {
         throw new Error(`Task "${taskId}" does not exist`);
       }
@@ -1048,86 +710,28 @@ export class TroopStore {
       const sets: string[] = [];
       const values: (string | number | null)[] = [];
 
-      const setCol = (col: string, val: string | number | null) => {
+      for (const [key, col, mode] of TASK_PATCH_COLUMNS) {
+        if (mode === "nullable" || mode === "nullable_json") {
+          if (!(key in patch)) continue;
+          const v = patch[key];
+          sets.push(`${col} = ?`);
+          if (v === null || v === undefined) {
+            values.push(null);
+          } else {
+            values.push(
+              mode === "nullable_json"
+                ? JSON.stringify(v)
+                : (v as string | number),
+            );
+          }
+          continue;
+        }
+        const v = patch[key];
+        if (v === undefined) continue;
         sets.push(`${col} = ?`);
-        values.push(val);
-      };
-
-      if (patch.title !== undefined) setCol("title", patch.title);
-      if (patch.description !== undefined) {
-        setCol("description", patch.description);
-      }
-      if (patch.dependsOn !== undefined) {
-        setCol("depends_on_json", JSON.stringify(patch.dependsOn));
-      }
-      if (patch.ownedPaths !== undefined) {
-        setCol("owned_paths_json", JSON.stringify(patch.ownedPaths));
-      }
-      if (patch.acceptanceCriteria !== undefined) {
-        setCol(
-          "acceptance_criteria_json",
-          JSON.stringify(patch.acceptanceCriteria),
-        );
-      }
-      if ("verifyCommands" in patch) {
-        setCol(
-          "verify_commands_json",
-          patch.verifyCommands === null || patch.verifyCommands === undefined
-            ? null
-            : JSON.stringify(patch.verifyCommands),
-        );
-      }
-      if (patch.skipPerMergeVerify !== undefined) {
-        setCol("skip_per_merge_verify", patch.skipPerMergeVerify ? 1 : 0);
-      }
-      if (patch.skipVerifier !== undefined) {
-        setCol("skip_verifier", patch.skipVerifier ? 1 : 0);
-      }
-      if (patch.proposalDepth !== undefined) {
-        setCol("proposal_depth", patch.proposalDepth);
-      }
-      if (patch.leaseHeld !== undefined) {
-        setCol("lease_held", patch.leaseHeld ? 1 : 0);
-      }
-      if (patch.unblockDependentsOnSkip !== undefined) {
-        setCol(
-          "unblock_dependents_on_skip",
-          patch.unblockDependentsOnSkip ? 1 : 0,
-        );
-      }
-      if (patch.status !== undefined) setCol("status", patch.status);
-      if ("activeContractVersion" in patch) {
-        setCol("active_contract_version", patch.activeContractVersion ?? null);
-      }
-      if ("integratedContractVersion" in patch) {
-        setCol(
-          "integrated_contract_version",
-          patch.integratedContractVersion ?? null,
-        );
-      }
-      if ("retryResetAttempt" in patch) {
-        setCol("retry_reset_attempt", patch.retryResetAttempt ?? null);
-      }
-      if ("pendingSpawnRequestId" in patch) {
-        setCol(
-          "pending_spawn_request_id",
-          patch.pendingSpawnRequestId ?? null,
-        );
-      }
-      if ("activeRunId" in patch) {
-        setCol("active_run_id", patch.activeRunId ?? null);
-      }
-      if ("attemptBaseSha" in patch) {
-        setCol("attempt_base_sha", patch.attemptBaseSha ?? null);
-      }
-      if ("worktreePath" in patch) {
-        setCol("worktree_path", patch.worktreePath ?? null);
-      }
-      if ("worktreeBranch" in patch) {
-        setCol("worktree_branch", patch.worktreeBranch ?? null);
-      }
-      if ("candidateCommitSha" in patch) {
-        setCol("candidate_commit_sha", patch.candidateCommitSha ?? null);
+        if (mode === "json") values.push(JSON.stringify(v));
+        else if (mode === "bool") values.push(v ? 1 : 0);
+        else values.push(v as string | number);
       }
 
       if (sets.length > 0) {
@@ -1188,7 +792,6 @@ export class TroopStore {
     this.transaction(() => {
       const sanitized = context ? { ...context } : null;
       if (sanitized) {
-        // Authoritative attempt history lives in the attempts table; avoid duplicating it.
         delete sanitized.lastFailedAttempt;
       }
       const res = this.db
@@ -1225,8 +828,15 @@ export class TroopStore {
     return row?.last_escalated_task_id ?? undefined;
   }
 
+  // -------------------------------------------------------------------------
+  // Blackboard & Contract Blockers
+  // -------------------------------------------------------------------------
+
   postBlackboardEntry(input: PostBlackboardInput): BlackboardEntry {
-    if (typeof input.summary !== "string" || input.summary.trim().length === 0) {
+    if (
+      typeof input.summary !== "string" ||
+      input.summary.trim().length === 0
+    ) {
       throw new Error("Blackboard entry summary must be a non-empty string");
     }
     if (input.summary.length > MAX_BLACKBOARD_SUMMARY_LENGTH) {
@@ -1236,16 +846,15 @@ export class TroopStore {
     }
 
     const isController = input.taskId === "controller";
-    if (!isController) {
-      if (
-        input.attempt === undefined ||
+    if (
+      !isController &&
+      (input.attempt === undefined ||
         !Number.isInteger(input.attempt) ||
-        input.attempt < 1
-      ) {
-        throw new Error(
-          `Worker blackboard entry for task "${input.taskId}" requires a positive integer attempt`,
-        );
-      }
+        input.attempt < 1)
+    ) {
+      throw new Error(
+        `Worker blackboard entry for task "${input.taskId}" requires a positive integer attempt`,
+      );
     }
 
     return this.transaction(() => {
@@ -1391,49 +1000,23 @@ export class TroopStore {
     });
   }
 
+  // -------------------------------------------------------------------------
+  // Proposals & Proposal Holds
+  // -------------------------------------------------------------------------
+
   createProposal(input: CreateProposalInput): ProposedTask {
-    const raw = input as unknown as Record<string, unknown>;
-    for (const forbidden of [
-      "verifyCommands",
-      "skipPerMergeVerify",
-      "skipVerifier",
-    ]) {
-      if (raw[forbidden] !== undefined) {
+    assertNoForbiddenProposalFields(input);
+
+    for (const field of ["title", "description", "rationale"] as const) {
+      const value = input[field];
+      if (typeof value !== "string" || value.trim().length === 0) {
+        throw new Error(`Proposal ${field} must be a non-empty string`);
+      }
+      if (value.length > MAX_PROPOSAL_TEXT_LENGTH) {
         throw new Error(
-          `ProposedTask must not specify "${forbidden}" (forbidden on worker proposals)`,
+          `Proposal ${field} exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
         );
       }
-    }
-
-    if (typeof input.title !== "string" || input.title.trim().length === 0) {
-      throw new Error("Proposal title must be a non-empty string");
-    }
-    if (input.title.length > MAX_PROPOSAL_TEXT_LENGTH) {
-      throw new Error(
-        `Proposal title exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
-      );
-    }
-    if (
-      typeof input.description !== "string" ||
-      input.description.trim().length === 0
-    ) {
-      throw new Error("Proposal description must be a non-empty string");
-    }
-    if (input.description.length > MAX_PROPOSAL_TEXT_LENGTH) {
-      throw new Error(
-        `Proposal description exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
-      );
-    }
-    if (
-      typeof input.rationale !== "string" ||
-      input.rationale.trim().length === 0
-    ) {
-      throw new Error("Proposal rationale must be a non-empty string");
-    }
-    if (input.rationale.length > MAX_PROPOSAL_TEXT_LENGTH) {
-      throw new Error(
-        `Proposal rationale exceeds ${MAX_PROPOSAL_TEXT_LENGTH} chars`,
-      );
     }
     if (
       !Number.isInteger(input.proposedByAttempt) ||
@@ -1658,8 +1241,7 @@ export class TroopStore {
       );
       let inserted = 0;
       for (const targetId of targetTaskIds) {
-        const res = stmt.run(proposalId, targetId, now);
-        inserted += Number(res.changes);
+        inserted += Number(stmt.run(proposalId, targetId, now).changes);
       }
       return inserted;
     });
@@ -1671,10 +1253,11 @@ export class TroopStore {
   ): number {
     return this.transaction(() => {
       if (targetTaskIds === undefined) {
-        const res = this.db
-          .prepare("DELETE FROM proposal_holds WHERE proposal_id = ?")
-          .run(proposalId);
-        return Number(res.changes);
+        return Number(
+          this.db
+            .prepare("DELETE FROM proposal_holds WHERE proposal_id = ?")
+            .run(proposalId).changes,
+        );
       }
       if (targetTaskIds.length === 0) return 0;
       const stmt = this.db.prepare(
@@ -1682,8 +1265,7 @@ export class TroopStore {
       );
       let deleted = 0;
       for (const targetId of targetTaskIds) {
-        const res = stmt.run(proposalId, targetId);
-        deleted += Number(res.changes);
+        deleted += Number(stmt.run(proposalId, targetId).changes);
       }
       return deleted;
     });
@@ -1711,6 +1293,10 @@ export class TroopStore {
       .all(proposalId) as unknown as Array<{ target_task_id: string }>;
     return rows.map((r) => r.target_task_id);
   }
+
+  // -------------------------------------------------------------------------
+  // Attempt Auth Tokens
+  // -------------------------------------------------------------------------
 
   issueAttemptToken(taskId: string, attempt: number): string {
     if (!Number.isInteger(attempt) || attempt < 1) {
@@ -1744,11 +1330,7 @@ export class TroopStore {
       | undefined;
 
     if (!row) return undefined;
-    return {
-      runId: row.run_id,
-      taskId: row.task_id,
-      attempt: row.attempt,
-    };
+    return { runId: row.run_id, taskId: row.task_id, attempt: row.attempt };
   }
 
   revokeAttemptTokens(taskId: string, attempt?: number): number {
@@ -1772,14 +1354,13 @@ export class TroopStore {
     return Number(result.changes);
   }
 
+  // -------------------------------------------------------------------------
+  // Flat-File Artifacts & Lifecycle
+  // -------------------------------------------------------------------------
+
   writeContracts(markdown: string): { sha256: string; path: string } {
-    const tmpPath = `${this.contractsPath}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(tmpPath, markdown, "utf8");
-    renameSync(tmpPath, this.contractsPath);
-    return {
-      sha256: sha256(markdown),
-      path: this.contractsPath,
-    };
+    writeFileAtomic(this.contractsPath, markdown);
+    return { sha256: sha256(markdown), path: this.contractsPath };
   }
 
   readContracts(expectedSha256?: string): { markdown: string; sha256: string } {

@@ -1896,4 +1896,366 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(done.status, "completed");
     assert.equal(controller.getSnapshot().draftTaskCount, undefined);
   });
+
+  it("14. pause(--stop-active) aborts an in-flight Step 3 verify command without misclassifying verify_cmd_failed", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const markerPath = path.join(repoRoot, ".verify-started-marker");
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "verify abort regression" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [
+        `touch '${markerPath}' && exec sleep 30`,
+      ],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+        handle.complete();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Abort in-flight Step 3 verify command",
+      { repoRoot, runner, worktreeManager: wm },
+    );
+    controllersToClose.push(controller);
+
+    await controller.approveAndFreeze(scouted);
+
+    // Wait until Step 3 verify command is actually running
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(markerPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(
+      existsSync(markerPath),
+      true,
+      "Expected Step 3 verify command to start",
+    );
+
+    await controller.pause({ stopActive: true, reason: "user" });
+
+    // Wait for merge lane to finish rolling back the aborted Step 3 command
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "paused");
+    assert.equal(settled.pauseReason, "user");
+    const task = controller.store.getTask("t1")!;
+    assert.equal(task.status, "queued_for_merge");
+    assert.equal(
+      task.attempts.some((a) => a.outcome === "verify_cmd_failed"),
+      false,
+      "Aborted Step 3 verify command must not be misclassified as verify_cmd_failed",
+    );
+    assert.equal(countFailedAttempts(task), 0);
+  });
+
+  it("15. pause(--stop-active) during verifying_final transitions cleanly to paused and can resume to completion", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const markerPath = path.join(repoRoot, ".final-verify-started");
+    const allowPath = path.join(repoRoot, ".final-verify-allow");
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "verifying_final abort regression" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [
+        `if [ -f '${allowPath}' ]; then exit 0; fi; touch '${markerPath}' && exec sleep 30`,
+      ],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+        handle.complete();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Abort in-flight verifying_final",
+      { repoRoot, runner, worktreeManager: wm },
+    );
+    controllersToClose.push(controller);
+
+    await controller.approveAndFreeze(scouted);
+
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(markerPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(existsSync(markerPath), true, "Expected verifying_final command to start");
+    assert.equal(controller.getSnapshot().run.status, "verifying_final");
+
+    await controller.pause({ stopActive: true, reason: "user" });
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "user");
+    assert.equal(controller.getLastDiagnostic(), undefined);
+
+    // Resuming should re-run verifying_final and complete cleanly.
+    writeFileSync(allowPath, "ok\n", "utf8");
+    await controller.resume();
+    const completed = await controller.waitUntilSettled();
+    assert.equal(completed.status, "completed");
+  });
+
+  it("16. pause(--stop-active) aborting worktreeSetupCommand during verifying_final does not misclassify final_verify_failed", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const setupMarkerPath = path.join(repoRoot, ".setup-cmd-started");
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "setup abort regression" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: ["echo ok"],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+        handle.complete();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Abort worktreeSetupCommand during verifying_final",
+      {
+        repoRoot,
+        runner,
+        worktreeManager: wm,
+        config: {
+          worktreeSetupCommand: `touch '${setupMarkerPath}' && exec sleep 30`,
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    await controller.approveAndFreeze(scouted);
+
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(setupMarkerPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(existsSync(setupMarkerPath), true, "Expected worktreeSetupCommand to start");
+
+    await controller.pause({ stopActive: true, reason: "user" });
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "user");
+    assert.equal(controller.getLastDiagnostic(), undefined);
+  });
+
+  it("17. Step 5 CAS integration aborts cleanly instead of advancing integration ref when paused mid-verifier", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "Step 5 CAS abort guard" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: false,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    let verifierRunId: string | undefined;
+    let verifierHandle: { complete: (res?: { structuredOutput?: unknown }) => void } | undefined;
+    let resolveVerifierSpawned!: () => void;
+    const verifierSpawned = new Promise<void>((r) => {
+      resolveVerifierSpawned = r;
+    });
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        if (req.agent === "troop-worker") {
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete();
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          verifierRunId = handle.runId;
+          verifierHandle = handle;
+          resolveVerifierSpawned();
+        }
+      },
+    });
+
+    // Simulate the race where verifier completes with { pass: true } right as
+    // pause({ stopActive: true }) aborts verifySignal and calls runner.stop().
+    const origStop = runner.stop.bind(runner);
+    runner.stop = async (runId: string) => {
+      if (runId === verifierRunId && verifierHandle) {
+        verifierHandle.complete({ structuredOutput: passVerdict("LGTM") });
+        return;
+      }
+      await origStop(runId);
+    };
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Step 5 abort race guard",
+      { repoRoot, runner, worktreeManager: wm },
+    );
+    controllersToClose.push(controller);
+
+    const baseIntegrationSha = controller.getSnapshot().run.expectedIntegrationSha;
+    await controller.approveAndFreeze(scouted);
+    await verifierSpawned;
+
+    await controller.pause({ stopActive: true, reason: "user" });
+    const paused = await controller.waitUntilSettled();
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "user");
+    assert.equal(paused.expectedIntegrationSha, baseIntegrationSha);
+    assert.equal(
+      await wm.resolveRef(integrationRef(paused.id)),
+      baseIntegrationSha,
+      "Integration ref must not advance after pause(--stop-active)",
+    );
+    assert.equal(controller.store.getTask("t1")!.status, "queued_for_merge");
+  });
+
+  it("18. reconcileRunOnOpen records probe-discovered activeRunId on interrupted attempt", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "recovery activeRunId regression" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    let workerStarted!: () => void;
+    const workerStartedPromise = new Promise<void>((r) => {
+      workerStarted = r;
+    });
+
+    const runner1 = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        workerStarted();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Recovery probe activeRunId",
+      { repoRoot, runner: runner1, worktreeManager: wm },
+    );
+    const runId = controller.runId;
+    await controller.approveAndFreeze(scouted);
+    await workerStartedPromise;
+
+    // Simulate crash after persisting pendingSpawnRequestId but before activeRunId.
+    const pendingReqId = "req-probe-failed-99";
+    controller.store.updateTask("t1", {
+      activeRunId: null,
+      pendingSpawnRequestId: pendingReqId,
+    });
+    await controller.shutdown();
+
+    const runner2 = new FakeRunnerAdapter();
+    runner2.setRunState("discovered-run-99", {
+      requestId: pendingReqId,
+      state: "failed",
+    });
+
+    const reopened = await TroopController.openRun(runId, {
+      repoRoot,
+      runner: runner2,
+      worktreeManager: wm,
+    });
+    controllersToClose.push(reopened);
+
+    const task = reopened.store.getTask("t1")!;
+    assert.equal(task.attempts.length, 1);
+    assert.equal(task.attempts[0]!.outcome, "interrupted");
+    assert.equal(task.attempts[0]!.runId, "discovered-run-99");
+  });
 });
