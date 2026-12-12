@@ -9,10 +9,7 @@ import {
   serializeAmendmentForEditor,
   serializeContractReviewForEditor,
 } from "../cli-format.ts";
-import type {
-  ApproveProposalOptions,
-  TroopStatusSnapshot,
-} from "../controller.ts";
+import type { ApproveProposalOptions } from "../controller.ts";
 import { computeUnifiedDiff } from "../diff-util.ts";
 import type {
   ContractAmendmentDraft,
@@ -40,65 +37,29 @@ function formatProposalApprovedMessage(
   return `Approved proposal ${proposal.id} -> admitted task ${task.id} [${task.status}]: ${task.title}${spliceInfo}.`;
 }
 
-async function maybeAutoApplyCompletedRun(
-  ctx: ExtensionCommandContext,
-  ctrl: TroopControllerLike,
-  finalSnap: TroopStatusSnapshot,
-  shouldAutoApply: boolean,
-  hooks: ExtensionFlowHooks,
-): Promise<void> {
-  if (!shouldAutoApply || finalSnap.run.status !== "completed") {
-    return;
-  }
-  const applyRes = await ctrl.apply("ff");
-  if (applyRes.ok) {
-    let cleaned = false;
-    try {
-      await ctrl.clean({ deleteBranches: true });
-      cleaned = true;
-    } catch {
-      // Best-effort cleanup after a successful apply.
-    }
-    if (cleaned) {
-      hooks.refreshWidget(ctx, null);
-    }
-    const baseShort = finalSnap.run.baseCommit.slice(0, 8);
-    const headShort = (
-      applyRes.headSha ?? finalSnap.run.expectedIntegrationSha
-    ).slice(0, 8);
-    ctx.ui.notify(
-      `Applied swarm changes to your current branch (${baseShort}..${headShort}). Run \`git diff ${baseShort}..HEAD\` to review.`,
-      "info",
-    );
-  } else {
-    ctx.ui.notify(
-      `Swarm completed, but could not auto-apply to your current branch: ${applyRes.error ?? "fast-forward failed"}. Changes remain safe on ${finalSnap.run.integrationBranch} — run /troop diff or /troop apply when ready.`,
-      "warning",
-    );
-  }
-}
-
 async function waitAndReportCompletion(
   ctx: ExtensionCommandContext,
   ctrl: TroopControllerLike,
-  autoApply: boolean,
   hooks: ExtensionFlowHooks,
 ): Promise<void> {
   await ctrl.waitUntilSettled();
+  if (hooks.onRunSettled) {
+    await hooks.onRunSettled(ctx, ctrl);
+    return;
+  }
   const finalSnap = ctrl.getSnapshot();
   hooks.refreshWidget(ctx, finalSnap);
   ctx.ui.notify(
     formatStatusReport(finalSnap),
     finalSnap.run.status === "completed" ? "info" : "warning",
   );
-  await maybeAutoApplyCompletedRun(ctx, ctrl, finalSnap, autoApply, hooks);
 }
 
 export async function runContractReviewGate(
   ctx: ExtensionCommandContext,
   ctrl: TroopControllerLike,
   initialDraft: ScoutDraft,
-  opts: { mode: "plan" | "run"; yes: boolean; autoApply: boolean },
+  opts: { mode: "plan" | "run"; yes: boolean; autoApply?: boolean },
   hooks: ExtensionFlowHooks,
 ): Promise<void> {
   let draft = initialDraft;
@@ -115,8 +76,8 @@ export async function runContractReviewGate(
       );
       return;
     }
-    hooks.refreshWidget(ctx, ctrl.getSnapshot());
-    await waitAndReportCompletion(ctx, ctrl, opts.autoApply, hooks);
+    hooks.syncAndRefresh(ctx, ctrl.getSnapshot());
+    await waitAndReportCompletion(ctx, ctrl, hooks);
     return;
   }
 
@@ -170,16 +131,16 @@ export async function runContractReviewGate(
         continue;
       }
       const startedSnap = ctrl.getSnapshot();
-      hooks.refreshWidget(ctx, startedSnap);
+      hooks.syncAndRefresh(ctx, startedSnap);
       if (opts.mode === "run") {
         ctx.ui.notify(
           `Swarm ${startedSnap.run.id} started — running to completion...`,
           "info",
         );
-        await waitAndReportCompletion(ctx, ctrl, opts.autoApply, hooks);
+        await waitAndReportCompletion(ctx, ctrl, hooks);
       } else {
         ctx.ui.notify(
-          `Swarm ${startedSnap.run.id} approved and running. Use /troop status or /troop pause to monitor.`,
+          `Swarm ${startedSnap.run.id} approved and running. Milestones will stream into chat and changes will auto-apply on completion.`,
           "info",
         );
       }
