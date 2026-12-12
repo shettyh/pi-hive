@@ -35,7 +35,7 @@ From there, the workflow stays completely natural inside your normal Pi chat —
    - *"Tell the auth worker to keep the cookie fallback"*
    - *"Raise budget to $15 and continue"* or *"Skip the docs task"*
 3. **Automatic smart landing & completion summary** — When the swarm finishes (including after `--plan` reviews or pause/resume cycles), verified commits automatically land on your branch (`ff` → clean `merge` → non-destructive `troop/result-<runId>` review branch if your tree is dirty or conflicts). Pi wakes up automatically with a concise summary of what changed, what passed, and how it landed.
-4. **Instant zero-LLM safety controls** — Undo a landed run cleanly in one step with `/troop undo`, stop/abort immediately with `/troop stop` (or `/troop stop --force`), or open the contextual action hub with bare `/troop`.
+4. **Instant zero-LLM safety controls** — Undo a landed run cleanly in one step with `/troop undo`, abort immediately with `/troop stop` (add `--force` to also clean up worktrees and branches), or open the contextual action hub with bare `/troop`.
 
 Want to review the plan first or customize defaults?
 
@@ -63,7 +63,7 @@ For architecture and UX design details, see [RFC-0001](https://github.com/shetty
 | `/troop status` | Show current run progress, task states with inline failure reasons, and budget |
 | `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
 | `/troop undo` | Safe 1-step rollback of the last auto-applied run (refuses safely if tree is dirty or `HEAD` moved) |
-| `/troop stop [--force]` | Zero-LLM kill switch to pause or abort the active run (aliases: `exit`, `abort`) |
+| `/troop stop [--force]` | Zero-LLM kill switch to abort the active run immediately (`--force` also cleans worktrees & branches; aliases: `exit`, `abort`) |
 | `/troop configure` | Interactive defaults wizard (`show`, `set`, `unset`, `reset` also supported) |
 | `/troop help [--all]` | Show primary commands (`--all` lists all hidden compatibility aliases) |
 

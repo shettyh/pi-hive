@@ -29,7 +29,7 @@ This document covers the live conversational workflow, primary `/troop` commands
 | `/troop status` | Show current run progress, task states (with inline 1-line failure reasons for failed/blocked tasks), and budget usage |
 | `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
 | `/troop undo` | Safe 1-step rollback of the last applied run (refuses cleanly with an exact `git revert` command if branch changed, tree is dirty, or `HEAD` moved) |
-| `/troop stop [--force]` | Zero-LLM kill switch: prompts to pause or abort in interactive TUI; aborts immediately with `--force` or in headless mode. Aliases: `/troop exit`, `/troop abort` |
+| `/troop stop [--force]` | Zero-LLM kill switch: aborts the active run immediately without prompting (`--force` also cleans up worktrees and temporary branches). Aliases: `/troop exit`, `/troop abort` |
 | `/troop configure [subcommand]` | Interactive setup wizard (`show`, `set`, `unset`, `reset` also supported for CLI/JSON) |
 | `/troop help [--all]` | Show compact primary command card; pass `--all` to list all hidden compatibility aliases |
 
@@ -98,7 +98,7 @@ Deterministic lifecycle and checkpoint control invoked by Pi on your behalf. Nev
 | `maxBudgetUsd` | `number` *(optional)* | New USD budget ceiling when calling `"resume"` |
 | `stopActive` | `boolean` *(optional)* | Stop active workers immediately on `"pause"` |
 | `unblockDependents` | `boolean` *(optional)* | Unblock dependent tasks on `"skip_task"` |
-| `force` | `boolean` *(optional)* | Force-abort immediately on `"stop"` |
+| `force` | `boolean` *(optional)* | Also clean up worktrees and temporary branches on `"stop"` |
 
 ---
 
@@ -149,7 +149,7 @@ All legacy subcommands continue working for existing scripts and muscle memory, 
 | `/troop inspect <taskId>` | `/troop status` or ask Pi (`troop_inspect`) |
 | `/troop logs [limit]` | Ask Pi (`troop_inspect`) |
 | `/troop apply [auto\|ff\|merge\|cherry-pick\|branch] [name]` | Automatic smart landing on completion; bare `/troop` hub or `troop_control` |
-| `/troop pause [--stop-active]`, `/troop resume [--max-budget <usd>] [--max-spawns <n>]` | Ask Pi (`troop_control`), bare `/troop`, or `/troop stop` |
+| `/troop pause [--stop-active]`, `/troop resume [--max-budget <usd>] [--max-spawns <n>]` | Ask Pi (`troop_control`) or bare `/troop` hub |
 | `/troop steer <taskId> <message...>` | Type naturally in Pi chat (`troop_steer`) |
 | `/troop retry <taskId>`, `/troop skip <taskId> [--unblock-dependents]` | Type naturally in Pi chat (`troop_steer` / `troop_control`) |
 | `/troop proposals [approve\|reject ...]`, `/troop amend [--manual] [feedback...]`, `/troop diagnose` | Ask Pi (`troop_control` / `troop_inspect`) or bare `/troop` |
