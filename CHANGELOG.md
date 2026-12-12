@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/shettyh/pi-troop/compare/v0.4.0...v0.5.0) (2026-12-12)
+
+
+### Features
+
+* improve contract review UX, add /troop review & approve, and skip unignored scout cache paths ([4f3f09e](https://github.com/shettyh/pi-troop/commit/4f3f09eaeaf534bed388a3d159e660966bfbbb58))
+
 ## [0.4.0](https://github.com/shettyh/pi-troop/compare/v0.3.0...v0.4.0) (2026-12-11)
 
 
