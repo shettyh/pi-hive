@@ -420,6 +420,49 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(parseTroopCommand("configure unset").kind, "error");
     assert.equal(parseTroopCommand("configure show extra").kind, "error");
 
+    // Per-run tool budget flags on plan, run, and default
+    assert.deepEqual(
+      parseTroopCommand(
+        'plan --scout-tool-budget 25/40 --verifier-tool-budget=20 "Bounded run"',
+      ),
+      {
+        kind: "plan",
+        goal: "Bounded run",
+        configOverrides: {
+          scoutToolBudget: { soft: 25, hard: 40 },
+          verifierToolBudget: { hard: 20 },
+        },
+      },
+    );
+    const runWithUnlimited = parseTroopCommand(
+      'run --yes --scout-tool-budget=none --verifier-tool-budget unlimited "Unbounded run"',
+    );
+    assert.equal(runWithUnlimited.kind, "run");
+    if (runWithUnlimited.kind === "run") {
+      assert.equal("scoutToolBudget" in runWithUnlimited.configOverrides, true);
+      assert.equal(runWithUnlimited.configOverrides.scoutToolBudget, undefined);
+      assert.equal(
+        "verifierToolBudget" in runWithUnlimited.configOverrides,
+        true,
+      );
+      assert.equal(
+        runWithUnlimited.configOverrides.verifierToolBudget,
+        undefined,
+      );
+    }
+    assert.equal(
+      parseTroopCommand('plan --scout-tool-budget 50/40 "Bad"').kind,
+      "error",
+    );
+    assert.equal(
+      parseTroopCommand('plan --verifier-tool-budget 0 "Bad"').kind,
+      "error",
+    );
+    assert.equal(
+      parseTroopCommand("plan --scout-tool-budget").kind,
+      "error",
+    );
+
     // Per-run role model & thinking flags on plan and run
     const planWithModels = parseTroopCommand(
       'plan --scout-model anthropic/claude-opus-4:high --worker-model=ollama/qwen2.5:32b --worker-thinking medium --verifier-model openai/gpt-5:xhigh "Split modules"',
@@ -572,6 +615,8 @@ describe("Status, widget, contract review & editor formatters", () => {
       saveGlobalConfig(
         {
           maxConcurrency: 6,
+          scoutToolBudget: { soft: 25, hard: 40 },
+          verifierToolBudget: { hard: 20 },
           roleModels: {
             "troop-worker": { model: "anthropic/claude-sonnet-4", thinking: "high" },
           },
@@ -580,6 +625,7 @@ describe("Status, widget, contract review & editor formatters", () => {
       );
       saveProjectConfig(repoRoot, {
         proposalPolicy: "auto_admit",
+        verifierToolBudget: null,
         worktreeSetupCommand: "npm ci --offline",
         finalVerifyCommands: ["npm test"],
       });
@@ -589,6 +635,9 @@ describe("Status, widget, contract review & editor formatters", () => {
       assert.match(formatted, /worker\.model: anthropic\/claude-sonnet-4 \[global\]/);
       assert.match(formatted, /worker\.thinking: high \[global\]/);
       assert.match(formatted, /maxConcurrency: 6 \[global\]/);
+      assert.match(formatted, /scoutToolBudget: 25\/40 \[global\]/);
+      assert.match(formatted, /verifierToolBudget: \(unlimited\) \[project\]/);
+      assert.equal(formatted.includes("[object Object]"), false);
       assert.match(formatted, /proposalPolicy: auto_admit \[project\]/);
       assert.match(formatted, /scout\.model: \(inherit\) \[default\]/);
       assert.match(formatted, /Untrusted project shell commands/);
@@ -1019,6 +1068,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const widgets: Array<{ key: string; content: unknown }> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
     const selectCalls: Array<{ title: string; options: string[] }> = [];
+    const inputCalls: Array<{ title: string; prefill?: string }> = [];
     const editorCalls: Array<{ title: string; prefill?: string }> = [];
     const confirmCalls: Array<{ title: string; message?: string }> = [];
     const selectQueue = [...(opts?.selects ?? [])];
@@ -1054,7 +1104,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
           selectCalls.push({ title, options: [...options] });
           return selectQueue.shift();
         },
-        async input() {
+        async input(title: string, prefill?: string) {
+          inputCalls.push({ title, prefill });
           return inputQueue.shift();
         },
         async editor(title: string, prefill?: string) {
@@ -1074,6 +1125,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       widgets,
       statuses,
       selectCalls,
+      inputCalls,
       editorCalls,
       confirmCalls,
     };
@@ -2658,6 +2710,47 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     );
     // Reset cleared project config
     assert.deepEqual(loadProjectConfig(repoRoot), {});
+
+    // 3. Tool budgets in direct /troop configure and TUI wizard (no "[object Object]", prefill round-trip, project none override)
+    await troopCmd.handler("configure set scoutToolBudget 25/40", cDirect.ctx);
+    await troopCmd.handler("configure set verifierToolBudget 15", cDirect.ctx);
+    await troopCmd.handler("configure set scoutToolBudget none --project", cDirect.ctx);
+    await troopCmd.handler("configure show", cDirect.ctx);
+    const lastShow = cDirect.notifications[cDirect.notifications.length - 1]!.message;
+    assert.match(lastShow, /scoutToolBudget: \(unlimited\) \[project\]/);
+    assert.match(lastShow, /verifierToolBudget: 15 \[global\]/);
+    assert.equal(lastShow.includes("[object Object]"), false);
+
+    // TUI wizard displays "25/40" / "unlimited" cleanly and prefills round-trippable strings
+    const cBudgetWiz = makeFakeCtx({
+      hasUI: true,
+      selects: [
+        // Global -> Execution & Guardrails -> edit scoutToolBudget (currently 25/40) -> update to 30/50
+        "Execution & Guardrails",
+        "scoutToolBudget (25/40)",
+        "Back",
+        // Switch to project -> Execution & Guardrails -> inspect scoutToolBudget (currently unlimited) -> clear to unset
+        "Switch scope -> project (.pi/troop.json)",
+        "Execution & Guardrails",
+        "scoutToolBudget (unlimited)",
+        "Back",
+        "Done",
+      ],
+      inputs: ["30/50", ""],
+    });
+    await troopCmd.handler("configure", cBudgetWiz.ctx);
+    assert.equal(cBudgetWiz.inputCalls[0]?.prefill, "25/40");
+    assert.equal(cBudgetWiz.inputCalls[1]?.prefill, "unlimited");
+    assert.deepEqual(loadGlobalConfig(userConfigOpts).scoutToolBudget, {
+      soft: 30,
+      hard: 50,
+    });
+    assert.equal("scoutToolBudget" in loadProjectConfig(repoRoot), false);
+    for (const sc of cBudgetWiz.selectCalls) {
+      for (const opt of sc.options) {
+        assert.equal(opt.includes("[object Object]"), false);
+      }
+    }
   });
 
   it("retries session_start reconciliation cleanly on transient no_active_session RPC errors without emitting an error toast", async () => {

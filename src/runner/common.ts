@@ -40,11 +40,12 @@ export function normalizeToolBudget(
   toolBudget: NonNullable<SpawnRequest["toolBudget"]>,
   minHard: 0 | 1,
 ): { hard: number; soft?: number; block?: string[] | "*" } {
-  const hard = Math.max(minHard, Math.floor(toolBudget.hard));
+  const rawHard = Number.isFinite(toolBudget.hard) ? toolBudget.hard : minHard;
+  const hard = Math.max(minHard, Math.floor(rawHard));
   const budget: { hard: number; soft?: number; block?: string[] | "*" } = {
     hard,
   };
-  if (toolBudget.soft !== undefined) {
+  if (toolBudget.soft !== undefined && Number.isFinite(toolBudget.soft)) {
     const soft = Math.floor(toolBudget.soft);
     if (soft >= 1 && soft <= hard) {
       budget.soft = soft;

@@ -15,7 +15,7 @@ import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
 import { TroopController } from "../src/controller.ts";
 import { countFailedAttempts, countInterruptedAttempts } from "../src/dag.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
-import type { ScoutDraft, VerifierVerdict } from "../src/types.ts";
+import type { ScoutDraft, SpawnRequest, VerifierVerdict } from "../src/types.ts";
 import {
   WorktreeManager,
   attemptRef,
@@ -2664,5 +2664,120 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     const pendingBlockers = controller.store.listPendingContractBlockers();
     assert.equal(pendingBlockers.length, 1);
     assert.equal(pendingBlockers[0]!.summary, longBlockerSummary);
+  });
+
+  it("22. omits toolBudget on scout/verifier delegations by default and passes configured budgets when set", async () => {
+    const makeSimpleDraft = (): ScoutDraft => ({
+      swarmRecommendation: { recommended: true, rationale: "single task test" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Create a.ts",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    });
+
+    // Case A: Default (unlimited) -> toolBudget key must be completely omitted
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const captured: SpawnRequest[] = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          captured.push(req);
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: makeSimpleDraft() });
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            handle.complete({
+              structuredOutput: { pass: true, blockers: [], nonBlockingNotes: [] },
+            });
+            return;
+          }
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete({});
+        },
+      });
+
+      const { controller, draft } = await TroopController.startScout(
+        "Unlimited budgets test",
+        { repoRoot, runner, worktreeManager: wm },
+      );
+      controllersToClose.push(controller);
+      await controller.approveAndFreeze(draft);
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "completed");
+
+      const scoutReq = captured.find((r) => r.agent === "troop-scout");
+      const verifierReq = captured.find((r) => r.agent === "troop-verifier");
+      assert.ok(scoutReq);
+      assert.ok(verifierReq);
+      assert.equal("toolBudget" in scoutReq, false);
+      assert.equal("toolBudget" in verifierReq, false);
+    }
+
+    // Case B: Configured budgets (soft+hard for scout, hard-only for verifier)
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const captured: SpawnRequest[] = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          captured.push(req);
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: makeSimpleDraft() });
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            handle.complete({
+              structuredOutput: { pass: true, blockers: [], nonBlockingNotes: [] },
+            });
+            return;
+          }
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 2;\n");
+          handle.complete({});
+        },
+      });
+
+      const { controller, draft } = await TroopController.startScout(
+        "Configured budgets test",
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          config: {
+            scoutToolBudget: { soft: 25, hard: 40 },
+            verifierToolBudget: { hard: 15 },
+          },
+        },
+      );
+      controllersToClose.push(controller);
+      await controller.approveAndFreeze(draft);
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "completed");
+
+      const scoutReq = captured.find((r) => r.agent === "troop-scout");
+      const verifierReq = captured.find((r) => r.agent === "troop-verifier");
+      assert.deepEqual(scoutReq?.toolBudget, {
+        soft: 25,
+        hard: 40,
+        block: ["read", "grep", "find", "ls"],
+      });
+      assert.deepEqual(verifierReq?.toolBudget, {
+        hard: 15,
+        block: ["read", "grep", "find", "ls"],
+      });
+      assert.equal("soft" in verifierReq!.toolBudget!, false);
+    }
   });
 });

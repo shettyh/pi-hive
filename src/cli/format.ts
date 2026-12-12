@@ -1,3 +1,4 @@
+import { formatToolBudget } from "../config.ts";
 import type {
   ActiveWorkerActivity,
   ApplyAmendmentResult,
@@ -9,6 +10,7 @@ import type {
   SwarmRun,
   TaskInspection,
   TaskNode,
+  ToolBudget,
   TroopEvent,
 } from "../types.ts";
 import {
@@ -865,6 +867,12 @@ function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string 
   }
   if (key === "maxBudgetUsd") {
     return typeof value === "number" ? formatUsd(value) : "(unlimited)";
+  }
+  if (key === "scoutToolBudget" || key === "verifierToolBudget") {
+    if (value && typeof value === "object" && "hard" in value) {
+      return formatToolBudget(value as ToolBudget);
+    }
+    return "(unlimited)";
   }
   if (key === "worktreeSetupCommand") {
     return typeof value === "string" && value.length > 0 ? value : "(none)";

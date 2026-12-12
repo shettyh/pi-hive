@@ -25,6 +25,8 @@ This document covers all `/troop` subcommands, CLI flags, configuration options,
 | `--concurrency <n>` | all | Maximum parallel workers |
 | `--max-budget <usd>` | all | Maximum estimated spend in USD before pausing |
 | `--max-spawns <n>` | all | Maximum total subagent spawns per run |
+| `--scout-tool-budget <soft/hard\|hard\|none>` | all | Optional read/search tool-call cap for `troop-scout` (default: unlimited) |
+| `--verifier-tool-budget <soft/hard\|hard\|none>` | all | Optional read/search tool-call cap for `troop-verifier` (default: unlimited) |
 | `--no-verifier` | all | Skip fresh-context verifier review before merging |
 | `--proposal-policy <human_gate\|auto_admit>` | all | Require manual approval or auto-admit worker task proposals |
 | `--worker-mode <delegation\|rpc_detached>` | all | Worker execution mode (`delegation` default; `rpc_detached` enables live `/troop steer` and `/reload` survival) |
@@ -109,8 +111,10 @@ Manage settings with `/troop configure`:
 ### Configurable Keys
 
 - **Models & Thinking:** `scout.model`, `scout.thinking`, `worker.model`, `worker.thinking`, `verifier.model`, `verifier.thinking`
-- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
+- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `scoutToolBudget`, `verifierToolBudget`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
 - **Worktree & Verification:** `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
+
+`scoutToolBudget` and `verifierToolBudget` default to **unlimited** (no tool-call cap passed to `pi-subagents`). Configure either key with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`), or `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
 
 ### Project Command Trust
 

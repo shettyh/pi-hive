@@ -22,9 +22,9 @@ import type {
 } from "../types.ts";
 import { taskBranch } from "../worktree.ts";
 import {
-  READ_SEARCH_BLOCK_TOOLS,
   nextAttemptNumber,
   nowIso,
+  toDelegationToolBudget,
   type ApplyAmendmentOptions,
   type ApplyDiagnosisOptions,
   type ControllerHost,
@@ -88,6 +88,7 @@ async function runScoutDelegation(
     host.store.addBudgetUsage(undefined, true);
     const roleModel = run.config.roleModels?.["troop-scout"];
     const requestId = randomUUID();
+    const scoutToolBudget = toDelegationToolBudget(run.config.scoutToolBudget);
     const event = await host.sessions.runDelegation({
       ownerRunId: host.runId,
       nodeId: `${args.nodePrefix}:scout:${requestId.slice(0, 8)}`,
@@ -100,11 +101,7 @@ async function runScoutDelegation(
       model: roleModel?.model,
       thinking: roleModel?.thinking,
       outputSchema: args.outputSchema,
-      toolBudget: {
-        soft: run.config.scoutToolBudget.soft,
-        hard: run.config.scoutToolBudget.hard,
-        block: READ_SEARCH_BLOCK_TOOLS,
-      },
+      ...(scoutToolBudget !== undefined ? { toolBudget: scoutToolBudget } : {}),
     });
 
     if (event.usage) {

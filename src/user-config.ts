@@ -10,12 +10,14 @@ import {
   VALID_WORKER_MODES,
   resolveRunConfig,
   sha256,
+  validateToolBudget,
 } from "./config.ts";
 import { isPlainObject, writeFileAtomic } from "./io.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
+  ToolBudget,
   TroopRole,
   WorkerExecutionMode,
   WorktreeNodeModulesMode,
@@ -66,6 +68,12 @@ export type ConfigFieldSpec =
     }
   | {
       key: PersistedFieldKey;
+      kind: "toolBudget";
+      section: ConfigSection;
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
       kind: "boolean";
       section: ConfigSection;
       shellCommand?: false;
@@ -105,6 +113,16 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
     kind: "positiveNumber",
     section: "execution",
     clearableWithNone: true,
+  },
+  {
+    key: "scoutToolBudget",
+    kind: "toolBudget",
+    section: "execution",
+  },
+  {
+    key: "verifierToolBudget",
+    kind: "toolBudget",
+    section: "execution",
   },
   { key: "maxTotalSpawns", kind: "int", section: "execution", min: 1 },
   { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
@@ -178,6 +196,8 @@ export const CONFIGURABLE_KEYS = Object.freeze([
   "proposalPolicy",
   "maxConcurrency",
   "maxBudgetUsd",
+  "scoutToolBudget",
+  "verifierToolBudget",
   "maxTotalSpawns",
   "requireFreshVerifier",
   "autoApply",
@@ -209,6 +229,8 @@ export interface PersistedTroopConfig {
   proposalPolicy?: ProposalPolicy;
   maxConcurrency?: number;
   maxBudgetUsd?: number;
+  scoutToolBudget?: ToolBudget | null;
+  verifierToolBudget?: ToolBudget | null;
   maxTotalSpawns?: number;
   requireFreshVerifier?: boolean;
   autoApply?: boolean;
@@ -318,6 +340,12 @@ function mergeAdditiveProtectedPaths(
   return dedupeStrings(combined);
 }
 
+function cloneFieldValue(val: unknown): unknown {
+  if (Array.isArray(val)) return [...val];
+  if (isPlainObject(val)) return { ...val };
+  return val;
+}
+
 function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   const out: PersistedTroopConfig = {};
   if (cfg.roleModels) {
@@ -339,9 +367,7 @@ function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   for (const spec of CONFIG_FIELD_SPECS) {
     const val = cfg[spec.key];
     if (val === undefined) continue;
-    (out as Record<string, unknown>)[spec.key] = Array.isArray(val)
-      ? [...val]
-      : val;
+    (out as Record<string, unknown>)[spec.key] = cloneFieldValue(val);
   }
 
   if (cfg.trustedProjectCommands !== undefined) {
@@ -406,6 +432,11 @@ function validateFieldValue(
         );
       }
       return value;
+    case "toolBudget":
+      if (value === null) {
+        return null;
+      }
+      return validateToolBudget(value, spec.key, prefix);
     case "boolean":
       if (typeof value !== "boolean") {
         throw new Error(`${prefix}Invalid "${spec.key}": expected a boolean`);
@@ -729,7 +760,11 @@ export function mergeConfigOverrides(
   for (const [k, v] of Object.entries(base) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths" || v === undefined) {
+    if (k === "roleModels" || k === "protectedPaths") {
+      continue;
+    }
+    if (v === undefined || v === null) {
+      delete (merged as Record<string, unknown>)[k];
       continue;
     }
     if (Array.isArray(v)) {
@@ -755,7 +790,13 @@ export function mergeConfigOverrides(
   for (const [k, v] of Object.entries(cliOverrides) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths" || v === undefined) {
+    if (k === "roleModels" || k === "protectedPaths") {
+      continue;
+    }
+    if (v === undefined || v === null) {
+      if (k === "scoutToolBudget" || k === "verifierToolBudget") {
+        delete (merged as Record<string, unknown>)[k];
+      }
       continue;
     }
     if (Array.isArray(v)) {
@@ -844,9 +885,11 @@ export function loadEffectiveConfig(
     for (const key of keys) {
       const val = src[key];
       if (val === undefined) continue;
-      (overrides as Record<string, unknown>)[key] = Array.isArray(val)
-        ? [...val]
-        : val;
+      if (val === null) {
+        delete (overrides as Record<string, unknown>)[key];
+      } else {
+        (overrides as Record<string, unknown>)[key] = cloneFieldValue(val);
+      }
       sources[key as ConfigurableKey] = sourceLabel;
     }
   };
@@ -1023,6 +1066,51 @@ function parsePositiveNumberValue(raw: string, key: string): number {
   return n;
 }
 
+export function parseToolBudgetValue(
+  raw: string,
+  key: string,
+): ToolBudget | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      `Invalid tool budget "${raw}" for "${key}". Expected <hard>, <soft>/<hard> (positive integers with soft <= hard), or none/unlimited`,
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "unlimited") {
+    return null;
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON object for "${key}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return validateToolBudget(parsed, key);
+  }
+  if (trimmed.includes("/")) {
+    const match = /^(\d+)\s*\/\s*(\d+)$/.exec(trimmed);
+    if (!match) {
+      throw new Error(
+        `Invalid tool budget "${raw}" for "${key}". Expected <soft>/<hard> (positive integers with soft <= hard), <hard>, or none/unlimited`,
+      );
+    }
+    return validateToolBudget(
+      { soft: Number(match[1]), hard: Number(match[2]) },
+      key,
+    );
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return validateToolBudget({ hard: Number(trimmed) }, key);
+  }
+  throw new Error(
+    `Invalid tool budget "${raw}" for "${key}". Expected <hard>, <soft>/<hard> (positive integers with soft <= hard), or none/unlimited`,
+  );
+}
+
 function parseStringListValue(
   raw: string,
   key: string,
@@ -1149,6 +1237,9 @@ export function setPersistedConfigKey(
       }
       break;
     }
+    case "toolBudget":
+      target[spec.key] = parseToolBudgetValue(rawValue, validKey);
+      break;
     case "boolean":
       target[spec.key] = parseBooleanValue(rawValue, validKey);
       break;

@@ -10,6 +10,7 @@ import {
   VALID_THINKING_LEVELS,
   isValidThinkingLevel,
   parseModelThinkingSpec,
+  parseToolBudgetValue,
 } from "../user-config.ts";
 import type { ApplyIntegrationMode } from "../worktree.ts";
 
@@ -20,7 +21,7 @@ export interface SubcommandSpec {
 }
 
 const PLAN_RUN_COMMON_FLAGS =
-  "[--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
+  "[--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
 
 export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
@@ -449,6 +450,38 @@ function applyRoleThinkingFlag(
   return { ok: true };
 }
 
+const TOOL_BUDGET_FLAGS: Readonly<
+  Record<string, "scoutToolBudget" | "verifierToolBudget">
+> = Object.freeze({
+  "--scout-tool-budget": "scoutToolBudget",
+  "--verifier-tool-budget": "verifierToolBudget",
+});
+
+function applyToolBudgetFlag(
+  configOverrides: Partial<RunConfig>,
+  field: "scoutToolBudget" | "verifierToolBudget",
+  flag: string,
+  raw: string | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (raw === undefined || raw.trim().length === 0) {
+    return {
+      ok: false,
+      error: `${flag} requires a tool budget (<soft>/<hard>, <hard>, or none/unlimited)`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = parseToolBudgetValue(raw, field);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${flag}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  configOverrides[field] = parsed ?? undefined;
+  return { ok: true };
+}
+
 function splitFlagEquals(tok: string): { flag: string; inlineValue?: string } {
   const eq = tok.indexOf("=");
   if (eq === -1) return { flag: tok };
@@ -509,6 +542,14 @@ function parsePlanOrRun(
       );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.workerExecutionMode = parsed.value;
+    } else if (Object.hasOwn(TOOL_BUDGET_FLAGS, flag)) {
+      const res = applyToolBudgetFlag(
+        configOverrides,
+        TOOL_BUDGET_FLAGS[flag],
+        flag,
+        readInlineOrNext(),
+      );
+      if (!res.ok) return { kind: "error", message: res.error };
     } else if (Object.hasOwn(ROLE_MODEL_FLAGS, flag)) {
       const res = applyRoleModelFlag(
         configOverrides,

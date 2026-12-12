@@ -1457,4 +1457,35 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
     adapter.dispose();
     assert.equal(await adapter.isAvailable(), false);
   });
+
+  it("omits toolBudget from SubagentDelegationRequest when undefined and preserves hard-only or soft+hard budgets", () => {
+    const unlimitedPayload = buildDelegationRequest({
+      ownerRunId: "run-99",
+      nodeId: "initial:scout:1",
+      requestId: "req-unlim",
+      agent: "troop-scout",
+      task: "Scout repo",
+      cwd: "/tmp/scout-wt",
+      context: "fresh",
+      outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
+    });
+    assert.equal("toolBudget" in unlimitedPayload, false);
+
+    const hardOnlyPayload = buildDelegationRequest({
+      ownerRunId: "run-99",
+      nodeId: "initial:scout:2",
+      requestId: "req-hard",
+      agent: "troop-scout",
+      task: "Scout repo",
+      cwd: "/tmp/scout-wt",
+      context: "fresh",
+      outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
+      toolBudget: { hard: 30, block: ["read", "grep", "find", "ls"] },
+    });
+    assert.deepEqual(hardOnlyPayload.toolBudget, {
+      hard: 30,
+      block: ["read", "grep", "find", "ls"],
+    });
+    assert.equal("soft" in hardOnlyPayload.toolBudget!, false);
+  });
 });

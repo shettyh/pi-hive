@@ -553,8 +553,12 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(cfg1.maxRetriesPerTask, 2);
     assert.equal(cfg1.maxInterruptionsPerTask, 3);
     assert.equal(cfg1.maxVerifierRetries, 1);
-    assert.deepEqual(cfg1.scoutToolBudget, { soft: 25, hard: 40 });
-    assert.deepEqual(cfg1.verifierToolBudget, { soft: 12, hard: 20 });
+    assert.equal(cfg1.scoutToolBudget, undefined);
+    assert.equal(cfg1.verifierToolBudget, undefined);
+    assert.equal("scoutToolBudget" in cfg1, false);
+    assert.equal("verifierToolBudget" in cfg1, false);
+    assert.equal("scoutToolBudget" in DEFAULT_RUN_CONFIG, false);
+    assert.equal("verifierToolBudget" in DEFAULT_RUN_CONFIG, false);
     assert.equal(cfg1.maxTotalSpawns, 32);
     assert.equal(cfg1.stallTimeoutMs, 300_000);
     assert.equal(cfg1.worktreeNodeModulesMode, "auto");
@@ -574,9 +578,71 @@ describe("config defaults, IDs, and hashing", () => {
 
     // Mutation isolation
     cfg1.protectedPaths.push("custom/**");
-    cfg1.scoutToolBudget.soft = 99;
     assert.equal(DEFAULT_PROTECTED_PATHS.includes("custom/**"), false);
-    assert.equal(DEFAULT_RUN_CONFIG.scoutToolBudget.soft, 25);
+
+    const inputBudget = { soft: 25, hard: 40 };
+    const cfgWithBudget = resolveRunConfig({
+      scoutToolBudget: inputBudget,
+      verifierToolBudget: { hard: 20 },
+    });
+    assert.deepEqual(cfgWithBudget.scoutToolBudget, { soft: 25, hard: 40 });
+    assert.deepEqual(cfgWithBudget.verifierToolBudget, { hard: 20 });
+    assert.equal("soft" in cfgWithBudget.verifierToolBudget!, false);
+    cfgWithBudget.scoutToolBudget!.soft = 99;
+    assert.equal(inputBudget.soft, 25);
+  });
+
+  it("validates scoutToolBudget and verifierToolBudget in resolveRunConfig", () => {
+    // Null treated as unlimited for backward-compat with persisted JSON
+    const nullBudgets = resolveRunConfig({
+      scoutToolBudget: null as unknown as undefined,
+      verifierToolBudget: null as unknown as undefined,
+    });
+    assert.equal(nullBudgets.scoutToolBudget, undefined);
+    assert.equal(nullBudgets.verifierToolBudget, undefined);
+    assert.equal("scoutToolBudget" in nullBudgets, false);
+    assert.equal("verifierToolBudget" in nullBudgets, false);
+
+    // soft == hard and hard == 1 are valid
+    const edge = resolveRunConfig({
+      scoutToolBudget: { soft: 1, hard: 1 },
+      verifierToolBudget: { soft: 20, hard: 20 },
+    });
+    assert.deepEqual(edge.scoutToolBudget, { soft: 1, hard: 1 });
+    assert.deepEqual(edge.verifierToolBudget, { soft: 20, hard: 20 });
+
+    // Invalid inputs throw
+    for (const bad of [
+      { hard: 0 },
+      { hard: -1 },
+      { hard: 1.5 },
+      { hard: Number.NaN },
+      { hard: Number.POSITIVE_INFINITY },
+      { soft: 10 },
+      { soft: 0, hard: 10 },
+      { soft: -1, hard: 10 },
+      { soft: 1.5, hard: 10 },
+      { soft: 25, hard: 20 },
+      { soft: 10, hard: 20, extra: 1 },
+      "25/40",
+      40,
+      [],
+    ]) {
+      assert.throws(
+        () =>
+          resolveRunConfig({
+            scoutToolBudget: bad as unknown as { soft?: number; hard: number },
+          }),
+        /scoutToolBudget/,
+      );
+      assert.throws(
+        () =>
+          resolveRunConfig({
+            verifierToolBudget: bad as unknown as { soft?: number; hard: number },
+          }),
+        /verifierToolBudget/,
+      );
+    }
   });
 
   it("validates IDs, generates valid run IDs, and computes sha256", () => {

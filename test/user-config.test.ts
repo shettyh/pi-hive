@@ -434,7 +434,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
   });
 
   it("sets and unsets all supported CONFIGURABLE_KEYS with validation", () => {
-    assert.equal(CONFIGURABLE_KEYS.length, 22);
+    assert.equal(CONFIGURABLE_KEYS.length, 24);
 
     let cfg: PersistedTroopConfig = {};
     cfg = setPersistedConfigKey(cfg, "scout.model", "anthropic/claude-opus-4:high");
@@ -446,6 +446,8 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = setPersistedConfigKey(cfg, "proposalPolicy", "auto_admit");
     cfg = setPersistedConfigKey(cfg, "maxConcurrency", "6");
     cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "15.5");
+    cfg = setPersistedConfigKey(cfg, "scoutToolBudget", "25/40");
+    cfg = setPersistedConfigKey(cfg, "verifierToolBudget", "20");
     cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "40");
     cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
     cfg = setPersistedConfigKey(cfg, "autoApply", "false");
@@ -481,6 +483,8 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
       proposalPolicy: "auto_admit",
       maxConcurrency: 6,
       maxBudgetUsd: 15.5,
+      scoutToolBudget: { soft: 25, hard: 40 },
+      verifierToolBudget: { hard: 20 },
       maxTotalSpawns: 40,
       requireFreshVerifier: false,
       autoApply: false,
@@ -504,17 +508,112 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = unsetPersistedConfigKey(cfg, "maxBudgetUsd");
     assert.equal("maxBudgetUsd" in cfg, false);
 
+    // Tool budgets: JSON syntax, explicit unlimited ("none"/"unlimited"), and unset
+    cfg = setPersistedConfigKey(cfg, "scoutToolBudget", '{"soft": 10, "hard": 30}');
+    assert.deepEqual(cfg.scoutToolBudget, { soft: 10, hard: 30 });
+    cfg = setPersistedConfigKey(cfg, "verifierToolBudget", "none");
+    assert.equal(cfg.verifierToolBudget, null);
+    cfg = setPersistedConfigKey(cfg, "scoutToolBudget", "UNLIMITED");
+    assert.equal(cfg.scoutToolBudget, null);
+    assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
+    cfg = unsetPersistedConfigKey(cfg, "scoutToolBudget");
+    cfg = unsetPersistedConfigKey(cfg, "verifierToolBudget");
+    assert.equal("scoutToolBudget" in cfg, false);
+    assert.equal("verifierToolBudget" in cfg, false);
+
     // Validation errors
     assert.throws(() => setPersistedConfigKey(cfg, "nope", "1"), /Unknown config key/);
     assert.throws(() => unsetPersistedConfigKey(cfg, "nope"), /Unknown config key/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxConcurrency", "0"), /integer/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "-5"), /positive number/);
+    assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "0"), /positive integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "-10"), /tool budget/);
+    assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "0/20"), /positive integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "30/20"), /must be <= "hard"/);
+    assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "10/20/30"), /tool budget/);
+    assert.throws(() => setPersistedConfigKey(cfg, "verifierToolBudget", "12.5"), /tool budget/);
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "verifierToolBudget", '{"soft": 10}'),
+      /verifierToolBudget\.hard/,
+    );
+    assert.throws(
+      () =>
+        setPersistedConfigKey(
+          cfg,
+          "verifierToolBudget",
+          '{"soft": 10, "hard": 20, "extra": 1}',
+        ),
+      /Unknown field "extra"/,
+    );
     assert.throws(() => setPersistedConfigKey(cfg, "worker.thinking", "insane"), /thinking level/);
     assert.throws(() => setPersistedConfigKey(cfg, "workerExecutionMode", "bogus"), /workerExecutionMode/);
     assert.throws(() => setPersistedConfigKey(cfg, "requireFreshVerifier", "maybe"), /boolean/);
 
     // Validate round-trip
     assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
+  });
+
+  it("defaults scoutToolBudget and verifierToolBudget to unlimited, supports project override to unlimited, and isolates cloned objects", () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const repoRoot = path.join(tmp, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const opts = { homeDir, env: {} };
+
+    // 1. Default: unlimited (undefined, omitted)
+    const defEff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(defEff.config.scoutToolBudget, undefined);
+    assert.equal(defEff.config.verifierToolBudget, undefined);
+    assert.equal("scoutToolBudget" in defEff.config, false);
+    assert.equal("verifierToolBudget" in defEff.config, false);
+    assert.equal(defEff.sources.scoutToolBudget, "default");
+    assert.equal(defEff.sources.verifierToolBudget, "default");
+
+    // 2. Global configured budgets apply cleanly and are isolated from mutation
+    saveGlobalConfig(
+      {
+        scoutToolBudget: { soft: 25, hard: 40 },
+        verifierToolBudget: { hard: 20 },
+      },
+      opts,
+    );
+    const globEff = loadEffectiveConfig(repoRoot, opts);
+    assert.deepEqual(globEff.config.scoutToolBudget, { soft: 25, hard: 40 });
+    assert.deepEqual(globEff.config.verifierToolBudget, { hard: 20 });
+    assert.equal(globEff.sources.scoutToolBudget, "global");
+    assert.equal(globEff.sources.verifierToolBudget, "global");
+
+    globEff.overrides.scoutToolBudget!.soft = 999;
+    assert.equal(globEff.globalConfig.scoutToolBudget?.soft, 25);
+    assert.equal(globEff.config.scoutToolBudget?.soft, 25);
+
+    // 3. Project can override a global cap back to unlimited (null via "none") while overriding the other to a new cap
+    let projCfg: PersistedTroopConfig = {};
+    projCfg = setPersistedConfigKey(projCfg, "scoutToolBudget", "none");
+    projCfg = setPersistedConfigKey(projCfg, "verifierToolBudget", "10/18");
+    saveProjectConfig(repoRoot, projCfg);
+
+    const projEff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(projEff.config.scoutToolBudget, undefined);
+    assert.equal("scoutToolBudget" in projEff.config, false);
+    assert.equal("scoutToolBudget" in projEff.overrides, false);
+    assert.equal(projEff.sources.scoutToolBudget, "project");
+    assert.deepEqual(projEff.config.verifierToolBudget, { soft: 10, hard: 18 });
+    assert.equal(projEff.sources.verifierToolBudget, "project");
+
+    // 4. Unsetting project key restores global inheritance
+    projCfg = unsetPersistedConfigKey(projCfg, "scoutToolBudget");
+    saveProjectConfig(repoRoot, projCfg);
+    const inheritedEff = loadEffectiveConfig(repoRoot, opts);
+    assert.deepEqual(inheritedEff.config.scoutToolBudget, { soft: 25, hard: 40 });
+    assert.equal(inheritedEff.sources.scoutToolBudget, "global");
+
+    // 5. CLI override can clear a configured tool budget back to unlimited via explicit undefined
+    const cliCleared = mergeConfigOverrides(inheritedEff.overrides, {
+      scoutToolBudget: undefined,
+    });
+    assert.equal("scoutToolBudget" in cliCleared, false);
+    assert.deepEqual(cliCleared.verifierToolBudget, { soft: 10, hard: 18 });
   });
 
   it("deep-clones plain-object base fields in mergeConfigOverrides and parses shell/glob lists starting with '['", () => {
