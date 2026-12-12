@@ -21,6 +21,22 @@ import type {
 import type { WorktreeManager } from "../worktree.ts";
 import type { AuditEventPayload } from "./types.ts";
 
+const MAX_BLOCKER_ALERT_SUMMARY_CHARS = 240;
+
+export function truncateAtWordBoundary(
+  raw: string,
+  maxChars: number = MAX_BLOCKER_ALERT_SUMMARY_CHARS,
+): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxChars) return collapsed;
+  if (maxChars <= 1) return "…";
+  const slice = collapsed.slice(0, maxChars - 1);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cutoff =
+    lastSpace >= Math.floor(maxChars * 0.5) ? lastSpace : slice.length;
+  return `${slice.slice(0, cutoff).trimEnd()}…`;
+}
+
 export interface WorkerBridgeHostDeps {
   runId: string;
   repoRoot: string;
@@ -95,8 +111,9 @@ export class WorkerBridgeHost {
         });
         if (params.kind === "contract_blocker") {
           this.deps.onContractBlockerPosted();
+          const summaryPreview = truncateAtWordBoundary(params.summary);
           this.deps.emitAlert(
-            `Task "${validated.taskId}" posted contract_blocker: ${params.summary.slice(0, 200)}`,
+            `Task "${validated.taskId}" posted contract_blocker: ${summaryPreview} (use /troop inspect ${validated.taskId} for full details)`,
             "warning",
           );
         }

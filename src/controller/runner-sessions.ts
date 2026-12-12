@@ -1,5 +1,6 @@
 import { isTerminalRunnerState } from "../runner/common.ts";
 import type {
+  ActiveWorkerActivity,
   RunnerAdapter,
   RunnerEvent,
   RunnerStatusSnapshot,
@@ -9,6 +10,15 @@ import type {
 import type { ActiveWorkerMeta } from "./types.ts";
 
 const DEFAULT_REATTACHED_WORKER_POLL_INTERVAL_MS = 2500;
+const DEFAULT_ACTIVITY_THROTTLE_MS = 750;
+const MAX_SET_TIMEOUT_MS = 2_147_483_647;
+const BASH_STALL_GRACE_MULTIPLIER = 2;
+
+function sanitizeActivityText(raw: string, maxLen: number): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
 
 interface PendingDelegationWaiter {
   requestId: string;
@@ -24,7 +34,10 @@ interface ChildWatchdogEntry {
   taskId?: string;
   runnerRunId?: string;
   label: string;
+  startedAt: number;
   lastActivityAt: number;
+  currentAction?: string;
+  toolName?: string;
   stallAlerted: boolean;
   timer?: NodeJS.Timeout;
 }
@@ -39,9 +52,11 @@ interface ReattachedWorkerPollerEntry {
 export interface RunnerSessionTrackerDeps {
   runner: RunnerAdapter;
   pollIntervalMs?: number;
+  activityThrottleMs?: number;
   isClosed: () => boolean;
   getStallConfig: () => { stallTimeoutMs: number; isRpcDetached: boolean };
   onWorkerTerminal: (event: RunnerEvent) => void;
+  onActivityChange?: () => void;
   onStallDetected: (info: {
     role: TroopRole;
     taskId?: string;
@@ -49,6 +64,9 @@ export interface RunnerSessionTrackerDeps {
     runnerRunId?: string;
     label: string;
     idleMs: number;
+    elapsedMs: number;
+    currentAction?: string;
+    toolName?: string;
     isRpcDetached: boolean;
   }) => void;
 }
@@ -60,15 +78,19 @@ export interface RunnerSessionTrackerDeps {
 export class RunnerSessionTracker {
   private readonly runner: RunnerAdapter;
   private readonly pollIntervalMs: number;
+  private readonly activityThrottleMs: number;
   private readonly isClosed: () => boolean;
   private readonly getStallConfig: () => {
     stallTimeoutMs: number;
     isRpcDetached: boolean;
   };
   private readonly onWorkerTerminal: (event: RunnerEvent) => void;
+  private readonly onActivityChange?: () => void;
   private readonly onStallDetected: RunnerSessionTrackerDeps["onStallDetected"];
 
   private unsubscribeRunner?: () => void;
+  private lastActivityEmitAt = 0;
+  private activityChangeTimer?: NodeJS.Timeout;
 
   private readonly pendingDelegations = new Map<
     string,
@@ -77,6 +99,10 @@ export class RunnerSessionTracker {
   private readonly pendingDelegationByRunId = new Map<string, string>();
   private readonly activeWorkersByRequest = new Map<string, ActiveWorkerMeta>();
   private readonly activeWorkersByRunId = new Map<string, ActiveWorkerMeta>();
+  private readonly workerActivitiesByRequest = new Map<
+    string,
+    ActiveWorkerActivity
+  >();
   private readonly watchdogsByRequest = new Map<string, ChildWatchdogEntry>();
   private readonly watchdogRequestByRunId = new Map<string, string>();
   private readonly reattachedPollersByRunId = new Map<
@@ -92,9 +118,15 @@ export class RunnerSessionTracker {
       typeof poll === "number" && Number.isFinite(poll) && poll > 0
         ? poll
         : DEFAULT_REATTACHED_WORKER_POLL_INTERVAL_MS;
+    const throttle = deps.activityThrottleMs;
+    this.activityThrottleMs =
+      typeof throttle === "number" && Number.isFinite(throttle) && throttle >= 0
+        ? throttle
+        : DEFAULT_ACTIVITY_THROTTLE_MS;
     this.isClosed = deps.isClosed;
     this.getStallConfig = deps.getStallConfig;
     this.onWorkerTerminal = deps.onWorkerTerminal;
+    this.onActivityChange = deps.onActivityChange;
     this.onStallDetected = deps.onStallDetected;
 
     this.unsubscribeRunner = this.runner.onEvent((event) => {
@@ -111,12 +143,21 @@ export class RunnerSessionTracker {
     if (meta.runnerRunId) {
       this.activeWorkersByRunId.set(meta.runnerRunId, meta);
     }
+    const startedMs = Date.parse(meta.startedAt);
+    const now = new Date().toISOString();
+    this.workerActivitiesByRequest.set(meta.requestId, {
+      taskId: meta.taskId,
+      attempt: meta.attempt,
+      startedAt: meta.startedAt,
+      lastActivityAt: now,
+    });
     this.armStallWatchdog({
       requestId: meta.requestId,
       role: "troop-worker",
       taskId: meta.taskId,
       runnerRunId: meta.runnerRunId,
       label,
+      startedAt: Number.isFinite(startedMs) ? startedMs : Date.now(),
     });
   }
 
@@ -142,6 +183,7 @@ export class RunnerSessionTracker {
     this.clearReattachedWorkerPoller(requestId, runnerRunId);
     const meta = this.activeWorkersByRequest.get(requestId);
     this.activeWorkersByRequest.delete(requestId);
+    this.workerActivitiesByRequest.delete(requestId);
     if (meta?.runnerRunId) {
       this.activeWorkersByRunId.delete(meta.runnerRunId);
     }
@@ -163,11 +205,30 @@ export class RunnerSessionTracker {
       meta.runnerRunId ?? event.runId,
     );
     this.activeWorkersByRequest.delete(meta.requestId);
+    this.workerActivitiesByRequest.delete(meta.requestId);
     if (meta.runnerRunId) {
       this.activeWorkersByRunId.delete(meta.runnerRunId);
     }
     this.activeWorkersByRunId.delete(event.runId);
     return meta;
+  }
+
+  getActiveWorkerActivities(): Record<string, ActiveWorkerActivity> {
+    const out: Record<string, ActiveWorkerActivity> = {};
+    for (const [reqId, meta] of this.activeWorkersByRequest.entries()) {
+      const act = this.workerActivitiesByRequest.get(reqId);
+      if (act) {
+        out[meta.taskId] = { ...act };
+      } else {
+        out[meta.taskId] = {
+          taskId: meta.taskId,
+          attempt: meta.attempt,
+          startedAt: meta.startedAt,
+          lastActivityAt: meta.startedAt,
+        };
+      }
+    }
+    return out;
   }
 
   findActiveRunIdForTask(taskId: string): string | undefined {
@@ -180,10 +241,21 @@ export class RunnerSessionTracker {
   }
 
   touchTaskActivity(taskId: string): void {
+    let touchedWorker = false;
+    const now = new Date().toISOString();
     for (const record of this.watchdogsByRequest.values()) {
       if (record.role === "troop-worker" && record.taskId === taskId) {
         this.touchStallWatchdog(record.requestId);
+        const act = this.workerActivitiesByRequest.get(record.requestId);
+        if (act) {
+          act.lastActivityAt = now;
+          act.stalled = false;
+          touchedWorker = true;
+        }
       }
+    }
+    if (touchedWorker) {
+      this.scheduleActivityChange();
     }
   }
 
@@ -271,6 +343,11 @@ export class RunnerSessionTracker {
   // -------------------------------------------------------------------------
 
   stopAllTimers(): void {
+    if (this.activityChangeTimer) {
+      clearTimeout(this.activityChangeTimer);
+      this.activityChangeTimer = undefined;
+    }
+
     for (const record of this.watchdogsByRequest.values()) {
       if (record.timer) {
         clearTimeout(record.timer);
@@ -295,6 +372,7 @@ export class RunnerSessionTracker {
     this.stopAllTimers();
     this.unsubscribeRunner?.();
     this.unsubscribeRunner = undefined;
+    this.workerActivitiesByRequest.clear();
 
     for (const waiter of this.pendingDelegations.values()) {
       waiter.resolve({
@@ -312,6 +390,59 @@ export class RunnerSessionTracker {
   // Runner Event Routing
   // -------------------------------------------------------------------------
 
+  private scheduleActivityChange(immediate = false): void {
+    if (this.isClosed() || !this.onActivityChange) return;
+    if (immediate) {
+      if (this.activityChangeTimer) {
+        clearTimeout(this.activityChangeTimer);
+        this.activityChangeTimer = undefined;
+      }
+      this.lastActivityEmitAt = Date.now();
+      try {
+        this.onActivityChange();
+      } catch {
+        // Activity listeners must never destabilize tracker state.
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - this.lastActivityEmitAt;
+    if (elapsed >= this.activityThrottleMs && !this.activityChangeTimer) {
+      this.lastActivityEmitAt = now;
+      try {
+        this.onActivityChange();
+      } catch {
+        // Activity listeners must never destabilize tracker state.
+      }
+      return;
+    }
+
+    if (!this.activityChangeTimer) {
+      const delay = Math.max(1, this.activityThrottleMs - elapsed);
+      const timer = setTimeout(() => {
+        this.activityChangeTimer = undefined;
+        if (this.isClosed()) return;
+        this.lastActivityEmitAt = Date.now();
+        try {
+          this.onActivityChange?.();
+        } catch {
+          // Activity listeners must never destabilize tracker state.
+        }
+      }, delay);
+      timer.unref();
+      this.activityChangeTimer = timer;
+    }
+  }
+
+  private resolveActiveWorkerMeta(event: RunnerEvent): ActiveWorkerMeta | undefined {
+    return (
+      (event.requestId
+        ? this.activeWorkersByRequest.get(event.requestId)
+        : undefined) ?? this.activeWorkersByRunId.get(event.runId)
+    );
+  }
+
   private handleRunnerEvent(event: RunnerEvent): void {
     if (this.isClosed()) return;
 
@@ -320,7 +451,52 @@ export class RunnerSessionTracker {
       event.type === "failed" ||
       event.type === "stopped";
     if (!isTerminal) {
-      this.touchStallWatchdog(event.requestId, event.runId);
+      const cleanAction =
+        typeof event.currentAction === "string" &&
+        event.currentAction.trim().length > 0
+          ? sanitizeActivityText(event.currentAction, 120)
+          : undefined;
+      const cleanToolName =
+        typeof event.toolName === "string" && event.toolName.trim().length > 0
+          ? sanitizeActivityText(event.toolName, 48)
+          : undefined;
+      const cleanOutput =
+        typeof event.output === "string" && event.output.trim().length > 0
+          ? sanitizeActivityText(event.output, 200)
+          : undefined;
+
+      this.touchStallWatchdog(event.requestId, event.runId, {
+        currentAction: cleanAction,
+        toolName: cleanToolName,
+      });
+
+      const workerMeta = this.resolveActiveWorkerMeta(event);
+      if (workerMeta) {
+        let act = this.workerActivitiesByRequest.get(workerMeta.requestId);
+        if (!act) {
+          act = {
+            taskId: workerMeta.taskId,
+            attempt: workerMeta.attempt,
+            startedAt: workerMeta.startedAt,
+            lastActivityAt: new Date().toISOString(),
+          };
+          this.workerActivitiesByRequest.set(workerMeta.requestId, act);
+        }
+        act.lastActivityAt = new Date().toISOString();
+        act.stalled = false;
+        if (cleanToolName !== undefined) {
+          act.toolName = cleanToolName;
+        } else if (cleanAction !== undefined) {
+          act.toolName = undefined;
+        }
+        if (cleanAction !== undefined) {
+          act.currentAction = cleanAction;
+        }
+        if (cleanOutput !== undefined) {
+          act.recentOutput = cleanOutput;
+        }
+        this.scheduleActivityChange();
+      }
       return;
     }
 
@@ -518,17 +694,20 @@ export class RunnerSessionTracker {
     taskId?: string;
     runnerRunId?: string;
     label: string;
+    startedAt?: number;
   }): void {
     this.clearStallWatchdog(entry.requestId);
     if (this.isClosed()) return;
 
+    const now = Date.now();
     const record: ChildWatchdogEntry = {
       requestId: entry.requestId,
       role: entry.role,
       taskId: entry.taskId,
       runnerRunId: entry.runnerRunId,
       label: entry.label,
-      lastActivityAt: Date.now(),
+      startedAt: entry.startedAt ?? now,
+      lastActivityAt: now,
       stallAlerted: false,
     };
     this.watchdogsByRequest.set(entry.requestId, record);
@@ -547,9 +726,18 @@ export class RunnerSessionTracker {
     const { stallTimeoutMs } = this.getStallConfig();
     if (!Number.isFinite(stallTimeoutMs) || stallTimeoutMs <= 0) return;
 
+    const multiplier =
+      record.toolName?.toLowerCase() === "bash"
+        ? BASH_STALL_GRACE_MULTIPLIER
+        : 1;
+    const effectiveTimeoutMs = Math.min(
+      stallTimeoutMs * multiplier,
+      MAX_SET_TIMEOUT_MS,
+    );
+
     const timer = setTimeout(() => {
       void this.handleChildStall(record.requestId);
-    }, stallTimeoutMs);
+    }, effectiveTimeoutMs);
     timer.unref();
     record.timer = timer;
   }
@@ -569,7 +757,11 @@ export class RunnerSessionTracker {
     return runnerRunId ? this.watchdogRequestByRunId.get(runnerRunId) : undefined;
   }
 
-  private touchStallWatchdog(requestId?: string, runnerRunId?: string): void {
+  private touchStallWatchdog(
+    requestId?: string,
+    runnerRunId?: string,
+    activity?: { currentAction?: string; toolName?: string },
+  ): void {
     if (this.isClosed()) return;
     const reqId = this.resolveWatchdogRequestId(requestId, runnerRunId);
     if (!reqId) return;
@@ -577,6 +769,14 @@ export class RunnerSessionTracker {
     if (!record) return;
     record.lastActivityAt = Date.now();
     record.stallAlerted = false;
+    if (activity?.toolName !== undefined) {
+      record.toolName = activity.toolName;
+    } else if (activity?.currentAction !== undefined) {
+      record.toolName = undefined;
+    }
+    if (activity?.currentAction !== undefined) {
+      record.currentAction = activity.currentAction;
+    }
     this.scheduleStallTimer(record);
   }
 
@@ -609,6 +809,12 @@ export class RunnerSessionTracker {
     if (Number.isFinite(parsedMs) && parsedMs > record.lastActivityAt) {
       record.lastActivityAt = parsedMs;
       record.stallAlerted = false;
+      const act = this.workerActivitiesByRequest.get(reqId);
+      if (act) {
+        act.lastActivityAt = new Date(parsedMs).toISOString();
+        act.stalled = false;
+        this.scheduleActivityChange();
+      }
       this.scheduleStallTimer(record);
       return true;
     }
@@ -653,13 +859,26 @@ export class RunnerSessionTracker {
 
     currentRecord.stallAlerted = true;
     currentRecord.timer = undefined;
+    const act = this.workerActivitiesByRequest.get(requestId);
+    if (act) {
+      act.stalled = true;
+      this.scheduleActivityChange(true);
+    }
+    const now = Date.now();
     this.onStallDetected({
       role: currentRecord.role,
       taskId: currentRecord.taskId,
       requestId: currentRecord.requestId,
       runnerRunId: currentRecord.runnerRunId,
       label: currentRecord.label,
-      idleMs: Math.max(0, Date.now() - currentRecord.lastActivityAt),
+      idleMs: Math.max(0, now - currentRecord.lastActivityAt),
+      elapsedMs: Math.max(0, now - currentRecord.startedAt),
+      ...(currentRecord.currentAction !== undefined
+        ? { currentAction: currentRecord.currentAction }
+        : {}),
+      ...(currentRecord.toolName !== undefined
+        ? { toolName: currentRecord.toolName }
+        : {}),
       isRpcDetached,
     });
   }
