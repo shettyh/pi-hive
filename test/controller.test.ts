@@ -2324,7 +2324,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     // 1. Without worktreeSetupCommand, approveAndFreeze rejects BEFORE freezing
     await assert.rejects(
       () => controller.approveAndFreeze(scouted),
-      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*\/troop review/i,
+      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*\/troop review.*\/troop abort.*\/troop plan/i,
     );
     assert.equal(controller.getSnapshot().run.status, "contract_review");
     assert.equal(controller.store.listTasks().length, 0);
@@ -2432,6 +2432,20 @@ describe("TroopController end-to-end & fault-injection suite", () => {
           });
           return;
         }
+        if (binding.taskId === "t2") {
+          writeRelFile(
+            req.cwd,
+            "sync-server/package-lock.json",
+            JSON.stringify({ name: "sync-server", lockfileVersion: 3, updated: true }),
+          );
+          handle.complete();
+          return;
+        }
+        if (binding.taskId === "t3") {
+          writeRelFile(req.cwd, "sync-server/src/b.ts", "export const b = 2;\n");
+          handle.complete();
+          return;
+        }
         handle.complete();
       },
     });
@@ -2513,6 +2527,29 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         e.taskId === "t2",
     );
     assert.ok(setupAudit, "Expected worktree_setup error audit event");
+
+    // Regression: t1 integrated during drain, advancing expectedIntegrationSha
+    // beyond the SHA0 where t2's unleased worktree was created before blocking.
+    // Resuming with worktreeSetupCommand must align t2's worktree to the new
+    // integration tip instead of failing with worker_error (history_rewritten).
+    assert.equal(c2.store.getTask("t1")?.status, "integrated");
+    assert.notEqual(pausedSetup.expectedIntegrationSha, pausedSetup.baseCommit);
+
+    c2.store.updateRun({
+      config: {
+        ...pausedSetup.config,
+        worktreeSetupCommand:
+          "mkdir -p sync-server/node_modules/pkg && echo ok > sync-server/node_modules/pkg/index.js",
+      },
+    });
+    await c2.resume();
+    const completed = await c2.waitUntilSettled();
+    assert.equal(completed.status, "completed");
+    const t2Done = c2.store.getTask("t2")!;
+    assert.equal(t2Done.status, "integrated");
+    assert.equal(t2Done.attempts.length, 1);
+    assert.equal(t2Done.attempts[0]!.outcome, "integrated");
+    assert.equal(c2.store.getTask("t3")?.status, "integrated");
   });
 
   it("21. deduplicates contract_blocker alerts, truncates at word boundary, and preserves full diagnostic", async () => {

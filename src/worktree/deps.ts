@@ -636,6 +636,7 @@ export async function provisionWorktreeDeps(
     config.worktreeNodeModulesMode === "cow_clone"
   ) {
     const cloned: string[] = [];
+    const newlyCloned: string[] = [];
     for (const relNm of candidates) {
       const src = path.join(host.repoRoot, relNm);
       const dst = path.join(wtPath, relNm);
@@ -648,7 +649,7 @@ export async function provisionWorktreeDeps(
       }
       const ok = await tryCowClone(src, dst);
       if (!ok) {
-        for (const prev of cloned) {
+        for (const prev of newlyCloned) {
           await fs.rm(path.join(wtPath, prev), {
             recursive: true,
             force: true,
@@ -662,6 +663,7 @@ export async function provisionWorktreeDeps(
         };
       }
       cloned.push(relNm);
+      newlyCloned.push(relNm);
     }
     host.recordSyntheticPaths(wtPath, cloned);
     return {

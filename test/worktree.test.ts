@@ -1373,6 +1373,71 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
     }
   });
 
+  it("preserves pre-existing worktree node_modules when a later CoW candidate fails and rolls back only newly cloned dirs", async () => {
+    const repo = await createTempRepo({
+      "package.json": JSON.stringify({ name: "root", version: "1.0.0" }),
+      "pkg-a/package.json": JSON.stringify({ name: "pkg-a", version: "1.0.0" }),
+      "pkg-b/package.json": JSON.stringify({ name: "pkg-b", version: "1.0.0" }),
+    });
+    const lockedDir = path.join(repo.root, "pkg-b/node_modules/locked");
+    try {
+      await fs.mkdir(path.join(repo.root, "node_modules/root-dep"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(repo.root, "node_modules/root-dep/index.js"),
+        "root",
+      );
+      await fs.mkdir(path.join(repo.root, "pkg-a/node_modules/a-dep"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(repo.root, "pkg-a/node_modules/a-dep/index.js"),
+        "a",
+      );
+      await fs.mkdir(lockedDir, { recursive: true });
+      await fs.writeFile(path.join(lockedDir, "secret.js"), "b");
+
+      const wm = await WorktreeManager.create(repo.root, {
+        cacheRoot: repo.cacheRoot,
+      });
+      const wt = await wm.ensureWorkerWorktree("r-cow-rb", "t1", repo.baseCommit);
+
+      // Seed a pre-existing root node_modules in wt before provisioning
+      await fs.mkdir(path.join(wt, "node_modules/preexisting"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(wt, "node_modules/preexisting/keep.txt"),
+        "keep-me",
+      );
+
+      // Skip permission-based failure test only if running as root (uid 0 ignores 0o000)
+      if (process.getuid?.() !== 0) {
+        await fs.chmod(lockedDir, 0o000);
+        const res = await wm.provisionWorktreeDeps(wt, {
+          worktreeNodeModulesMode: "cow_clone",
+        });
+        assert.equal(res.strategy, "blocked");
+        // Pre-existing root node_modules MUST still be intact
+        assert.equal(
+          await fs.readFile(
+            path.join(wt, "node_modules/preexisting/keep.txt"),
+            "utf8",
+          ),
+          "keep-me",
+        );
+        // Newly cloned pkg-a/node_modules MUST have been rolled back
+        await assert.rejects(fs.stat(path.join(wt, "pkg-a/node_modules")));
+      }
+
+      await wm.cleanupRunWorktrees("r-cow-rb", true);
+    } finally {
+      await fs.chmod(lockedDir, 0o755).catch(() => undefined);
+      await repo.cleanup();
+    }
+  });
+
   it("enforces applyIntegration dirty-tree guard and supports branch/ff/merge/cherry-pick", async () => {
     const repo = await createTempRepo();
     try {

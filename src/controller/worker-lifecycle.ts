@@ -21,7 +21,7 @@ import type {
   TaskNode,
   VerifierVerdict,
 } from "../types.ts";
-import { attemptRef, taskBranch } from "../worktree.ts";
+import { attemptRef, taskBranch, taskRef } from "../worktree.ts";
 import {
   nextAttemptNumber,
   nowIso,
@@ -533,6 +533,21 @@ async function dispatchSingleWorkerLocked(
       integrationSha,
     );
     if (adv.advanced) attemptBaseSha = adv.headSha;
+  } else if (!wasLeased && !task.attemptBaseSha) {
+    const resolvedIntegration =
+      (await host.worktree.resolveRef(`${integrationSha}^{commit}`)) ??
+      integrationSha;
+    const currentBranchSha = await host.worktree.resolveRef(
+      taskRef(host.runId, task.id),
+    );
+    if (currentBranchSha !== resolvedIntegration) {
+      await host.worktree.rollbackWorkerWorktree(
+        host.runId,
+        task.id,
+        resolvedIntegration,
+      );
+    }
+    attemptBaseSha = resolvedIntegration;
   } else if (!task.attemptBaseSha) {
     attemptBaseSha = integrationSha;
   }
