@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/shettyh/pi-troop/compare/v0.5.0...v0.5.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* resolve adversarial review regressions and pre-existing edge-case bugs ([b1fbbbe](https://github.com/shettyh/pi-troop/commit/b1fbbbeb5abd0cd0269389e177e95988397fee85))
+
 ## [0.5.0](https://github.com/shettyh/pi-troop/compare/v0.4.0...v0.5.0) (2026-12-12)
 
 
