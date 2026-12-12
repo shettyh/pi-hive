@@ -208,6 +208,11 @@ describe("JSON schemas & system prompts", () => {
   it("includes key RFC-0001 guardrails in role system prompts", () => {
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Wave-0/i);
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /swarmRecommendation/);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /suggestedPreserveVerifyCachePaths/);
+    assert.match(
+      TROOP_SCOUT_SYSTEM_PROMPT,
+      /suggestedPreserveVerifyCachePaths[\s\S]*\.gitignore/,
+    );
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /ownedPaths/);
     assert.match(TROOP_WORKER_SYSTEM_PROMPT, /contract_blocker/);
     assert.match(TROOP_VERIFIER_SYSTEM_PROMPT, /escalation/);

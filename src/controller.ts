@@ -895,6 +895,10 @@ export class TroopController {
         );
       }
 
+      const explicitPreserveVerifyCachePaths =
+        overrides?.preserveVerifyCachePaths !== undefined ||
+        run.config.preserveVerifyCachePaths !== undefined;
+
       const mergedConfig = resolveRunConfig({
         ...run.config,
         ...overrides,
@@ -939,16 +943,67 @@ export class TroopController {
       );
 
       // Validate preserveVerifyCachePaths against Git (canonical + untracked + ignored).
-      for (const cachePath of mergedConfig.preserveVerifyCachePaths ?? []) {
-        const check = await this.worktree.isPreservableVerifyCachePath(
-          verifyWt,
-          cachePath,
-          mergedConfig.protectedPaths,
-        );
-        if (!check.valid) {
-          throw new Error(
-            check.error ?? `Invalid preserveVerifyCachePath "${cachePath}"`,
+      // Explicit user-configured paths fail strictly; Scout-suggested paths are filtered
+      // with a warning so an unignored suggestion (e.g., a new subdirectory not yet in
+      // .gitignore) does not strand the run in contract_review.
+      const configuredCachePaths = mergedConfig.preserveVerifyCachePaths ?? [];
+      if (explicitPreserveVerifyCachePaths) {
+        for (const cachePath of configuredCachePaths) {
+          const check = await this.worktree.isPreservableVerifyCachePath(
+            verifyWt,
+            cachePath,
+            mergedConfig.protectedPaths,
           );
+          if (!check.valid) {
+            const reason =
+              check.error ?? `Invalid preserveVerifyCachePath "${cachePath}"`;
+            const hint = reason.includes("not ignored by Git")
+              ? `Add "${cachePath}" to .gitignore or remove it from preserveVerifyCachePaths.`
+              : `Remove or fix "${cachePath}" in preserveVerifyCachePaths (must be a canonical, untracked, Git-ignored path outside protectedPaths).`;
+            throw new Error(`${reason}. ${hint}`);
+          }
+        }
+      } else if (mergedConfig.preserveVerifyCachePaths !== undefined) {
+        const validCachePaths: string[] = [];
+        const skippedCachePaths: Array<{ path: string; reason: string }> = [];
+        for (const cachePath of configuredCachePaths) {
+          const check = await this.worktree.isPreservableVerifyCachePath(
+            verifyWt,
+            cachePath,
+            mergedConfig.protectedPaths,
+          );
+          if (check.valid) {
+            validCachePaths.push(cachePath);
+          } else {
+            const rawReason =
+              check.error ?? `Invalid preserveVerifyCachePath "${cachePath}"`;
+            const prefix = `preserveVerifyCachePath "${cachePath}" `;
+            const conciseReason = rawReason.startsWith(prefix)
+              ? rawReason.slice(prefix.length)
+              : rawReason;
+            skippedCachePaths.push({ path: cachePath, reason: conciseReason });
+          }
+        }
+        if (validCachePaths.length > 0) {
+          mergedConfig.preserveVerifyCachePaths = validCachePaths;
+        } else {
+          delete mergedConfig.preserveVerifyCachePaths;
+        }
+        if (skippedCachePaths.length > 0) {
+          const skippedDetails = skippedCachePaths
+            .map((s) => `"${s.path}" (${s.reason})`)
+            .join("; ");
+          const keptNote =
+            validCachePaths.length > 0
+              ? ` Preserving valid cache path(s): ${validCachePaths.join(", ")}.`
+              : "";
+          const warningMsg = `Skipped Scout-suggested preserveVerifyCachePaths: ${skippedDetails}.${keptNote}`;
+          this.appendAudit({
+            type: "recovery_action",
+            action: "skipped_suggested_verify_cache_paths",
+            details: warningMsg,
+          });
+          this.onAlert?.(warningMsg, "warning");
         }
       }
 
@@ -4177,6 +4232,10 @@ export class TroopController {
     if (existsSync(this.store.contractsPath)) {
       contractsMarkdown = readFileSync(this.store.contractsPath, "utf8");
     }
+    const draftTaskCount =
+      run.status === "contract_review" && this.currentDraft
+        ? this.currentDraft.tasks.length
+        : undefined;
     return {
       run,
       tasks,
@@ -4186,6 +4245,7 @@ export class TroopController {
       mergeQueueDepth,
       pendingProposalsCount,
       pendingContractBlockersCount,
+      ...(draftTaskCount !== undefined ? { draftTaskCount } : {}),
     };
   }
 

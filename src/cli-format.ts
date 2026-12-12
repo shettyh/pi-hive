@@ -34,6 +34,7 @@ export interface TroopStatusSnapshotLike {
   mergeQueueDepth: number;
   pendingProposalsCount?: number;
   pendingContractBlockersCount?: number;
+  draftTaskCount?: number;
 }
 
 export interface SubcommandSpec {
@@ -54,6 +55,16 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
     usage:
       "/troop run <goal> [--yes] [--no-apply] [--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]",
     description: "Scout, review/freeze contracts, run swarm to completion, and apply to branch",
+  },
+  {
+    name: "review",
+    usage: "/troop review",
+    description: "Re-open interactive contract review for a pending contract_review run",
+  },
+  {
+    name: "approve",
+    usage: "/troop approve",
+    description: "Approve and freeze the current contract_review draft and start the swarm",
   },
   {
     name: "configure",
@@ -182,6 +193,8 @@ export type TroopCommand =
       action: "reset";
       scope: "global" | "project";
     }
+  | { kind: "review" }
+  | { kind: "approve" }
   | { kind: "status" }
   | { kind: "diff"; taskId?: string }
   | { kind: "apply"; mode?: ApplyIntegrationMode; branchName?: string }
@@ -843,6 +856,18 @@ export function parseTroopCommand(args: string): TroopCommand {
     case "run":
       return parsePlanOrRun(sub, restDetailed);
 
+    case "review":
+      if (rest.length > 0) {
+        return { kind: "error", message: "Usage: /troop review" };
+      }
+      return { kind: "review" };
+
+    case "approve":
+      if (rest.length > 0) {
+        return { kind: "error", message: "Usage: /troop approve" };
+      }
+      return { kind: "approve" };
+
     case "configure":
       return parseConfigureCommand(rest);
 
@@ -1103,7 +1128,7 @@ export function formatHelpText(): string {
     }
   };
 
-  pushSpecs(["plan", "configure", "status", "diff", "apply", "clean"]);
+  pushSpecs(["plan", "review", "approve", "configure", "status", "diff", "apply", "clean"]);
 
   lines.push("", "Advanced commands:");
   pushSpecs([
@@ -1129,6 +1154,16 @@ function formatUsd(cost: number): string {
   if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
   if (cost < 0.01) return `$${cost.toFixed(4)}`;
   return `$${cost.toFixed(2)}`;
+}
+
+function formatBudgetCost(budget: SwarmRun["budget"]): string {
+  if (
+    budget.estimatedCostUsd === 0 &&
+    (budget.inputTokens > 0 || budget.outputTokens > 0)
+  ) {
+    return "n/a";
+  }
+  return formatUsd(budget.estimatedCostUsd);
 }
 
 function shortSha(sha: string): string {
@@ -1246,7 +1281,7 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
     return hints;
   }
   if (run.status === "contract_review") {
-    hints.push("/troop status", "/troop abort");
+    hints.push("/troop review", "/troop approve", "/troop abort");
     return hints;
   }
   if (run.status === "running") {
@@ -1351,7 +1386,7 @@ export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
     `Goal: ${run.goal}`,
     `Status: ${statusLabel} | Contract: v${run.contractVersion} | Policy: ${run.config.proposalPolicy} | Workers: ${run.config.workerExecutionMode}`,
     `Integration: ${run.integrationBranch} @ ${shortSha(run.expectedIntegrationSha)} (base ${shortSha(run.baseCommit)})`,
-    `Budget: ${formatUsd(run.budget.estimatedCostUsd)}${run.config.maxBudgetUsd ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Tokens: ${run.budget.inputTokens} in / ${run.budget.outputTokens} out | Spawns: ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
+    `Budget: ${formatBudgetCost(run.budget)}${run.config.maxBudgetUsd ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Tokens: ${run.budget.inputTokens} in / ${run.budget.outputTokens} out | Spawns: ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
     `Activity: ${activityParts.join(", ")}`,
   ];
 
@@ -1391,6 +1426,15 @@ export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
         `  - ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${task.ownedPaths.join(", ")}`,
       );
     }
+  } else if (run.status === "contract_review") {
+    if (
+      typeof snapshot.draftTaskCount === "number" &&
+      snapshot.draftTaskCount > 0
+    ) {
+      lines.push("", `Draft: ${snapshot.draftTaskCount} task(s) awaiting review`);
+    } else {
+      lines.push("", "Tasks: (awaiting contract approval)");
+    }
   } else {
     lines.push("", "Tasks: (none yet)");
   }
@@ -1420,7 +1464,7 @@ export function formatWidgetLines(
     run.config.workerExecutionMode === "rpc_detached" ? " · rpc_detached" : "";
 
   const budgetParts: string[] = [
-    `budget: ${formatUsd(run.budget.estimatedCostUsd)}`,
+    `budget: ${formatBudgetCost(run.budget)}`,
     `spawns ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
     `bb ${blackboardCount}`,
   ];
@@ -1464,6 +1508,84 @@ export function formatWidgetLines(
   return lines;
 }
 
+const MAX_SUMMARY_OWNED_PATHS = 2;
+const MAX_SUMMARY_BULLETS = 5;
+
+interface TaskWaveGroup {
+  wave: number;
+  fallback: boolean;
+  tasks: ScoutTaskDraft[];
+}
+
+function computeTaskWaves(tasks: readonly ScoutTaskDraft[]): TaskWaveGroup[] {
+  if (tasks.length === 0) return [];
+  const waves: TaskWaveGroup[] = [];
+  const resolvedIds = new Set<string>();
+  const remaining = new Set<number>(tasks.map((_, i) => i));
+
+  let waveNum = 0;
+  while (remaining.size > 0) {
+    const waveIndices: number[] = [];
+    for (const idx of remaining) {
+      const task = tasks[idx];
+      const ready =
+        waveNum === 0
+          ? task.dependsOn.length === 0
+          : task.dependsOn.every((dep) => resolvedIds.has(dep));
+      if (ready) {
+        waveIndices.push(idx);
+      }
+    }
+    if (waveIndices.length === 0) {
+      break;
+    }
+    const waveTasks: ScoutTaskDraft[] = [];
+    for (const idx of waveIndices) {
+      remaining.delete(idx);
+      waveTasks.push(tasks[idx]);
+      resolvedIds.add(tasks[idx].id);
+    }
+    waves.push({ wave: waveNum, fallback: false, tasks: waveTasks });
+    waveNum++;
+  }
+
+  if (remaining.size > 0) {
+    waves.push({
+      wave: waveNum,
+      fallback: true,
+      tasks: [...remaining].map((idx) => tasks[idx]),
+    });
+  }
+
+  return waves;
+}
+
+function formatCompactOwnedPaths(
+  paths: readonly string[],
+  maxShown = MAX_SUMMARY_OWNED_PATHS,
+): string {
+  if (paths.length === 0) return "(none)";
+  if (paths.length <= maxShown) return paths.join(", ");
+  return `${paths.slice(0, maxShown).join(", ")} (+${paths.length - maxShown} more)`;
+}
+
+function appendCappedBulletSection(
+  lines: string[],
+  heading: string,
+  items: readonly string[],
+  maxItems = MAX_SUMMARY_BULLETS,
+): void {
+  if (items.length === 0) return;
+  lines.push("", `${heading}:`);
+  const shown = items.slice(0, maxItems);
+  for (const item of shown) {
+    lines.push(`  - ${item}`);
+  }
+  if (items.length > maxItems) {
+    lines.push(`  ... (+${items.length - maxItems} more)`);
+  }
+}
+
 export function formatContractReviewSummary(draft: ScoutDraft): string {
   const lines: string[] = [];
 
@@ -1479,16 +1601,31 @@ export function formatContractReviewSummary(draft: ScoutDraft): string {
     );
   }
 
-  lines.push(`Tasks (${draft.tasks.length}):`);
-  for (const t of draft.tasks) {
-    const deps = t.dependsOn.length > 0 ? `deps: ${t.dependsOn.join(",")}` : "wave-0";
-    const flags: string[] = [];
-    if (t.skipPerMergeVerify) flags.push("skipPerMergeVerify");
-    if (t.skipVerifier) flags.push("skipVerifier");
-    const flagStr = flags.length > 0 ? ` [${flags.join(", ")}]` : "";
-    lines.push(
-      `  - ${t.id}: ${t.title} (${deps})${flagStr} -> ${t.ownedPaths.join(", ")}`,
-    );
+  if (draft.tasks.length === 0) {
+    lines.push("Tasks (0): (none)");
+  } else {
+    lines.push(`Tasks (${draft.tasks.length}):`);
+    const waves = computeTaskWaves(draft.tasks);
+    for (const group of waves) {
+      const waveHeader = group.fallback
+        ? `  Wave ${group.wave} (unresolved deps):`
+        : `  Wave ${group.wave}:`;
+      lines.push(waveHeader);
+      for (const t of group.tasks) {
+        const flags: string[] = [];
+        if (t.skipPerMergeVerify) flags.push("skipPerMergeVerify");
+        if (t.skipVerifier) flags.push("skipVerifier");
+        const flagStr = flags.length > 0 ? ` [${flags.join(", ")}]` : "";
+        lines.push(`    - ${t.id}: ${t.title}${flagStr}`);
+
+        const detailParts: string[] = [];
+        if ((group.wave > 0 || group.fallback) && t.dependsOn.length > 0) {
+          detailParts.push(`deps: ${t.dependsOn.join(", ")}`);
+        }
+        detailParts.push(`paths: ${formatCompactOwnedPaths(t.ownedPaths)}`);
+        lines.push(`      ${detailParts.join(" | ")}`);
+      }
+    }
   }
 
   lines.push(
@@ -1508,15 +1645,12 @@ export function formatContractReviewSummary(draft: ScoutDraft): string {
       `Preserve verify caches: ${draft.suggestedPreserveVerifyCachePaths.join(", ")}`,
     );
   }
-  if (draft.assumptions.length > 0) {
-    lines.push(`Assumptions: ${draft.assumptions.join("; ")}`);
-  }
-  if (draft.risks.length > 0) {
-    lines.push(`Risks: ${draft.risks.join("; ")}`);
-  }
+
+  appendCappedBulletSection(lines, "Assumptions", draft.assumptions);
+  appendCappedBulletSection(lines, "Risks", draft.risks);
 
   const contractBytes = Buffer.byteLength(draft.contractsMarkdown, "utf8");
-  lines.push(`contracts.md: ${contractBytes} bytes`);
+  lines.push("", `contracts.md: ${contractBytes} bytes`);
 
   return lines.join("\n");
 }
@@ -1525,8 +1659,47 @@ const CONTRACTS_START_MARKER = "<!-- pi-troop:contracts:start -->";
 const CONTRACTS_END_MARKER = "<!-- pi-troop:contracts:end -->";
 const TASKS_START_MARKER = "<!-- pi-troop:tasks:json:start -->";
 const TASKS_END_MARKER = "<!-- pi-troop:tasks:json:end -->";
+const CONFIG_START_MARKER = "<!-- pi-troop:config:json:start -->";
+const CONFIG_END_MARKER = "<!-- pi-troop:config:json:end -->";
+const ALLOWED_EDITOR_CONFIG_KEYS = new Set([
+  "suggestedPerMergeVerifyCommands",
+  "suggestedFinalVerifyCommands",
+  "suggestedWorktreeSetupCommand",
+  "suggestedPreserveVerifyCachePaths",
+]);
+
+function parseStringArrayConfigField(
+  raw: unknown,
+  fieldName: string,
+): { ok: true; value: string[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: `Config field "${fieldName}" must be an array of non-empty strings`,
+    };
+  }
+  const out: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item !== "string" || item.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Config field "${fieldName}[${i}]" must be a non-empty string`,
+      };
+    }
+    out.push(item.trim());
+  }
+  return { ok: true, value: out };
+}
 
 export function serializeContractReviewForEditor(draft: ScoutDraft): string {
+  const editableConfig = {
+    suggestedPerMergeVerifyCommands: draft.suggestedPerMergeVerifyCommands,
+    suggestedFinalVerifyCommands: draft.suggestedFinalVerifyCommands,
+    suggestedWorktreeSetupCommand: draft.suggestedWorktreeSetupCommand ?? null,
+    suggestedPreserveVerifyCachePaths:
+      draft.suggestedPreserveVerifyCachePaths ?? [],
+  };
   return [
     CONTRACTS_START_MARKER,
     draft.contractsMarkdown.trimEnd(),
@@ -1535,6 +1708,10 @@ export function serializeContractReviewForEditor(draft: ScoutDraft): string {
     TASKS_START_MARKER,
     JSON.stringify(draft.tasks, null, 2),
     TASKS_END_MARKER,
+    "",
+    CONFIG_START_MARKER,
+    JSON.stringify(editableConfig, null, 2),
+    CONFIG_END_MARKER,
     "",
   ].join("\n");
 }
@@ -1547,9 +1724,18 @@ export function parseContractReviewFromEditor(
   const cEnd = text.indexOf(CONTRACTS_END_MARKER);
   const tStart = text.indexOf(TASKS_START_MARKER);
   const tEnd = text.indexOf(TASKS_END_MARKER);
+  const cfgStart = text.indexOf(CONFIG_START_MARKER);
+  const cfgEnd = text.indexOf(CONFIG_END_MARKER);
 
   // If markers were removed or user edited raw contracts.md, update contractsMarkdown only
-  if (cStart === -1 && cEnd === -1 && tStart === -1 && tEnd === -1) {
+  if (
+    cStart === -1 &&
+    cEnd === -1 &&
+    tStart === -1 &&
+    tEnd === -1 &&
+    cfgStart === -1 &&
+    cfgEnd === -1
+  ) {
     const trimmed = text.trim();
     if (!trimmed) {
       return { ok: false, error: "Edited contracts.md cannot be empty" };
@@ -1575,6 +1761,12 @@ export function parseContractReviewFromEditor(
       error: `Missing or malformed ${TASKS_START_MARKER} / ${TASKS_END_MARKER} markers`,
     };
   }
+  if ((cfgStart !== -1 || cfgEnd !== -1) && (cfgStart === -1 || cfgEnd === -1 || cfgEnd < cfgStart)) {
+    return {
+      ok: false,
+      error: `Missing or malformed ${CONFIG_START_MARKER} / ${CONFIG_END_MARKER} markers`,
+    };
+  }
 
   const contractsMarkdown = text
     .slice(cStart + CONTRACTS_START_MARKER.length, cEnd)
@@ -1598,12 +1790,108 @@ export function parseContractReviewFromEditor(
     return { ok: false, error: "Tasks section must be a JSON array" };
   }
 
+  let suggestedPerMergeVerifyCommands = baseDraft.suggestedPerMergeVerifyCommands;
+  let suggestedFinalVerifyCommands = baseDraft.suggestedFinalVerifyCommands;
+  let suggestedWorktreeSetupCommand = baseDraft.suggestedWorktreeSetupCommand;
+  let suggestedPreserveVerifyCachePaths = baseDraft.suggestedPreserveVerifyCachePaths;
+
+  if (cfgStart !== -1 && cfgEnd !== -1) {
+    const configJson = text
+      .slice(cfgStart + CONFIG_START_MARKER.length, cfgEnd)
+      .trim();
+    let parsedConfig: unknown;
+    try {
+      parsedConfig = JSON.parse(configJson);
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Invalid config JSON: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    if (
+      !parsedConfig ||
+      typeof parsedConfig !== "object" ||
+      Array.isArray(parsedConfig)
+    ) {
+      return { ok: false, error: "Config section must be a JSON object" };
+    }
+
+    const cfgObj = parsedConfig as Record<string, unknown>;
+    for (const key of Object.keys(cfgObj)) {
+      if (!ALLOWED_EDITOR_CONFIG_KEYS.has(key)) {
+        return {
+          ok: false,
+          error: `Unknown config field "${key}". Allowed fields: ${[...ALLOWED_EDITOR_CONFIG_KEYS].join(", ")}`,
+        };
+      }
+    }
+
+    if (
+      "suggestedPerMergeVerifyCommands" in cfgObj &&
+      cfgObj.suggestedPerMergeVerifyCommands !== undefined
+    ) {
+      const res = parseStringArrayConfigField(
+        cfgObj.suggestedPerMergeVerifyCommands,
+        "suggestedPerMergeVerifyCommands",
+      );
+      if (!res.ok) return res;
+      suggestedPerMergeVerifyCommands = res.value;
+    }
+
+    if (
+      "suggestedFinalVerifyCommands" in cfgObj &&
+      cfgObj.suggestedFinalVerifyCommands !== undefined
+    ) {
+      const res = parseStringArrayConfigField(
+        cfgObj.suggestedFinalVerifyCommands,
+        "suggestedFinalVerifyCommands",
+      );
+      if (!res.ok) return res;
+      suggestedFinalVerifyCommands = res.value;
+    }
+
+    if ("suggestedWorktreeSetupCommand" in cfgObj) {
+      const raw = cfgObj.suggestedWorktreeSetupCommand;
+      if (raw === null || raw === undefined) {
+        suggestedWorktreeSetupCommand = undefined;
+      } else if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        suggestedWorktreeSetupCommand = trimmed.length > 0 ? trimmed : undefined;
+      } else {
+        return {
+          ok: false,
+          error:
+            'Config field "suggestedWorktreeSetupCommand" must be a string or null',
+        };
+      }
+    }
+
+    if ("suggestedPreserveVerifyCachePaths" in cfgObj) {
+      const raw = cfgObj.suggestedPreserveVerifyCachePaths;
+      if (raw === null || raw === undefined) {
+        suggestedPreserveVerifyCachePaths = undefined;
+      } else {
+        const res = parseStringArrayConfigField(
+          raw,
+          "suggestedPreserveVerifyCachePaths",
+        );
+        if (!res.ok) return res;
+        suggestedPreserveVerifyCachePaths = res.value;
+      }
+    }
+  }
+
   return {
     ok: true,
     draft: {
       ...baseDraft,
       contractsMarkdown,
       tasks: parsedTasks as ScoutTaskDraft[],
+      suggestedPerMergeVerifyCommands,
+      suggestedFinalVerifyCommands,
+      suggestedWorktreeSetupCommand,
+      suggestedPreserveVerifyCachePaths,
     },
   };
 }

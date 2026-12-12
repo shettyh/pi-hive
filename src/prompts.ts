@@ -249,6 +249,7 @@ Verification guidance:
 - Split fast incremental checks into suggestedPerMergeVerifyCommands and full-repo checks into suggestedFinalVerifyCommands.
 - Set skipPerMergeVerify: true ONLY on early interface-changing tasks whose callers are repaired by downstream tasks before final verification.
 - Set skipVerifier: true ONLY on narrow mechanical or test-only tasks fully attested by deterministic checks.
+- suggestedPreserveVerifyCachePaths: ONLY suggest untracked build-cache directories that are ALREADY matched by .gitignore in the repository (e.g., ".turbo", "target"); omit paths for new or unignored directories (e.g., a new subdirectory not yet covered by .gitignore).
 - Return valid JSON matching the requested ScoutDraft schema.`;
 
 export const TROOP_WORKER_SYSTEM_PROMPT = `You are troop-worker, a focused implementation engineer executing a single task inside an isolated Git worktree for pi-troop.

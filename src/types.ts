@@ -288,6 +288,7 @@ export interface TroopStatusSnapshot {
   mergeQueueDepth: number;
   pendingProposalsCount?: number;
   pendingContractBlockersCount?: number;
+  draftTaskCount?: number;
 }
 
 export interface ScoutTaskDraft {

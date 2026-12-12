@@ -417,11 +417,15 @@ describe("Phase 2 /troop proposals, /troop amend, and /troop steer parsers", () 
 
   it("documents proposals, amend, steer, --proposal-policy, and --worker-mode in help text", () => {
     const names = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
+    assert.ok(names.includes("review"));
+    assert.ok(names.includes("approve"));
     assert.ok(names.includes("proposals"));
     assert.ok(names.includes("amend"));
     assert.ok(names.includes("steer"));
 
     const help = formatHelpText();
+    assert.match(help, /\/troop review/);
+    assert.match(help, /\/troop approve/);
     assert.match(help, /\/troop proposals \[approve <proposalId>/);
     assert.match(help, /\/troop amend \[--manual\] \[feedback\.\.\.\]/);
     assert.match(help, /\/troop steer <taskId> <message\.\.\.>/);
@@ -557,6 +561,34 @@ describe("Phase 2 status, widget, and pause reason formatters", () => {
       formatPauseReasonMessage(undefined),
       /paused \(user\)/,
     );
+  });
+
+  it("formats contract_review draftTaskCount and unreported cost (Budget: n/a) in status and widget", () => {
+    const snap = makeSnapshot({
+      run: makeRun({
+        status: "contract_review",
+        contractVersion: 0,
+        budget: {
+          spawnsUsed: 1,
+          inputTokens: 70_000,
+          outputTokens: 3_200,
+          estimatedCostUsd: 0,
+        },
+        config: resolveRunConfig({ maxBudgetUsd: 5, maxTotalSpawns: 20 }),
+      }),
+      tasks: [],
+      draftTaskCount: 6,
+      activeWorkers: 0,
+      mergeQueueDepth: 0,
+    });
+
+    const status = formatTroopStatus(snap);
+    assert.match(status, /Budget: n\/a \/ \$5\.00/);
+    assert.match(status, /Draft: 6 task\(s\) awaiting review/);
+    assert.match(status, /Next: \/troop review  \|  \/troop approve  \|  \/troop abort/);
+
+    const widget = formatWidgetLines(snap);
+    assert.match(widget[2], /budget: n\/a/);
   });
 });
 

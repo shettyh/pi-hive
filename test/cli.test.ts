@@ -209,6 +209,10 @@ describe("tokenizeArgs & parseTroopCommand", () => {
   it("parses all operational subcommands accurately", () => {
     assert.deepEqual(parseTroopCommand(""), { kind: "help" });
     assert.deepEqual(parseTroopCommand("help"), { kind: "help" });
+    assert.deepEqual(parseTroopCommand("review"), { kind: "review" });
+    assert.equal(parseTroopCommand("review extra").kind, "error");
+    assert.deepEqual(parseTroopCommand("approve"), { kind: "approve" });
+    assert.equal(parseTroopCommand("approve extra").kind, "error");
     assert.deepEqual(parseTroopCommand("status"), { kind: "status" });
     assert.deepEqual(parseTroopCommand("diff"), { kind: "diff" });
     assert.deepEqual(parseTroopCommand("diff t1"), { kind: "diff", taskId: "t1" });
@@ -478,14 +482,77 @@ describe("Status, widget, contract review & editor formatters", () => {
     const reviewReport = formatStatusReport(
       makeSnapshot({
         run: makeRun({ status: "contract_review", contractVersion: 0 }),
+        tasks: [],
+        draftTaskCount: 4,
       }),
     );
+    assert.match(reviewReport, /Draft: 4 task\(s\) awaiting review/);
+    assert.doesNotMatch(reviewReport, /Tasks: \(none yet\)/);
+    assert.match(reviewReport, /\/troop review/);
+    assert.match(reviewReport, /\/troop approve/);
     assert.match(reviewReport, /\/troop abort/);
     assert.doesNotMatch(reviewReport, /\/troop plan/);
+
+    const reviewNoDraftCountReport = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({ status: "contract_review", contractVersion: 0 }),
+        tasks: [],
+      }),
+    );
+    assert.match(reviewNoDraftCountReport, /Tasks: \(awaiting contract approval\)/);
+    assert.doesNotMatch(reviewNoDraftCountReport, /Tasks: \(none yet\)/);
+
+    const unreportedCostReport = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({
+          budget: {
+            spawnsUsed: 1,
+            inputTokens: 70_000,
+            outputTokens: 4_500,
+            estimatedCostUsd: 0,
+          },
+          config: resolveRunConfig({ maxBudgetUsd: 5, maxTotalSpawns: 20 }),
+        }),
+      }),
+    );
+    assert.match(unreportedCostReport, /Budget: n\/a \/ \$5\.00/);
+    assert.doesNotMatch(unreportedCostReport, /Budget: \$0\.00/);
+
+    const unreportedCostNoCapReport = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({
+          budget: {
+            spawnsUsed: 1,
+            inputTokens: 500,
+            outputTokens: 0,
+            estimatedCostUsd: 0,
+          },
+          config: resolveRunConfig({ maxTotalSpawns: 20 }),
+        }),
+      }),
+    );
+    assert.match(unreportedCostNoCapReport, /Budget: n\/a \| Tokens:/);
+
+    const zeroUsageReport = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({
+          budget: {
+            spawnsUsed: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            estimatedCostUsd: 0,
+          },
+          config: resolveRunConfig({ maxTotalSpawns: 20 }),
+        }),
+      }),
+    );
+    assert.match(zeroUsageReport, /Budget: \$0\.00 \| Tokens:/);
 
     const help = formatHelpText();
     assert.match(help, /\/troop "<goal>"/);
     assert.match(help, /\/troop plan/);
+    assert.match(help, /\/troop review/);
+    assert.match(help, /\/troop approve/);
     assert.match(help, /\/troop configure/);
     assert.match(help, /--worker-model/);
     assert.match(help, /\/troop add-task/);
@@ -547,12 +614,24 @@ describe("Status, widget, contract review & editor formatters", () => {
     assert.match(pausedLines[3], /budget_exceeded/);
   });
 
-  it("formats contract review summary prominently flagging swarmRecommendation=false", () => {
+  it("formats contract review summary with waves, compact paths, bulleted lists, and recommendation warning", () => {
     const recText = formatContractReviewSummary(makeDraft());
     assert.match(recText, /Swarm recommended/);
+    assert.match(recText, /Wave 0:/);
+    assert.match(recText, /Wave 1:/);
     assert.match(recText, /skipVerifier/);
     assert.match(recText, /skipPerMergeVerify/);
     assert.match(recText, /\.turbo/);
+    assert.match(recText, /Assumptions:\n  - Node 24\+/);
+    assert.match(recText, /Risks:\n  - Migration edge case/);
+    assert.match(recText, /contracts\.md: \d+ bytes/);
+    // Wave 0 task should not display a redundant deps label
+    const wave0Block = recText.slice(
+      recText.indexOf("Wave 0:"),
+      recText.indexOf("Wave 1:"),
+    );
+    assert.doesNotMatch(wave0Block, /deps:/);
+    assert.match(recText.slice(recText.indexOf("Wave 1:")), /deps: t0/);
 
     const warnText = formatContractReviewSummary(
       makeDraft({
@@ -563,14 +642,100 @@ describe("Status, widget, contract review & editor formatters", () => {
       }),
     );
     assert.match(warnText, /\[WARNING\] Swarm NOT recommended: Only 1 file needs edits/);
+
+    // Multi-wave DAG + path truncation + capped bullets + unknown/cyclic deps fallback wave
+    const complexText = formatContractReviewSummary(
+      makeDraft({
+        tasks: [
+          {
+            id: "t0",
+            title: "Base schema",
+            description: "Base",
+            dependsOn: [],
+            ownedPaths: [
+              "src/schema/a.ts",
+              "src/schema/b.ts",
+              "src/schema/c.ts",
+              "src/schema/d.ts",
+              "src/schema/e.ts",
+            ],
+            acceptanceCriteria: ["Ok"],
+          },
+          {
+            id: "t1",
+            title: "Service A",
+            description: "A",
+            dependsOn: ["t0"],
+            ownedPaths: ["src/a.ts", "src/a-helper.ts"],
+            acceptanceCriteria: ["Ok"],
+          },
+          {
+            id: "t2",
+            title: "Integration",
+            description: "Combines t0 and t1",
+            dependsOn: ["t0", "t1"],
+            ownedPaths: ["src/index.ts"],
+            acceptanceCriteria: ["Ok"],
+          },
+          {
+            id: "t-cyc-a",
+            title: "Cyclic A",
+            description: "Cycle",
+            dependsOn: ["t-cyc-b"],
+            ownedPaths: ["src/cyc-a.ts"],
+            acceptanceCriteria: ["Ok"],
+          },
+          {
+            id: "t-cyc-b",
+            title: "Cyclic B",
+            description: "Cycle",
+            dependsOn: ["t-cyc-a"],
+            ownedPaths: ["src/cyc-b.ts"],
+            acceptanceCriteria: ["Ok"],
+          },
+          {
+            id: "t-unknown",
+            title: "Missing dep",
+            description: "Unknown dep",
+            dependsOn: ["does-not-exist"],
+            ownedPaths: ["src/missing.ts"],
+            acceptanceCriteria: ["Ok"],
+          },
+        ],
+        assumptions: ["A1", "A2", "A3", "A4", "A5", "A6", "A7"],
+        risks: ["R1", "R2", "R3", "R4", "R5", "R6"],
+      }),
+    );
+    assert.match(complexText, /Wave 0:/);
+    assert.match(complexText, /Wave 1:/);
+    assert.match(complexText, /Wave 2:/);
+    assert.match(complexText, /Wave 3 \(unresolved deps\):/);
+    assert.ok(complexText.indexOf("Wave 0:") < complexText.indexOf("Wave 1:"));
+    assert.ok(complexText.indexOf("Wave 1:") < complexText.indexOf("Wave 2:"));
+    assert.ok(complexText.indexOf("Wave 2:") < complexText.indexOf("Wave 3 (unresolved deps):"));
+    // 5 owned paths -> first 2 + (+3 more), remaining paths omitted
+    assert.match(complexText, /paths: src\/schema\/a\.ts, src\/schema\/b\.ts \(\+3 more\)/);
+    assert.doesNotMatch(complexText, /src\/schema\/e\.ts/);
+    // 2 owned paths -> shown in full without (+N more)
+    assert.match(complexText, /paths: src\/a\.ts, src\/a-helper\.ts\n/);
+    // Bullet caps: 5 shown + (+N more)
+    assert.match(complexText, /  - A5\n  \.\.\. \(\+2 more\)/);
+    assert.doesNotMatch(complexText, /  - A6/);
+    assert.match(complexText, /  - R5\n  \.\.\. \(\+1 more\)/);
+    assert.doesNotMatch(complexText, /  - R6/);
   });
 
-  it("round-trips contract review draft through editor serializer/parser", () => {
+  it("round-trips contract review draft including config block, backwards compat, and validation", () => {
     const base = makeDraft();
     const serialized = serializeContractReviewForEditor(base);
+    assert.match(serialized, /<!-- pi-troop:config:json:start -->/);
+    assert.match(serialized, /<!-- pi-troop:config:json:end -->/);
+
     const modified = serialized
       .replace("export type Id = string;", "export type Id = number;")
-      .replace("Core impl", "Updated core impl");
+      .replace("Core impl", "Updated core impl")
+      .replace('"npm ci --offline"', '"pnpm install --frozen-lockfile"')
+      .replace('".turbo"', '".cache/eslint"');
 
     const parsed = parseContractReviewFromEditor(modified, base);
     assert.equal(parsed.ok, true);
@@ -580,6 +745,95 @@ describe("Status, widget, contract review & editor formatters", () => {
       assert.deepEqual(
         parsed.draft.suggestedFinalVerifyCommands,
         base.suggestedFinalVerifyCommands,
+      );
+      assert.equal(
+        parsed.draft.suggestedWorktreeSetupCommand,
+        "pnpm install --frozen-lockfile",
+      );
+      assert.deepEqual(parsed.draft.suggestedPreserveVerifyCachePaths, [
+        ".cache/eslint",
+      ]);
+    }
+
+    // Clearing optional config fields via null / "" / [] works cleanly
+    const clearedConfigText = serialized.replace(
+      /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+      [
+        "<!-- pi-troop:config:json:start -->",
+        JSON.stringify(
+          {
+            suggestedPerMergeVerifyCommands: [],
+            suggestedFinalVerifyCommands: ["npm run check"],
+            suggestedWorktreeSetupCommand: null,
+            suggestedPreserveVerifyCachePaths: [],
+          },
+          null,
+          2,
+        ),
+        "<!-- pi-troop:config:json:end -->",
+      ].join("\n"),
+    );
+    const parsedCleared = parseContractReviewFromEditor(clearedConfigText, base);
+    assert.equal(parsedCleared.ok, true);
+    if (parsedCleared.ok) {
+      assert.deepEqual(parsedCleared.draft.suggestedPerMergeVerifyCommands, []);
+      assert.deepEqual(parsedCleared.draft.suggestedFinalVerifyCommands, [
+        "npm run check",
+      ]);
+      assert.equal(parsedCleared.draft.suggestedWorktreeSetupCommand, undefined);
+      assert.deepEqual(parsedCleared.draft.suggestedPreserveVerifyCachePaths, []);
+    }
+
+    // Empty string for suggestedWorktreeSetupCommand and null for cache paths clear them
+    const clearedNullsText = serialized.replace(
+      /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+      [
+        "<!-- pi-troop:config:json:start -->",
+        JSON.stringify(
+          {
+            suggestedWorktreeSetupCommand: "   ",
+            suggestedPreserveVerifyCachePaths: null,
+          },
+          null,
+          2,
+        ),
+        "<!-- pi-troop:config:json:end -->",
+      ].join("\n"),
+    );
+    const parsedNulls = parseContractReviewFromEditor(clearedNullsText, base);
+    assert.equal(parsedNulls.ok, true);
+    if (parsedNulls.ok) {
+      assert.equal(parsedNulls.draft.suggestedWorktreeSetupCommand, undefined);
+      assert.equal(parsedNulls.draft.suggestedPreserveVerifyCachePaths, undefined);
+      assert.deepEqual(
+        parsedNulls.draft.suggestedPerMergeVerifyCommands,
+        base.suggestedPerMergeVerifyCommands,
+      );
+    }
+
+    // Backwards compatibility: config block absent keeps baseDraft config values
+    const legacyWithoutConfig = serialized.replace(
+      /\n<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->\n/,
+      "\n",
+    );
+    const parsedLegacy = parseContractReviewFromEditor(legacyWithoutConfig, base);
+    assert.equal(parsedLegacy.ok, true);
+    if (parsedLegacy.ok) {
+      assert.deepEqual(
+        parsedLegacy.draft.suggestedPerMergeVerifyCommands,
+        base.suggestedPerMergeVerifyCommands,
+      );
+      assert.deepEqual(
+        parsedLegacy.draft.suggestedFinalVerifyCommands,
+        base.suggestedFinalVerifyCommands,
+      );
+      assert.equal(
+        parsedLegacy.draft.suggestedWorktreeSetupCommand,
+        base.suggestedWorktreeSetupCommand,
+      );
+      assert.deepEqual(
+        parsedLegacy.draft.suggestedPreserveVerifyCachePaths,
+        base.suggestedPreserveVerifyCachePaths,
       );
     }
 
@@ -591,12 +845,82 @@ describe("Status, widget, contract review & editor formatters", () => {
       assert.deepEqual(rawOnly.draft.tasks, base.tasks);
     }
 
-    // Malformed JSON rejected cleanly
+    // Malformed tasks JSON rejected cleanly
     const badJson = parseContractReviewFromEditor(
       serialized.replace('"t0"', "{bad json"),
       base,
     );
     assert.equal(badJson.ok, false);
+
+    // Malformed config markers, JSON, types, and unknown keys rejected with clear errors
+    const missingCfgEnd = parseContractReviewFromEditor(
+      serialized.replace("<!-- pi-troop:config:json:end -->", ""),
+      base,
+    );
+    assert.equal(missingCfgEnd.ok, false);
+    if (!missingCfgEnd.ok) {
+      assert.match(missingCfgEnd.error, /pi-troop:config:json:start/);
+    }
+
+    const badCfgJson = parseContractReviewFromEditor(
+      serialized.replace(
+        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+        "<!-- pi-troop:config:json:start -->\n{not json\n<!-- pi-troop:config:json:end -->",
+      ),
+      base,
+    );
+    assert.equal(badCfgJson.ok, false);
+    if (!badCfgJson.ok) {
+      assert.match(badCfgJson.error, /Invalid config JSON/);
+    }
+
+    const arrayCfg = parseContractReviewFromEditor(
+      serialized.replace(
+        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+        "<!-- pi-troop:config:json:start -->\n[]\n<!-- pi-troop:config:json:end -->",
+      ),
+      base,
+    );
+    assert.equal(arrayCfg.ok, false);
+    if (!arrayCfg.ok) {
+      assert.match(arrayCfg.error, /must be a JSON object/);
+    }
+
+    const unknownCfgKey = parseContractReviewFromEditor(
+      serialized.replace(
+        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+        '<!-- pi-troop:config:json:start -->\n{"bogusKey": 1}\n<!-- pi-troop:config:json:end -->',
+      ),
+      base,
+    );
+    assert.equal(unknownCfgKey.ok, false);
+    if (!unknownCfgKey.ok) {
+      assert.match(unknownCfgKey.error, /Unknown config field "bogusKey"/);
+    }
+
+    const badCmdElement = parseContractReviewFromEditor(
+      serialized.replace(
+        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+        '<!-- pi-troop:config:json:start -->\n{"suggestedFinalVerifyCommands": [""]}\n<!-- pi-troop:config:json:end -->',
+      ),
+      base,
+    );
+    assert.equal(badCmdElement.ok, false);
+    if (!badCmdElement.ok) {
+      assert.match(badCmdElement.error, /suggestedFinalVerifyCommands\[0\]/);
+    }
+
+    const badSetupType = parseContractReviewFromEditor(
+      serialized.replace(
+        /<!-- pi-troop:config:json:start -->[\s\S]*<!-- pi-troop:config:json:end -->/,
+        '<!-- pi-troop:config:json:start -->\n{"suggestedWorktreeSetupCommand": 123}\n<!-- pi-troop:config:json:end -->',
+      ),
+      base,
+    );
+    assert.equal(badSetupType.ok, false);
+    if (!badSetupType.ok) {
+      assert.match(badSetupType.error, /suggestedWorktreeSetupCommand/);
+    }
   });
 });
 
@@ -805,6 +1129,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
   function makeFakeController(
     initialSnap = makeSnapshot(),
     fakeOpts?: {
+      draft?: ScoutDraft;
       proposals?: ProposalSpliceDiagnostics[];
       staleTasks?: TaskNode[];
       amendmentDraft?: ContractAmendmentDraft;
@@ -812,6 +1137,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     },
   ) {
     let snap = initialSnap;
+    let currentDraft: ScoutDraft | undefined = fakeOpts?.draft;
     const calls: Array<{ method: string; args: unknown[] }> = [];
     const proposals: ProposalSpliceDiagnostics[] = [
       ...(fakeOpts?.proposals ?? []),
@@ -829,11 +1155,15 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     };
 
     const ctrl: TroopControllerLike = {
+      getDraft() {
+        return currentDraft;
+      },
       async rescout(feedback) {
         calls.push({ method: "rescout", args: [feedback] });
-        return makeDraft({
+        currentDraft = makeDraft({
           contractsMarkdown: `# Revised for: ${feedback}`,
         });
+        return currentDraft;
       },
       async approveAndFreeze(draft, overrides) {
         calls.push({ method: "approveAndFreeze", args: [draft, overrides] });
@@ -1068,7 +1398,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     const comps = troopCmd.getArgumentCompletions?.("re") as Array<{ value: string }>;
     assert.deepEqual(
       comps.map((c) => c.value).sort(),
-      ["resume", "retry"],
+      ["resume", "retry", "review"],
+    );
+    const apComps = troopCmd.getArgumentCompletions?.("ap") as Array<{ value: string }>;
+    assert.deepEqual(
+      apComps.map((c) => c.value).sort(),
+      ["apply", "approve"],
     );
     assert.equal(troopCmd.getArgumentCompletions?.("resume --"), null);
 
@@ -2443,5 +2778,191 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       { type: "session_shutdown", reason: "quit" },
       c3.ctx,
     );
+  });
+
+  it("supports /troop review, /troop approve, and actionable --yes freeze failure recovery", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+
+    // 1. --yes freeze failure catches error cleanly with recovery guidance, then /troop review edits config & approves
+    {
+      const { pi, commands } = makeFakePi();
+      const badDraft = makeDraft({
+        suggestedPreserveVerifyCachePaths: ["android/.gradle"],
+      });
+      const { ctrl, calls } = makeFakeController(
+        makeSnapshot({
+          run: makeRun({ status: "contract_review", contractVersion: 0 }),
+          tasks: [],
+          draftTaskCount: badDraft.tasks.length,
+        }),
+        { draft: badDraft },
+      );
+      const origFreeze = ctrl.approveAndFreeze.bind(ctrl);
+      ctrl.approveAndFreeze = async (draft, overrides) => {
+        if (draft.suggestedPreserveVerifyCachePaths?.includes("android/.gradle")) {
+          throw new Error(
+            'preserveVerifyCachePath "android/.gradle" is not ignored by Git (.gitignore)',
+          );
+        }
+        return origFreeze(draft, overrides);
+      };
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => ctrl,
+        openLatestRun: async () => ctrl,
+        startScout: async () => ({ controller: ctrl, draft: badDraft }),
+      })(pi);
+
+      const troopCmd = commands.get("troop")!;
+
+      // Initial /troop run --yes fails during freeze -> actionable recovery error, does NOT call waitUntilSettled
+      const cYes = makeFakeCtx({ hasUI: true });
+      await troopCmd.handler('run --yes "Add Android app"', cYes.ctx);
+      assert.equal(calls.filter((c) => c.method === "waitUntilSettled").length, 0);
+      assert.ok(
+        cYes.notifications.some(
+          (n) =>
+            n.type === "error" &&
+            /Contract freeze failed:.*android\/\.gradle.*Run \/troop review to inspect\/edit the draft, or \/troop abort\./.test(
+              n.message,
+            ),
+        ),
+      );
+      assert.equal(ctrl.getSnapshot().run.status, "contract_review");
+
+      // /troop approve also catches freeze failure cleanly and guides user to /troop review or /troop abort
+      const cApproveFail = makeFakeCtx({ hasUI: true });
+      await troopCmd.handler("approve", cApproveFail.ctx);
+      assert.ok(
+        cApproveFail.notifications.some(
+          (n) =>
+            n.type === "error" &&
+            /Contract freeze failed:.*android\/\.gradle.*\/troop review.*\/troop abort/.test(
+              n.message,
+            ),
+        ),
+      );
+      assert.equal(ctrl.getSnapshot().run.status, "contract_review");
+
+      // /troop review opens contract review gate, lets user edit config block to remove bad cache path, and approves
+      const fixedEditorText = serializeContractReviewForEditor(badDraft).replace(
+        '"android/.gradle"',
+        "",
+      );
+      const fixedEditorClean = fixedEditorText.replace(
+        /"suggestedPreserveVerifyCachePaths": \[\s*\]/,
+        '"suggestedPreserveVerifyCachePaths": []',
+      );
+      const cReview = makeFakeCtx({
+        hasUI: true,
+        selects: ["Edit contracts.md", "Approve & start swarm"],
+        editors: [fixedEditorClean],
+      });
+      await troopCmd.handler("review", cReview.ctx);
+      assert.equal(ctrl.getSnapshot().run.status, "running");
+      // mode: "plan" should NOT block on waitUntilSettled
+      assert.equal(calls.filter((c) => c.method === "waitUntilSettled").length, 0);
+      const freezeCall = calls.find((c) => c.method === "approveAndFreeze");
+      assert.ok(freezeCall);
+      assert.deepEqual(
+        (freezeCall.args[0] as ScoutDraft).suggestedPreserveVerifyCachePaths,
+        [],
+      );
+      assert.ok(
+        cReview.notifications.some((n) => /approved and running/.test(n.message)),
+      );
+    }
+
+    // 2. /troop approve succeeds on a valid contract_review run and starts swarm
+    {
+      const { pi, commands } = makeFakePi();
+      const draft = makeDraft();
+      const { ctrl, calls } = makeFakeController(
+        makeSnapshot({
+          run: makeRun({ status: "contract_review", contractVersion: 0 }),
+          tasks: [],
+          draftTaskCount: draft.tasks.length,
+        }),
+        { draft },
+      );
+
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => ctrl,
+        openLatestRun: async () => ctrl,
+      })(pi);
+
+      const cApprove = makeFakeCtx({ hasUI: false });
+      await commands.get("troop")!.handler("approve", cApprove.ctx);
+      assert.equal(calls.filter((c) => c.method === "approveAndFreeze").length, 1);
+      assert.equal(ctrl.getSnapshot().run.status, "running");
+      assert.ok(
+        cApprove.notifications.some(
+          (n) => n.type === "info" && /approved and running/.test(n.message),
+        ),
+      );
+    }
+
+    // 3. /troop review and /troop approve error cleanly when run is not in contract_review or missing persisted draft
+    {
+      const { pi: piRunning, commands: cmdsRunning } = makeFakePi();
+      const { ctrl: runningCtrl } = makeFakeController(
+        makeSnapshot({ run: makeRun({ status: "running" }) }),
+        { draft: makeDraft() },
+      );
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => runningCtrl,
+      })(piRunning);
+
+      const cRunning = makeFakeCtx();
+      await cmdsRunning.get("troop")!.handler("review", cRunning.ctx);
+      await cmdsRunning.get("troop")!.handler("approve", cRunning.ctx);
+      assert.ok(
+        cRunning.notifications.some(
+          (n) => n.type === "error" && /Cannot review contracts.*running/.test(n.message),
+        ),
+      );
+      assert.ok(
+        cRunning.notifications.some(
+          (n) => n.type === "error" && /Cannot approve contracts.*running/.test(n.message),
+        ),
+      );
+
+      const { pi: piNoDraft, commands: cmdsNoDraft } = makeFakePi();
+      const { ctrl: noDraftCtrl } = makeFakeController(
+        makeSnapshot({ run: makeRun({ status: "contract_review", contractVersion: 0 }) }),
+      );
+      createPiTroopExtension({
+        resolveRepoRoot: () => "/tmp/fake-repo",
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => new FakeRunnerAdapter(),
+        openActive: async () => noDraftCtrl,
+      })(piNoDraft);
+
+      const cNoDraft = makeFakeCtx();
+      await cmdsNoDraft.get("troop")!.handler("review", cNoDraft.ctx);
+      await cmdsNoDraft.get("troop")!.handler("approve", cNoDraft.ctx);
+      assert.ok(
+        cNoDraft.notifications.some(
+          (n) => n.type === "error" && /no persisted draft found/i.test(n.message),
+        ),
+      );
+      assert.equal(
+        cNoDraft.notifications.filter((n) => n.type === "error").length,
+        2,
+      );
+    }
   });
 });

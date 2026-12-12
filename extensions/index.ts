@@ -83,6 +83,7 @@ import type {
 } from "../src/worktree.ts";
 
 export interface TroopControllerLike {
+  getDraft?(): ScoutDraft | undefined;
   rescout(feedback: string): Promise<ScoutDraft>;
   approveAndFreeze(
     draft: ScoutDraft,
@@ -590,7 +591,16 @@ export function createPiTroopExtension(
       ctx.ui.notify(formatContractReviewSummary(draft), "info");
 
       if (opts.mode === "run" && opts.yes) {
-        await ctrl.approveAndFreeze(draft);
+        try {
+          await ctrl.approveAndFreeze(draft);
+        } catch (err) {
+          refreshWidget(ctx, ctrl.getSnapshot());
+          ctx.ui.notify(
+            `Contract freeze failed: ${formatError(err)}. Run /troop review to inspect/edit the draft, or /troop abort.`,
+            "error",
+          );
+          return;
+        }
         refreshWidget(ctx, ctrl.getSnapshot());
         await ctrl.waitUntilSettled();
         const finalSnap = ctrl.getSnapshot();
@@ -605,7 +615,7 @@ export function createPiTroopExtension(
 
       if (!ctx.hasUI) {
         ctx.ui.notify(
-          "Run is in contract_review (non-interactive session). Use /troop run --yes <goal> to auto-approve in headless mode, or run interactively.",
+          "Run is in contract_review (non-interactive session). Run /troop approve to freeze and start, /troop abort to cancel, or /troop review interactively.",
           "info",
         );
         return;
@@ -671,7 +681,7 @@ export function createPiTroopExtension(
 
         if (choice === "Edit contracts.md") {
           const edited = await ctx.ui.editor(
-            "Edit contracts.md & tasks",
+            "Edit contracts.md, tasks & config",
             serializeContractReviewForEditor(draft),
           );
           if (edited !== undefined) {
@@ -1876,6 +1886,68 @@ export function createPiTroopExtension(
           if (!ctrl) return;
 
           switch (cmd.kind) {
+            case "review": {
+              const snap = ctrl.getSnapshot();
+              if (snap.run.status !== "contract_review") {
+                ctx.ui.notify(
+                  `Cannot review contracts: run ${snap.run.id} is "${snap.run.status}" (expected "contract_review").`,
+                  "error",
+                );
+                break;
+              }
+              const draft = ctrl.getDraft?.();
+              if (!draft) {
+                ctx.ui.notify(
+                  `Cannot review contracts: no persisted draft found for run ${snap.run.id}. Run /troop abort to discard this run.`,
+                  "error",
+                );
+                break;
+              }
+              await runContractReviewGate(ctx, ctrl, draft, {
+                mode: "plan",
+                yes: false,
+                autoApply: snap.run.config.autoApply,
+              });
+              break;
+            }
+
+            case "approve": {
+              const snap = ctrl.getSnapshot();
+              if (snap.run.status !== "contract_review") {
+                ctx.ui.notify(
+                  `Cannot approve contracts: run ${snap.run.id} is "${snap.run.status}" (expected "contract_review").`,
+                  "error",
+                );
+                break;
+              }
+              const draft = ctrl.getDraft?.();
+              if (!draft) {
+                ctx.ui.notify(
+                  `Cannot approve contracts: no persisted draft found for run ${snap.run.id}. Run /troop abort to discard this run.`,
+                  "error",
+                );
+                break;
+              }
+              try {
+                await ctrl.approveAndFreeze(draft);
+              } catch (err) {
+                refreshWidget(ctx, ctrl.getSnapshot());
+                ctx.ui.notify(
+                  `Contract freeze failed: ${formatError(err)}. Run /troop review to inspect/edit the draft, or /troop abort.`,
+                  "error",
+                );
+                break;
+              }
+              const nextSnap = ctrl.getSnapshot();
+              syncObservedSnapshot(nextSnap);
+              refreshWidget(ctx, nextSnap);
+              ctx.ui.notify(
+                `Swarm ${nextSnap.run.id} approved and running. Use /troop status or /troop pause to monitor.`,
+                "info",
+              );
+              break;
+            }
+
             case "status": {
               const snap = ctrl.getSnapshot();
               refreshWidget(ctx, snap);

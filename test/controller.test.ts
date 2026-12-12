@@ -1580,4 +1580,320 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     const done = await controller.waitUntilSettled();
     assert.equal(done.status, "completed");
   });
+
+  it("11. skips unignored Scout-suggested preserveVerifyCachePaths with warning while keeping valid ignored paths", async () => {
+    // Part A: mix of valid (.gitignore-matched) and invalid (unignored) Scout suggestions.
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      writeRelFile(repoRoot, ".gitignore", ".turbo/\n");
+      git(repoRoot, ["add", ".gitignore"]);
+      git(repoRoot, ["commit", "-m", "ignore .turbo"]);
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "test" },
+        contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Write A",
+            description: "Write src/a.ts",
+            dependsOn: [],
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["src/a.ts exists"],
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        suggestedPreserveVerifyCachePaths: [".turbo", "android/.gradle"],
+        assumptions: [],
+        risks: [],
+      };
+
+      const alerts: Array<{ message: string; level: string }> = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: draft });
+            return;
+          }
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete();
+        },
+      });
+
+      const { controller, draft: scouted } = await TroopController.startScout(
+        "Filter scout cache paths",
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          onAlert: (message, level) => {
+            alerts.push({ message, level });
+          },
+        },
+      );
+      controllersToClose.push(controller);
+
+      const frozen = await controller.approveAndFreeze(scouted);
+      assert.deepEqual(frozen.config.preserveVerifyCachePaths, [".turbo"]);
+      assert.deepEqual(
+        controller.store.getRun()?.config.preserveVerifyCachePaths,
+        [".turbo"],
+      );
+
+      const warnings = alerts.filter((a) => a.level === "warning");
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0].message, /android\/\.gradle/);
+      assert.match(warnings[0].message, /\.gitignore/);
+      assert.match(warnings[0].message, /\.turbo/);
+
+      const skipEvents = controller.store
+        .readEvents()
+        .filter(
+          (e) =>
+            e.type === "recovery_action" &&
+            e.action === "skipped_suggested_verify_cache_paths",
+        );
+      assert.equal(skipEvents.length, 1);
+      assert.equal(skipEvents[0].type, "recovery_action");
+      if (skipEvents[0].type === "recovery_action") {
+        assert.match(skipEvents[0].details ?? "", /android\/\.gradle/);
+      }
+
+      const done = await controller.waitUntilSettled();
+      assert.equal(done.status, "completed");
+    }
+
+    // Part B: all Scout-suggested paths are unignored -> preserveVerifyCachePaths omitted (undefined).
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+      const draft: ScoutDraft = {
+        swarmRecommendation: { recommended: true, rationale: "test" },
+        contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+        tasks: [
+          {
+            id: "t1",
+            title: "Write A",
+            description: "Write src/a.ts",
+            dependsOn: [],
+            ownedPaths: ["src/a.ts"],
+            acceptanceCriteria: ["src/a.ts exists"],
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        suggestedPreserveVerifyCachePaths: ["android/.gradle"],
+        assumptions: [],
+        risks: [],
+      };
+
+      const alerts: Array<{ message: string; level: string }> = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: draft });
+            return;
+          }
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete();
+        },
+      });
+
+      const { controller, draft: scouted } = await TroopController.startScout(
+        "Drop all unignored scout cache paths",
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          onAlert: (message, level) => {
+            alerts.push({ message, level });
+          },
+        },
+      );
+      controllersToClose.push(controller);
+
+      const frozen = await controller.approveAndFreeze(scouted);
+      assert.equal(frozen.config.preserveVerifyCachePaths, undefined);
+      assert.equal("preserveVerifyCachePaths" in frozen.config, false);
+      assert.equal(
+        controller.store.getRun()?.config.preserveVerifyCachePaths,
+        undefined,
+      );
+
+      const warnings = alerts.filter((a) => a.level === "warning");
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0].message, /android\/\.gradle/);
+      assert.match(warnings[0].message, /\.gitignore/);
+
+      const done = await controller.waitUntilSettled();
+      assert.equal(done.status, "completed");
+    }
+  });
+
+  it("12. throws on explicitly configured unignored preserveVerifyCachePaths (run.config and overrides)", async () => {
+    const makeDraft = (): ScoutDraft => ({
+      swarmRecommendation: { recommended: true, rationale: "test" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    });
+
+    // Subcase A: configured via run.config
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: makeDraft() });
+          }
+        },
+      });
+
+      const { controller, draft: scouted } = await TroopController.startScout(
+        "Explicit run.config cache path",
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          config: { preserveVerifyCachePaths: ["android/.gradle"] },
+        },
+      );
+      controllersToClose.push(controller);
+
+      await assert.rejects(
+        () => controller.approveAndFreeze(scouted),
+        /android\/\.gradle.*not ignored by Git.*\.gitignore/i,
+      );
+      assert.equal(controller.getSnapshot().run.status, "contract_review");
+    }
+
+    // Subcase B: configured via approveAndFreeze overrides
+    {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: makeDraft() });
+          }
+        },
+      });
+
+      const { controller, draft: scouted } = await TroopController.startScout(
+        "Explicit override cache path",
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+        },
+      );
+      controllersToClose.push(controller);
+
+      await assert.rejects(
+        () =>
+          controller.approveAndFreeze(scouted, {
+            preserveVerifyCachePaths: ["android/.gradle"],
+          }),
+        /android\/\.gradle.*not ignored by Git.*\.gitignore/i,
+      );
+      assert.equal(controller.getSnapshot().run.status, "contract_review");
+    }
+  });
+
+  it("13. populates getSnapshot().draftTaskCount in contract_review and omits it after freeze", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "2 tasks" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts and src/b.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+        {
+          id: "t2",
+          title: "Write B",
+          description: "Write src/b.ts",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/b.ts"],
+          acceptanceCriteria: ["src/b.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        const binding = readWorkerBinding(req.cwd);
+        const rel = binding.taskId === "t1" ? "src/a.ts" : "src/b.ts";
+        writeRelFile(req.cwd, rel, `export const ${binding.taskId} = 1;\n`);
+        handle.complete();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Draft task count snapshot test",
+      { repoRoot, runner, worktreeManager: wm },
+    );
+    controllersToClose.push(controller);
+
+    const reviewSnap = controller.getSnapshot();
+    assert.equal(reviewSnap.run.status, "contract_review");
+    assert.equal(reviewSnap.tasks.length, 0);
+    assert.equal(reviewSnap.draftTaskCount, 2);
+
+    // Reopening in contract_review also populates draftTaskCount from persisted draft.
+    const reopened = await TroopController.openRun(controller.runId, {
+      repoRoot,
+      runner,
+      worktreeManager: wm,
+    });
+    controllersToClose.push(reopened);
+    assert.equal(reopened.getSnapshot().draftTaskCount, 2);
+    await reopened.shutdown();
+
+    await controller.approveAndFreeze(scouted);
+    const frozenSnap = controller.getSnapshot();
+    assert.equal(frozenSnap.tasks.length, 2);
+    assert.equal(frozenSnap.draftTaskCount, undefined);
+    assert.equal("draftTaskCount" in frozenSnap, false);
+
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+    assert.equal(controller.getSnapshot().draftTaskCount, undefined);
+  });
 });
