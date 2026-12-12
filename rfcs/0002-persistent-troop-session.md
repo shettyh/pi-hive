@@ -9,12 +9,12 @@ Table of Contents:
 - [Goals](#goals)
 - [Non-Goals](#non-goals)
 - [Design](#design)
-  - [User Experience & Modal Session Lifecycle](#user-experience--modal-session-lifecycle)
-  - [Pi Extension Hook Architecture (`input` Interception & Escape Hatches)](#pi-extension-hook-architecture-input-interception--escape-hatches)
-  - [Follow-Up & Paused-State Recovery Triage](#follow-up--paused-state-recovery-triage)
-  - [State Machine & Wave Data Model](#state-machine--wave-data-model)
-  - [Git Branch, Auto-Apply, Wave Rollback & Dirty-Tree Sync](#git-branch-auto-apply-wave-rollback--dirty-tree-sync)
-  - [Messages Received While a Wave Is Running](#messages-received-while-a-wave-is-running)
+  - [User Experience & Always-Alive Orchestrator Lifecycle](#user-experience--always-alive-orchestrator-lifecycle)
+  - [Pi-Native Extension Hook & Tool Architecture](#pi-native-extension-hook--tool-architecture)
+  - [Durable Scrollback Milestones & Reactive Wakeup](#durable-scrollback-milestones--reactive-wakeup)
+  - [Live Steering, Paused-State Recovery & Follow-Ups](#live-steering-paused-state-recovery--follow-ups)
+  - [State Machine, Landing Metadata & Multi-Wave Model](#state-machine-landing-metadata--multi-wave-model)
+  - [Git Branch, Smart Auto-Apply & Safe Rollback (`/troop undo`)](#git-branch-smart-auto-apply--safe-rollback-troop-undo)
   - [Context Carry-Over Across Waves](#context-carry-over-across-waves)
   - [Configuration & Command Surface (Alignment with RFC-0003)](#configuration--command-surface-alignment-with-rfc-0003)
 - [Impact Analysis](#impact-analysis)
@@ -28,7 +28,7 @@ Table of Contents:
 
 <!-- TOC end -->
 
-Status: Draft
+Status: Accepted (Core Pi-Native Live Orchestrator Implemented; Multi-Wave Storage Incremental)
 
 Authors:
 
@@ -36,329 +36,276 @@ Authors:
 
 ## Summary
 
-Today, every `/troop "<goal>"` invocation is a one-shot run: once all tasks integrate and apply, the run transitions to `completed` and exits. Any follow-up modification either drops back to single-agent Pi (without the swarm's contracts or blackboard discoveries) or requires launching a brand-new `/troop` run that scouts the repository cold.
+Originally, every `/troop "<goal>"` invocation was a one-shot, disconnected background job: users had to memorize low-level `/troop <verb>` slash commands to check status, steer workers, or recover from pauses, and once the run finished, Pi's main agent had no live awareness of what changed or how to launch contextual follow-ups.
 
-This RFC — designed as a companion to [RFC-0003: UX Simplification & Bounded Autonomy](./0003-ux-simplification-and-autonomy.md) — introduces **Persistent Troop Sessions**: a modal interactive workflow where a swarm stays attached to the Pi session in an `awaiting_followup` state after completing a wave. Plain interactive messages are intercepted via Pi's `input` extension hook and routed deterministically by run state + lightweight triage:
+This RFC — designed as a companion to [RFC-0003: UX Simplification & Bounded Autonomy](./0003-ux-simplification-and-autonomy.md) — replaces both one-shot isolation and the earlier modal `pi.on("input")` interception draft with a **Pi-Native Event-Driven Always-Alive Orchestrator**:
 
-- In `awaiting_followup`, plain text is classified into the cheapest appropriate execution path (`answer`, `direct_edit`, or `followup_wave`) with full continuity of `contracts.md`, blackboard discoveries, and Git state.
-- In `paused` (one of RFC-0003's 4 human checkpoints), plain text routes through lightweight **recovery triage** (`"retry t2 with timeout 60s"`, `"increase budget to $15"`, `"skip docs and continue"`, `"change contract to return null"`), actively **shrinking** the command surface by retiring manual DAG/recovery slash commands from daily interactive use.
-
-Users leave a persistent session cleanly via `/troop stop` (alias `/troop exit`), can roll back the last auto-applied wave safely with `/troop undo`, and can send a one-off prompt to normal Pi via `/pi <message>`.
+1. **No modal trapping:** Instead of hijacking plain text via `pi.on("input")` (which required `/pi <msg>` escape hatches, `/troop stop` to leave a mode, and a cold scout triage call on every turn), **Pi's own main agent stays alive as the live orchestrator** during and after a Troop run.
+2. **Dynamic zero-idle context injection:** `pi.on("before_agent_start")` injects a compact `[PI-TROOP LIVE ORCHESTRATOR CONTEXT]` snapshot (goal, status, tasks, pause reason, budget, landing status) plus a workspace-edit guardrail only while a run is active or warm in the session — returning `undefined` (zero overhead) when idle.
+3. **Three focused parent-session orchestrator tools:** `troop_inspect`, `troop_steer`, and `troop_control` (registered only on Pi's main agent, never inside `PI_SUBAGENT_CHILD === "1"` workers) let users type naturally in Pi chat to inspect tasks, steer running workers in plain English, resolve pause checkpoints (*"raise budget to $15 and continue"*, *"skip docs"*), undo applied changes, or launch follow-up waves.
+4. **Durable scrollback milestones & reactive completion summaries:** Mid-run progress renders directly into Pi's chat scrollback via `pi.appendEntry("pi-troop-milestone", ...)` + `pi.registerEntryRenderer(...)` (durable, zero LLM token bloat), and interactive completion (after guaranteed controller-level auto-apply) or pause checkpoints reactively wake Pi's main agent via `pi.sendMessage({ customType: "pi-troop-wakeup", ... }, { triggerTurn: true, deliverAs: "followUp" })` to deliver a crisp human-readable summary. Headless (`!ctx.hasUI`) runs never trigger LLM turns.
+5. **Guaranteed controller-level auto-apply, smart landing, and safe `/troop undo`:** Auto-apply runs from the controller's completion listener across all execution paths (`/troop "<goal>"`, `--plan` / `plan`, and paused-then-resumed runs), landing via `ff` → clean `merge --no-edit` → non-destructive `troop/result-<runId>` review branch, with `targetBranch`, `preApplyHeadSha`, and `appliedHeadSha` persisted in SQLite for deterministic safe `/troop undo`.
 
 ## Motivation
 
-Real feature development is rarely single-shot. A typical session looks like:
+Real feature development is conversational and iterative, not fire-and-forget. A typical session looks like:
 
-1. `/troop --session "Migrate storage layer to async API"` → completes and lands 6 tasks cleanly.
-2. User inspects the result and wants to iterate:
-   - *"Why did you keep `syncFallback` in `adapter.ts`?"*
-   - *"Add exponential backoff retries to the async write path."*
-   - *"Update the CLI commands and integration tests to surface retry errors."*
-3. If a wave hits one of RFC-0003's 4 human checkpoints (e.g., budget ceiling or an escalated failure), the user wants to respond in plain English (*"raise budget to $15 and continue"* or *"retry storage-tests with a 60s timeout"*) rather than memorizing DAG surgery flags.
+1. `/troop "Migrate storage layer to async API"` → scouts the repo and dispatches parallel workers.
+2. While workers are running, the user sees compact milestone cards in scrollback and types naturally in Pi:
+   - *"How is task 2 doing?"*
+   - *"Tell the adapter worker to keep the `syncFallback` export for now."*
+3. If the run hits a human checkpoint (e.g. `budget_exceeded` or an escalated failure), Pi wakes up and summarizes the exact cause and options. The user replies in plain English (*"raise budget to $15 and continue"* or *"retry storage-tests with a 60s timeout"*) without memorizing DAG surgery flags.
+4. When the run completes, changes auto-land cleanly and Pi wakes up with a concise summary of what changed, what was verified, and how it landed (with `/troop undo` guidance).
+5. The user inspects the result and iterates seamlessly:
+   - Quick Q&A or a 1-file tweak? Pi's main agent handles it natively with zero swarm overhead.
+   - Multi-file cross-cutting follow-up? Pi invokes `troop_steer(action: "followup")` carrying forward warm run context (`contracts.md` and blackboard discoveries).
 
-With one-shot runs, each follow-up or intervention hits friction:
+Without a Pi-native live orchestrator, users hit three failure modes:
 
-- **Lost shared memory:** Starting a new `/troop "<follow-up>"` discards `contracts.md`, all committed blackboard entries (hidden invariants, test quirks, interface conventions discovered by Wave 1 workers), and task ownership history, forcing the scout to re-discover the codebase from scratch.
-- **Command ceremony & surface bloat:** Without conversational routing, users must repeat `/troop "..."` on every iterative turn and memorize legacy mid-run/recovery subcommands (`/troop retry`, `/troop skip`, `/troop amend`, `/troop diagnose`, `/troop add-task`, `/troop steer`).
-- **All-or-nothing overhead:** Without turn triage, sending a quick question or 1-file tweak to a swarm either forces the user to switch mental modes back to plain Pi or pays full multi-worktree scouting overhead unnecessarily.
+- **Command ceremony & surface bloat:** Memorizing legacy mid-run/recovery subcommands (`/troop inspect`, `/troop logs`, `/troop retry`, `/troop skip`, `/troop amend`, `/troop diagnose`, `/troop proposals`, `/troop steer`) turns delegation into state-machine babysitting.
+- **Modal trapping (earlier RFC-0002 draft):** Hijacking plain text with `pi.on("input")` forced users to learn `/pi <msg>` escape hatches, remember to exit modal mode, and wait for a cold scout triage call even for a trivial question that Pi's main agent already knew how to answer.
+- **Silent endings & lost continuity:** Without durable scrollback milestones, controller-level auto-apply across all paths, and reactive completion summaries, runs finished quietly in the background (or silently dropped `autoApply` after `--plan` / pause-resume) while Pi's main agent remained blind to what the swarm just built.
 
 ## Goals
 
-- Keep a `SwarmRun` alive across multiple iterative **waves** in an `awaiting_followup` state until the user runs `/troop stop` (or `/troop exit`).
-- **Shrink, rather than bloat, pi-troop's user-facing surface** in alignment with RFC-0003: add no redundant subcommands or Tier-1 config knobs, and use plain-text input while `paused` or `contract_review` to retire manual recovery/DAG commands from interactive workflows.
-- Intercept plain interactive user messages in Pi via `pi.on("input", ...)` without relying on unsupported Pi SDK fields (`InputEvent.streamingBehavior`), without squatting on Pi host keybindings, and without breaking slash commands or pasted Markdown.
-- Avoid "swarm tax" on small follow-ups by classifying each follow-up into one of three paths: `answer` (read-only Q&A), `direct_edit` (single-worker fast path), or `followup_wave` (parallel DAG wave).
-- Preserve `contracts.md`, committed blackboard discoveries, and task/wave history across waves so later waves start warm rather than cold.
-- Keep Git state safe across waves when `autoApply` is enabled, including per-wave `preApplyHeadSha` / `appliedHeadSha` tracking for safe `/troop undo` rollback without ever clobbering uncommitted work.
-- Maintain zero idle LLM cost while `awaiting_followup` (the orchestrator remains a deterministic TypeScript controller backed by SQLite, not a continuously polling LLM process).
-- Keep persistent sessions opt-in during initial rollout (`--session` flag or Tier-2 JSON `sessionMode: "persistent"`) and always default headless (`!ctx.hasUI`) runs to `"oneshot"`.
+- Keep **Pi's own main agent always alive** as the conversational orchestrator during and after a Troop run — with **zero modal `input` trapping**, no `/pi <msg>` escape hatch, and zero overhead when idle (`before_agent_start` returns `undefined`).
+- **Shrink, rather than bloat, pi-troop's user-facing surface** in alignment with RFC-0003: expose 3 clean parent-session orchestrator tools (`troop_inspect`, `troop_steer`, `troop_control`) while keeping daily slash commands minimal (`/troop "<goal>"`, bare `/troop`, `/troop stop`, `/troop undo`, `/troop configure`, `status`, `diff`, `help`) and zero-LLM kill/rollback paths deterministic.
+- Deliver **durable mid-run scrollback milestones** (`pi-troop-milestone`) with zero LLM token bloat and **reactive completion/pause summaries** (`pi-troop-wakeup` with `triggerTurn: true`) in interactive mode — while strictly suppressing LLM wakeups in headless (`!ctx.hasUI`) runs.
+- Make **plain-English steering reliable in every runner mode**: live RPC steering in `rpc_detached` (auto-preferred when `pi-subagents` advertises `suppressNotify`) and graceful cancel-with-note + retry fallback in `delegation`, persisting steering notes and retry hints directly into worker prompts.
+- Guarantee **controller-level auto-apply** across all paths (`/troop "<goal>"`, `--plan` / `plan`, and paused-then-resumed runs), backed by 3-tier smart landing (`ff` → clean `merge --no-edit` → `troop/result-<runId>` review branch) and deterministic safe `/troop undo` using persisted `targetBranch`, `preApplyHeadSha`, and `appliedHeadSha`.
+- Preserve warm context (`contracts.md`, committed blackboard highlights, task summaries) for post-run conversation and follow-up waves while maintaining zero idle LLM cost (event-driven wakeups only; never a background polling loop).
+- Enforce strict subagent isolation: never register parent orchestrator tools or hooks when `PI_SUBAGENT_CHILD === "1"`.
 
 ## Non-Goals
 
-- Keeping worker subagent LLM processes or Git worktrees running while idle between waves (idle sessions must consume zero tokens and minimal disk).
-- Running multiple concurrent Troop Sessions in the same repository/Pi session.
-- Replacing Pi's main agent with a persistent chat-room LLM orchestrator that holds the full conversation transcript of every worker.
-- Silently auto-committing, auto-stashing, or overwriting uncommitted user edits in `ctx.cwd`.
-- Adding live streaming/ticking progress output or durable scrollback narration changes (explicitly deferred to a separate UX pass, matching RFC-0003).
+- **Continuous background LLM polling:** The orchestrator engine remains a deterministic TypeScript controller backed by SQLite. Pi's main agent consumes zero tokens while a run is executing unless the user sends a message or an interactive milestone wakeup (`completed`, `failed`, or `paused`) fires.
+- **Raw token-by-token worker stdout streaming into main chat:** Durable scrollback entries capture high-signal structured milestones (plan started, task integrated, failure/escalation/pause, final verify, landing result), not noisy raw worker transcripts that bloat Pi's UI or context window.
+- **Keeping worker subagent LLM processes or Git worktrees alive while idle:** Worktrees are cleaned up after landing, keeping disk and token usage at zero between waves.
+- **Running multiple concurrent Troop runs in the same repository/Pi session.**
+- **Silently auto-committing, auto-stashing, or overwriting uncommitted user edits in `ctx.cwd`**, or running automatic `git push`.
 
 ## Design
 
-### User Experience & Modal Session Lifecycle
+### User Experience & Always-Alive Orchestrator Lifecycle
 
 ```text
-  [Normal Pi]
+  [Normal Pi]   (before_agent_start -> undefined; zero overhead)
        │
-       │  /troop --session "Migrate storage layer to async API"
+       │  /troop "Migrate storage layer to async API"  (or --plan / --no-apply)
        ▼
-  ┌──────────────────────────────────────────────────────────────────────┐
-  │ Troop Session Active  (status bar: "TROOP • wave 1 running (2/4)")   │
-  │                                                                      │
-  │   scouting ──► running ──► verifying_final ──► auto-apply wave 1     │
-  │                  │                                    │              │
-  │                  ▼ (RFC-0003 4 checkpoints only)      ▼              │
-  │               paused ◄── plain-text recovery triage   │              │
-  │                                                       ▼              │
-  │   ┌───────────────────────────────────────────────────────────────┐  │
-  │   │ awaiting_followup  ("TROOP • ready (wave 1) — /troop stop")   │  │
-  │   │                                                               │  │
-  │   │  • Plain text        ──► Follow-up triage:                    │  │
-  │   │      ├─ answer        ──► Read-only reply (no worktrees)      │  │
-  │   │      ├─ direct_edit   ──► 1-worker fast path + apply          │  │
-  │   │      └─ followup_wave ──► Wave N+1 parallel DAG + apply       │  │
-  │   │                                                               │  │
-  │   │  • /pi <message>     ──► Single-turn escape to Normal Pi      │  │
-  │   │  • /troop            ──► Contextual TUI hub (Diff/Undo/Stop)  │  │
-  │   │  • /troop undo       ──► Safe rollback of last applied wave   │  │
-  │   │  • /command          ──► Passed through to Pi normally        │  │
-  │   │  • /troop stop|exit  ──► Complete & return to Normal Pi       │  │
-  │   └───────────────────────────────────────────────────────────────┘  │
-  └──────────────────────────────────────────────────────────────────────┘
-       │
-       │  /troop stop  (alias: /troop exit)
-       ▼
-  [Normal Pi]   (status bar & widget cleared)
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │ Troop Run Active  (status badge + widget + durable scrollback milestones) │
+  │                                                                           │
+  │  Deterministic TS Controller (SQLite + isolated Git worktrees)            │
+  │    scouting ──► running ──► verifying_final ──► controller auto-apply     │
+  │      │            │                                     │                 │
+  │      │            ▼ (RFC-0003 checkpoints)              ▼                 │
+  │      │         paused ──► pi-troop-wakeup (UI)    apply("auto"):          │
+  │      │                                             ff -> merge -> branch  │
+  │      ▼                                                  │                 │
+  │  pi.appendEntry("pi-troop-milestone")                   ▼                 │
+  │   (zero LLM tokens; durable scrollback)          pi-troop-wakeup (UI)     │
+  │                                                   (triggerTurn: true)     │
+  │  ═══════════════════════════════════════════════════════════════════════  │
+  │  Pi's Main Agent Stays Alive Throughout (NO modal input interception!)    │
+  │    • before_agent_start injects compact live snapshot + edit guardrail    │
+  │    • User types naturally at ANY time:                                    │
+  │        - "How's t2 doing?"            -> troop_inspect                    │
+  │        - "Tell auth to keep fallback" -> troop_steer (live or retry note) │
+  │        - "Raise budget to $15 & go"   -> troop_control (resume)           │
+  │        - "Skip docs" / "Undo that"    -> troop_control (skip_task / undo) │
+  │        - "Add backoff retries too"    -> direct Pi edit OR                │
+  │                                          troop_steer(action: "followup")  │
+  │    • Zero-LLM direct commands always work immediately:                    │
+  │        /troop (TUI hub) | /troop stop [--force] | /troop undo | /troop .. │
+  └───────────────────────────────────────────────────────────────────────────┘
 ```
 
-Key UX affordances aligned with RFC-0003:
+Key UX properties:
 
-1. **Unmistakable status pill:** While a Troop Session is active, `ctx.ui.setStatus("pi-troop", ...)` displays a persistent footer badge:
-   - `TROOP • wave 1 running (2/4 tasks)`
-   - `TROOP • ready (wave 1 applied) — type a follow-up or /troop stop`
-   - `TROOP • paused (<checkpoint>) — reply in plain text or run /troop`
-2. **Compact idle widget:** While `awaiting_followup`, the widget shrinks to 1–2 lines summarizing waves completed, cumulative spend, and exit hint (`Type a follow-up, /pi <msg> for Pi, /troop for menu, or /troop stop to exit.`).
-3. **Bare `/troop` contextual TUI hub:** Typing bare `/troop` while a session is active opens RFC-0003's contextual TUI hub (`ctx.ui.select` / `ctx.ui.custom`):
-   - In `awaiting_followup`: `[Diff | Undo last wave | Stop session]`
-   - In `running` / `scouting` / `verifying_final`: `[Inspect task | Diff | Pause | Clear queued follow-ups (if any) | Stop]`
-   - In `paused`: 1-line cause + checkpoint-specific actions (`[Resume / +Budget | Retry / Skip | Diff | Stop]`)
-4. **Slash commands always pass through:** Any input starting with `/` (e.g. `/troop diff`, `/troop undo`, `/troop stop`, `/model`, `/reload`) is never captured as a follow-up prompt.
-5. **Collision-free single-turn escape hatch (`/pi <message>`):** Typing `/pi <message>` bypasses Troop interception for that single turn and forwards `<message>` to normal Pi without closing the Troop Session. Unlike a `> ` prefix, `/pi ` never collides with pasted Markdown blockquotes.
+1. **Zero modal lock-in:** Users never enter a "captured input mode" and never need `/pi <message>` to talk to Pi. Every plain message goes straight to Pi's main agent, which automatically has live Troop context when a run is active or warm.
+2. **Workspace-edit safety guardrail while running:** While a run is `scouting`, `running`, or `verifying_final`, `before_agent_start` instructs Pi's main agent not to directly edit/write repository files in `ctx.cwd` (which would dirty the tree and conflict with worktree auto-apply), routing mid-flight changes through `troop_steer` instead. Once the run completes and lands, Pi can handle small tweaks directly or invoke `troop_steer(action: "followup")` for multi-file parallel work.
+3. **Instant zero-LLM safety controls:** `/troop stop` (with `--force` and aliases `exit`/`abort`), `/troop undo`, and the bare `/troop` contextual TUI hub execute deterministically in TypeScript without waiting for any LLM turn.
+4. **Clean interactive wakeups & headless determinism:** In interactive Pi (`ctx.hasUI`), Pi automatically wakes up once when a run settles (`completed` after auto-apply, `failed`) or hits a human checkpoint (`paused`) and writes a crisp summary right in chat. In headless/CI runs (`!ctx.hasUI`), no LLM turn is ever triggered.
 
-### Pi Extension Hook Architecture (`input` Interception & Escape Hatches)
+### Pi-Native Extension Hook & Tool Architecture
 
-Pi's `@earendil-works/pi-coding-agent` extension API provides `pi.on("input", handler)` with `InputEvent` and `InputEventResult`:
+Instead of intercepting raw keystrokes via `pi.on("input")`, `pi-troop` composes four native `@earendil-works/pi-coding-agent` extension primitives:
+
+1. **Dynamic system-prompt injection (`pi.on("before_agent_start")`):**
+   - When a Troop run is active (`scouting`, `contract_review`, `running`, `verifying_final`, `paused`) or recently completed/warm in the current Pi session, ephemerally appends a concise `[PI-TROOP LIVE ORCHESTRATOR CONTEXT]` block onto `event.systemPrompt` (never persisted to the session transcript) containing:
+     - Run ID, goal, status, `pauseReason` (if paused)
+     - Compact task list (ID, title, status, 1-line summary or failure reason)
+     - Budget spent vs. cap
+     - Landing status (`targetBranch`, `appliedHeadSha`, or fallback review branch)
+     - Behavioral guidance: answer status questions, steer via `troop_steer`, control/recover via `troop_control`, enforce the active-run workspace-edit guardrail, and synthesize clear human summaries on `pi-troop-wakeup` messages.
+   - When no Troop run is active or warm, returns `undefined` so normal Pi sessions incur **zero prompt overhead**.
+
+2. **Three deep parent-session orchestrator tools (`pi.registerTool`):**
+   - Strictly skipped when `process.env.PI_SUBAGENT_CHILD === "1"` so spawned worker/scout/verifier subagents never receive parent orchestrator tools or hooks.
+
+   | Tool | Schema / Actions | Responsibility |
+   | --- | --- | --- |
+   | `troop_inspect` | `{ action: "status" \| "task" \| "diff" \| "logs" \| "contracts", taskId?: string, limit?: number }` | Read-only live view into the active or latest run: run summary, single-task detail/attempts, integration or task diff, recent `events.jsonl` entries, or frozen `contracts.md`. |
+   | `troop_steer` | `{ action: "steer_task" \| "retry_task" \| "followup", taskId?: string, message: string }` | Steers a running or queued worker in plain English (live RPC steer in `rpc_detached`, or graceful cancel-with-note + retry fallback in `delegation`), retries a failed task with the user's hint attached (auto-resuming when paused on `task_failed`), or launches a follow-up wave carrying forward warm run context. |
+   | `troop_control` | `{ action: "pause" \| "resume" \| "skip_task" \| "approve_proposal" \| "reject_proposal" \| "apply" \| "undo" \| "stop", taskId?: string, proposalId?: string, reason?: string, maxBudgetUsd?: number, stopActive?: boolean, unblockDependents?: boolean, force?: boolean }` | Executes deterministic run lifecycle and checkpoint actions on the user's behalf (e.g., raising budget and resuming, skipping a non-critical task, approving/rejecting worker proposals, applying, undoing, pausing, or stopping). Never bypasses `protectedPaths` or untrusted repository command trust gates. |
+
+3. **Durable scrollback entries (`pi.appendEntry` + `pi.registerEntryRenderer`):**
+   - Custom entry type `"pi-troop-milestone"` writes structured milestone records directly into Pi's session scrollback without entering the LLM's conversation history.
+
+4. **Event-driven orchestrator wakeup (`pi.sendMessage` + `pi.registerMessageRenderer`):**
+   - Custom message type `"pi-troop-wakeup"` triggers a single reactive main-agent turn (`{ triggerTurn: true, deliverAs: "followUp" }`) when interactive (`ctx.hasUI`) runs settle or pause. Passing `deliverAs: "followUp"` starts a turn immediately when idle without interrupting an active tool loop if Pi is currently streaming, and the wakeup payload is self-contained (structured facts + summary instructions) since `before_agent_start` does not re-fire for queued follow-up turns.
+
+### Durable Scrollback Milestones & Reactive Wakeup
+
+This promotes durable mid-run scrollback comms and completion summaries **out of Non-Goals** into first-class UX:
+
+1. **Mid-run scrollback milestones (`pi-troop-milestone`):**
+   - Rendered cleanly via `pi.registerEntryRenderer("pi-troop-milestone", ...)` and appended via `pi.appendEntry("pi-troop-milestone", data)` on meaningful state transitions:
+     - **Plan started / scouting complete:** task count and titles.
+     - **Task integrated:** progress counter (`integratedCount/totalTasks`) and task title.
+     - **Failure, escalation, proposal pending, or pause checkpoint:** concise 1-line root cause.
+     - **Final verification started.**
+     - **Completion & landing outcome:** landed commit range + `/troop undo` hint, or fallback `troop/result-<runId>` branch + reason.
+   - Replaces duplicate per-task `verifying` / `integrated` `ctx.ui.notify` toast spam while preserving critical error alerts and interactive prompts.
+   - Because `appendEntry` stores custom session entries outside the LLM prompt message stream, mid-run progress is durable in scrollback with **zero LLM context bloat**.
+
+2. **Reactive completion & pause wakeup (`pi-troop-wakeup`):**
+   - Driven by an **idempotent controller state-change listener** attached to every run (regardless of how it started or how many times it paused/resumed), guarded per `(runId, terminalState)` so re-entrant `onStateChange` emissions can never double-apply or double-wakeup.
+   - Sequence on `completed`:
+     1. If `autoApply` is enabled, run `ctrl.apply("auto")` first (smart fallback: `ff` → clean `merge --no-edit` → `troop/result-<runId>`), and run best-effort `ctrl.clean({ deleteBranches: true })` after clean branch landing.
+     2. Emit the final `pi-troop-milestone` landing card.
+     3. Gather a structured `TroopCompletionSummary` (`ctrl.getCompletionSummary()`, including task statuses/summaries, `diffStat`, up to 12 recent `decision`/`warning`/`interface` blackboard highlights, `contracts.md` excerpt, budget, and landing/undo SHAs).
+     4. If `ctx.hasUI` is true, call `pi.sendMessage({ customType: "pi-troop-wakeup", content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" })`. Pi wakes up once and presents a concise, human-readable summary covering what changed, what passed verification, how it landed, and `/troop undo` guidance.
+   - Sequence on `paused` (human checkpoint) or `failed`:
+     - Emit the milestone card and (when `ctx.hasUI`) send a `pi-troop-wakeup` so Pi explains the exact pause reason and concrete recovery options in chat.
+   - **Headless safety:** When `!ctx.hasUI`, `pi-troop-wakeup` is **never** sent with `triggerTurn: true`; headless runs log/report cleanly and exit deterministically.
+
+### Live Steering, Paused-State Recovery & Follow-Ups
+
+Because Pi's main agent understands full conversational context and has `troop_steer` and `troop_control`, all three interactive flows unify naturally without a separate triage scout call:
+
+1. **Plain-English mid-run steering (`troop_steer`):**
+   - `ctrl.steerTask(taskId, message)` returns `SteerTaskResult` (`{ mode: "live" | "retry_with_note" | "queued_note", taskId, message }`):
+     - **Running in `rpc_detached` (live-steerable):** sends live RPC steering directly to the active worker (`mode: "live"`). `rpc_detached` is automatically preferred when `pi-subagents` advertises `suppressNotify`.
+     - **Running in `delegation` (not live-steerable):** persists the steering note onto the task (`steering_notes_json`), cleanly cancels the active worker, resets the task to `queued` without burning failure escalation, ticks the scheduler, and injects the steering note into the worker prompt (`mode: "retry_with_note"`).
+     - **Pending or queued:** persists the steering note for prompt injection when dispatched (`mode: "queued_note"`).
+     - **Failed:** persists the steering note and re-queues the task (`mode: "retry_with_note"`).
+   - `ctrl.retryTask(taskId, { hint })` similarly persists user hints into the task's steering notes so retried workers incorporate the exact guidance, and `troop_steer(action: "retry_task")` auto-resumes when the run is paused on `task_failed`.
+
+2. **Plain-English paused-state recovery (`troop_control` + `troop_steer`):**
+   - Under RFC-0003's 4 human checkpoints, users reply directly in chat:
+     - *"Raise budget to $15 and continue"* → `troop_control({ action: "resume", maxBudgetUsd: 15 })`
+     - *"Retry storage-tests with a 60s timeout"* → `troop_steer({ action: "retry_task", taskId: "storage-tests", message: "Use a 60s timeout" })`
+     - *"Skip the docs task and continue"* → `troop_control({ action: "skip_task", taskId: "docs" })`
+     - *"Approve proposal p1"* → `troop_control({ action: "approve_proposal", proposalId: "p1" })`
+     - *"Stop here"* → `troop_control({ action: "stop" })`
+   - **No silent policy bypass:** `troop_control` and `troop_steer` route through the same engine validation as slash commands and never bypass `protectedPaths`, untrusted project shell command trust gates, or `integrity_error` halts.
+
+3. **Post-run Q&A, small tweaks, and follow-up waves:**
+   - **Q&A:** Pi already has the completion summary + `troop_inspect` (`contracts`, `diff`, `task`, `logs`) and answers immediately without spawning any scout or worktree.
+   - **Small 1-file tweak (post-apply):** Pi can edit directly using its normal tools with zero swarm tax.
+   - **Multi-file follow-up:** User asks Pi to run a follow-up (or types `/troop "<follow-up>"`), and Pi invokes `troop_steer({ action: "followup", message })`, carrying forward warm contracts and blackboard context into a new parallel wave.
+
+### State Machine, Landing Metadata & Multi-Wave Model
+
+#### Implemented SQLite Persistence (Additive Migration)
+
+Existing v1 SQLite databases migrate cleanly on open via guarded `ALTER TABLE` statements (zero breaking changes):
+
+- **`runs` table additions:**
+  - `target_branch TEXT` — symbolic branch checked out at run creation (or `NULL` if detached `HEAD`).
+  - `pre_apply_head_sha TEXT` — `HEAD` SHA recorded immediately before landing commits onto the user's branch.
+  - `applied_head_sha TEXT` — `HEAD` SHA recorded immediately after landing (verified before `/troop undo`, cleared after undo to refuse double-undo safely).
+- **`tasks` table additions:**
+  - `steering_notes_json TEXT` — JSON array of persisted plain-English steering notes and retry hints injected into `buildWorkerPrompt()`.
+
+#### Structured Summary Contract (`TroopCompletionSummary`)
+
+`ctrl.getCompletionSummary()` exposes a stable read-only summary used by both `before_agent_start` context snapshots and `pi-troop-wakeup` notifications:
 
 ```ts
-// From @earendil-works/pi-coding-agent ExtensionAPI:
-// InputEvent: { type: "input"; text: string; images?: ImageContent[]; source: "interactive" | "rpc" | "extension"; streamingBehavior?: "steer" | "followUp" }
-// InputEventResult: { action: "continue" } | { action: "transform"; text: string; images?: ImageContent[] } | { action: "handled" }
-```
-
-> **Verified Pi SDK Constraint (`InputEvent.streamingBehavior`):** In `@earendil-works/pi-coding-agent`, Pi only populates `event.streamingBehavior` (`"steer"` vs `"followUp"`, mapped from `Enter` vs `Alt+Enter`) when Pi's main LLM is actively streaming (`this.isStreaming === true`). Because `pi-troop` runs as an external TypeScript controller while Pi's main LLM is idle, `streamingBehavior` is always `undefined` during Troop sessions. Additionally, Pi's host TUI owns `Shift+Tab`, `Ctrl+G`, `Alt+Enter`, and `Esc`. Therefore, `pi-troop` **must never** rely on `InputEvent.streamingBehavior` or squat on host Pi keybindings; plain-text routing is determined purely by `run.status` and lightweight triage.
-
-Proposed `input` handler routing rules (evaluated top-to-bottom):
-
-| Order | Condition | Action | Behavior |
-| --- | --- | --- | --- |
-| 1 | No active Troop Session (`controller === null` or terminal) | `{ action: "continue" }` | Normal Pi |
-| 2 | `event.source === "extension"` | `{ action: "continue" }` | Never intercept extension-emitted messages |
-| 3 | `event.text.trimStart()` matches `/^\/pi(?:\s+([\s\S]+))$/` | `{ action: "transform", text: stripped }` | Single-turn escape: forward `<message>` to normal Pi without leaving the Troop Session |
-| 4 | `event.text.trimStart().startsWith("/")` | `{ action: "continue" }` | Allow all other slash commands (`/troop ...`, `/reload`, `/model`, etc.) |
-| 5 | `run.status === "awaiting_followup"` | `{ action: "handled" }` | Dispatch follow-up triage (`answer` / `direct_edit` / `followup_wave`) |
-| 6 | `run.status === "running" \| "verifying_final" \| "scouting"` | `{ action: "handled" }` | Queue as pending follow-up for the next wave (managed via bare `/troop` hub) |
-| 7 | `run.status === "paused"` | `{ action: "handled" }` | Route to lightweight **paused-state recovery triage** (see below) |
-| 8 | `run.status === "contract_review"` | `{ action: "handled" }` | Treat as conversational plan/contract revision feedback (triggers re-scout with feedback, per RFC-0003) |
-
-> **Headless / non-interactive safety:** When `!ctx.hasUI` (headless or CI runs), `sessionMode` is always forced to `"oneshot"` so scripts using `/troop "<goal>"` or `/troop --yes "<goal>"` terminate cleanly upon Wave 1 completion rather than hanging in `awaiting_followup`.
-
-### Follow-Up & Paused-State Recovery Triage
-
-#### 1. Follow-Up Triage (`run.status === "awaiting_followup"`)
-
-To make modal mode feel snappy rather than heavy, every follow-up message enters a lightweight **triage step** run by `troop-scout` (read-only, tight tool budget, e.g. soft `6` / hard `10` tools) primed with:
-
-- Current `contracts.md`
-- Committed blackboard entries from prior waves
-- Compact wave summary (prior goals, task titles, modified paths, `git diff --stat`)
-- User's follow-up prompt
-
-The scout outputs a structured `FollowupPlan`:
-
-```ts
-export type FollowupTriageKind = "answer" | "direct_edit" | "followup_wave";
-
-export interface FollowupPlan {
-  kind: FollowupTriageKind;
-  rationale: string;
-  /** Present when kind === "answer" */
-  answerMarkdown?: string;
-  /** Optional incremental contract amendment when interfaces change */
-  contractAmendment?: {
-    summary: string;
-    amendedContractsMarkdown: string;
+export interface TroopCompletionSummary {
+  runId: string;
+  goal: string;
+  status: RunStatus;
+  pauseReason?: PauseReason;
+  durationMs: number;
+  budget: RunBudget;
+  counts: {
+    total: number;
+    integrated: number;
+    failed: number;
+    skipped: number;
+    blocked: number;
+    active: number;
+    queued: number;
   };
-  /** Present when kind === "direct_edit" (len === 1) or "followup_wave" (len >= 1) */
-  tasks?: ScoutTaskDraft[];
+  tasks: Array<{
+    id: string;
+    title: string;
+    status: TaskStatus;
+    summary?: string;
+    error?: string;
+    commitSha?: string;
+    ownedPaths: string[];
+  }>;
+  blackboardHighlights: Array<{
+    id: string;
+    category: string;
+    title: string;
+    body: string;
+    authorTaskId?: string;
+  }>;
+  diffStat: string;
+  contractsExcerpt: string;
+  targetBranch?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
 }
 ```
 
-Execution by triage kind:
+#### Incremental Multi-Wave Storage (Future Enhancement)
 
-1. **`answer` (Read-Only Q&A):**
-   - No worktrees created, no commits, no verifier.
-   - Displays `answerMarkdown` cleanly in Pi and records a lightweight `wave` audit entry (`triage_kind: "answer"`).
-   - Returns immediately to `awaiting_followup`.
-2. **`direct_edit` (Single-Worker Fast Path):**
-   - Triggered when the follow-up touches a narrow file set (1 task) and does not alter cross-module contracts.
-   - Spawns 1 `troop-worker` directly in a worktree and runs scope check + `perMergeVerifyCommands` / `finalVerifyCommands`. Fresh-context verifier behavior follows the active RFC-0003 `profile` (`fast` skips fresh verifier; `balanced` and `thorough` run it — no separate `directEditSkipVerifier` knob).
-   - Auto-applies onto the branch (recording `preApplyHeadSha` / `appliedHeadSha`) and returns to `awaiting_followup`.
-3. **`followup_wave` (Parallel DAG Wave `N + 1`):**
-   - Triggered for multi-file or cross-cutting follow-ups.
-   - If `contractAmendment` is present, bumps `contractVersion` and updates `contracts.md` before dispatching Wave `N + 1` tasks.
-   - Runs the standard RFC-0001 parallel DAG scheduler, blackboard, serialized merge queue, and RFC-0003 bounded autonomy guardrails.
-   - Auto-applies Wave `N + 1` commits (when `autoApply: true`) and returns to `awaiting_followup`.
+Follow-up waves currently launch as warm linked runs carrying forward prior `contracts.md` and blackboard highlights via `troop_steer(action: "followup")`. If multi-wave history within a single run ID becomes desirable later, an additive `waves` table (`wave_number`, `goal`, `base_commit`, `end_commit`, `pre_apply_head_sha`, `applied_head_sha`, `status`) and `tasks.wave_number` column can layer cleanly on top without changing the Pi-native orchestrator UX or tool contracts.
 
-If the user launched the session with `--plan` (or the `thorough` profile), `followup_wave` drafts pause at `contract_review` for approval before dispatching; otherwise waves execute straight through without extra prompts.
+### Git Branch, Smart Auto-Apply & Safe Rollback (`/troop undo`)
 
-#### 2. Paused-State Recovery Triage (`run.status === "paused"`)
-
-Under RFC-0003, a run only pauses for **4 high-value human checkpoints** (plan/contract gate, untrusted repo commands, `budget_exceeded`, and escalated/irreversible failures). Rather than punting the user back to legacy DAG slash commands (`/troop retry`, `/troop skip`, `/troop amend`, `/troop diagnose`, `/troop add-task`), plain text typed while `paused` runs through a lightweight **recovery triage** classifier (primed with the pause reason, failed/blocked task summaries, current budget, and `contracts.md`):
-
-```ts
-export type RecoveryIntentKind =
-  | "answer"         // Read-only question about why it paused (stays paused)
-  | "raise_budget"   // e.g. "increase budget to $15" or "add $5 and continue"
-  | "retry_task"     // e.g. "retry t2 with timeout 60s" (attaches user hint to retry prompt)
-  | "skip_task"      // e.g. "skip docs task and continue"
-  | "amend_contract" // e.g. "change API contract to return null" (drafts amendment)
-  | "remediate"      // e.g. "add a migration helper for legacy rows and finish"
-  | "stop";          // e.g. "stop here, keep what we have"
-```
-
-Safety guardrails for paused-state recovery triage:
-
-- **No silent policy bypass:** Recovery triage never bypasses untrusted project shell command approval, `protectedPaths`, or `integrity_error` halts.
-- **Explicit confirmation for destructive or budget-expanding actions:** `raise_budget` echoes the parsed new USD ceiling before resuming; `amend_contract` that deterministically invalidates ≥1 `integrated` task shows the contract diff and asks for 1-click confirmation (preserving RFC-0003's breaking-amendment checkpoint).
-- **Direct resume on safe actions:** Safe `retry_task` (with the user's hint injected into the worker prompt), `skip_task`, and targeted `remediate` apply and resume immediately in one step — eliminating the legacy two-step "mutate DAG then `/troop resume`" ceremony.
-- **Ambiguity fallback:** If the classifier cannot map the message with high confidence, it answers conversationally and offers the bare `/troop` checkpoint menu without mutating run state.
-
-### State Machine & Wave Data Model
-
-#### Updated `RunStatus`
-
-Add one non-terminal state to `RunStatus` in `src/types.ts`:
-
-```ts
-export type RunStatus =
-  | "scouting"
-  | "contract_review"
-  | "running"
-  | "verifying_final"
-  | "paused"
-  | "awaiting_followup" // NEW: non-terminal idle state between waves
-  | "completed"
-  | "failed"
-  | "aborted";
-```
-
-State transitions:
-
-- `verifying_final` → `awaiting_followup` (when `sessionMode === "persistent"` and `ctx.hasUI`)
-- `verifying_final` → `completed` (when `sessionMode === "oneshot"` or `!ctx.hasUI`)
-- `awaiting_followup` → `scouting` (on follow-up message)
-- `awaiting_followup` → `completed` (on `/troop stop` or alias `/troop exit`)
-- `awaiting_followup` → `aborted` (on `/troop stop --force` / explicit abort)
-
-#### SQLite Schema Additions (`schemaVersion: 2`, additive migration)
-
-Keep existing tables backwards-compatible and add:
-
-```sql
-CREATE TABLE IF NOT EXISTS waves (
-  wave_number        INTEGER PRIMARY KEY,
-  goal               TEXT NOT NULL,
-  triage_kind        TEXT NOT NULL, -- 'initial' | 'answer' | 'direct_edit' | 'followup_wave'
-  base_commit        TEXT NOT NULL,
-  end_commit         TEXT,
-  status             TEXT NOT NULL, -- 'scouting' | 'running' | 'completed' | 'failed' | 'aborted' | 'rolled_back'
-  applied_to_head    INTEGER NOT NULL DEFAULT 0,
-  pre_apply_head_sha TEXT,          -- HEAD right before auto-apply (for safe /troop undo)
-  applied_head_sha   TEXT,          -- HEAD right after auto-apply (verified before /troop undo)
-  created_at         TEXT NOT NULL,
-  completed_at       TEXT
-);
-
-CREATE TABLE IF NOT EXISTS queued_followups (
-  id         TEXT PRIMARY KEY,
-  prompt     TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  status     TEXT NOT NULL -- 'queued' | 'consumed' | 'cancelled'
-);
-```
-
-And add additive columns (migrated automatically on open):
-
-- `runs.target_branch TEXT` — branch checked out when the session started (or `NULL` if detached HEAD).
-- `runs.session_mode TEXT NOT NULL DEFAULT 'oneshot'` — `'oneshot' | 'persistent'`.
-- `runs.current_wave INTEGER NOT NULL DEFAULT 1`.
-- `tasks.wave_number INTEGER NOT NULL DEFAULT 1`.
-
-Existing v1 runs open seamlessly with `session_mode = 'oneshot'` and `wave_number = 1`.
-
-### Git Branch, Auto-Apply, Wave Rollback & Dirty-Tree Sync
-
-Because Wave 1 auto-applies to the user's current branch by default, the user can freely inspect, run tests, make manual edits, or undo a wave between waves.
-
-1. **Per-wave rollback metadata & safe `/troop undo`:**
-   - Whenever a wave auto-applies (or is landed via `/troop apply`), persist both `pre_apply_head_sha` (user branch `HEAD` immediately prior to landing) and `applied_head_sha` (branch `HEAD` immediately after landing) on the `waves` row.
-   - Running `/troop undo` inspects the latest applied wave and executes a clean rollback **only when all three preconditions hold**:
-     1. Current branch matches `run.targetBranch` (`git symbolic-ref --short HEAD === run.targetBranch`; never resets a different branch created at the same commit).
-     2. Current `git rev-parse HEAD === wave.applied_head_sha` (no manual commits have been stacked on top).
-     3. `ctx.cwd` has a clean working tree (no uncommitted edits or staged changes).
-   - When all three hold, `/troop undo` resets the branch cleanly to `wave.pre_apply_head_sha`, resets the integration ref to match (keeping the wave's commits inspectable via reflog/audit record), marks the wave `rolled_back`, and stays in `awaiting_followup` so the user can immediately redirect.
-   - If any precondition fails (branch mismatch, dirty tree, or newer commits on `HEAD`), `/troop undo` **never** runs a destructive `git reset --hard`; instead it refuses safely and prints the exact manual recovery command (`git revert <preApplyHeadSha>..<appliedHeadSha>`).
-2. **Branch check before Wave `N + 1`:**
-   - Compare current `git symbolic-ref --short HEAD` against `run.targetBranch`.
-   - If the user switched branches mid-session, refuse to silently apply to the new branch. Prompt: `[Re-anchor session to <newBranch> | Keep on review branch (--no-apply) | Stop session]`.
-3. **Working tree check (when `autoApply: true`):**
-   - If `ctx.cwd` is clean:
-     - Read current `HEAD` as `waveBaseCommit`.
-     - If `HEAD` moved forward since Wave `N` (user made manual commits between waves), advance `refs/heads/troop/<runId>/integration` to `waveBaseCommit` so Wave `N + 1` builds directly on top of the user's manual commits.
-   - If `ctx.cwd` has uncommitted changes:
-     - Do **not** auto-stash or auto-commit user files.
-     - Prompt: *"Working tree has uncommitted changes (`foo.ts`). Commit/stash first so Wave `N + 1` can include and auto-apply cleanly, or run isolated on a review branch."*
-4. **When `autoApply: false`:**
-   - All waves accumulate sequentially on `refs/heads/troop/<runId>/integration` without touching `ctx.cwd`.
-   - On `/troop stop` (or `/troop exit`), if unapplied commits exist, offer a 1-click prompt: `[Apply to current branch & stop | Keep on review branch & stop]`.
-5. **Worktree cleanup between waves:**
-   - After each wave finishes and applies cleanly, remove worker/scout/verify worktrees so disk stays clean while idle, while preserving `state.sqlite`, `contracts.md`, and `events.jsonl` under `.pi/troop/<runId>/`.
-   - On `/troop stop` (when all waves are applied), mark the run `completed` and delete temporary `troop/<runId>/*` refs.
-
-### Messages Received While a Wave Is Running
-
-If the user types a plain message while Wave `N` is still `running`, `scouting`, or `verifying_final`:
-
-1. Insert the message into `queued_followups` (`status: 'queued'`).
-2. Emit one concise ambient notification: `Queued follow-up for after wave N (1 pending). Open /troop to view or clear.`
-3. Show `queued: 1` in the live widget.
-4. As soon as Wave `N` finishes (and auto-applies), automatically dequeue and combine/dispatch pending follow-ups into Wave `N + 1`.
-5. If Wave `N` pauses at one of RFC-0003's checkpoints, queued follow-ups stay pending (never discarded silently) and can be inspected or cleared from the bare `/troop` contextual hub — eliminating any need for a standalone `/troop queue` subcommand.
+1. **Guaranteed controller-level auto-apply:**
+   - Auto-apply (`ctrl.apply("auto")`) runs from the controller's completion listener across **all** execution paths — uninterrupted `/troop "<goal>"`, `--plan` / `/troop plan`, and paused-then-resumed runs — fixing the earlier bug where `plan` and post-pause resumes silently dropped `autoApply`.
+2. **Three-tier smart landing (`apply("auto")`):**
+   - **Step 1 (`ff`):** If `ctx.cwd` is clean, attempt `git merge --ff-only`.
+   - **Step 2 (`merge`):** If `ctx.cwd` is clean and `HEAD` moved forward (cannot fast-forward), attempt a clean `git merge --no-edit`. If any conflict occurs, immediately run `git merge --abort` to leave the working tree untouched and proceed to Step 3.
+   - **Step 3 (`branch`):** If `ctx.cwd` is dirty or merge conflicts, non-destructively create review branch `troop/result-<runId>` without touching working files, returning `{ ok: true, mode: "auto", strategyUsed: "branch", branchName: "troop/result-<runId>", fallbackReason }`.
+   - Whenever `apply` lands directly onto the checked-out branch (`ff`, `merge`, or `cherry-pick`), the controller persists `targetBranch`, `preApplyHeadSha`, and `appliedHeadSha` in SQLite, records a `run_applied` audit event, and runs best-effort worktree/ref cleanup.
+3. **Deterministic safe `/troop undo` (`ctrl.undo()`):**
+   - Verifies **all four preconditions** before touching Git:
+     1. Both `run.preApplyHeadSha` and `run.appliedHeadSha` are present in SQLite.
+     2. Current symbolic branch matches `run.targetBranch` (refuses on detached `HEAD` or a different branch).
+     3. Current `git rev-parse HEAD === run.appliedHeadSha` (no newer manual commits stacked on top).
+     4. Working tree is clean (`git status --porcelain` is empty).
+   - Only when all four hold does `ctrl.undo()` run `git reset --hard <preApplyHeadSha>`, clear `appliedHeadSha` in SQLite (preventing double-undo), emit a `run_undone` audit event, and return `{ ok: true, revertedFromSha, restoredHeadSha, branchName }`.
+   - If any precondition fails, `ctrl.undo()` **never** runs `git reset --hard`; it returns `{ ok: false, error, manualCommand: "git revert <preApplyHeadSha>..<appliedHeadSha>" }`.
 
 ### Context Carry-Over Across Waves
 
-To keep token usage bounded across multi-wave sessions while preserving institutional memory:
+To preserve institutional memory without saturating context windows:
 
-- **Contracts (`contracts.md`):** Passed in full (latest `contractVersion`), as it is the canonical compact interface specification.
-- **Blackboard:** Committed entries are passed to the follow-up scout (prioritizing `decision`, `warning`, and `interface` entries; bounded by an internal character/entry budget with oldest `info` entries summarized or truncated first).
-- **Wave ledger:** A compact structured summary per prior wave (goal, task IDs + titles + touched paths, commit range, rollback status) rather than raw worker transcripts.
-- **Fresh workers:** Workers in Wave `N + 1` still start with clean, isolated context windows containing only their task spec, `contracts.md`, and relevant blackboard entries — preserving RFC-0001's core anti-saturation guarantee.
+- **Main agent (`before_agent_start` + `pi-troop-wakeup`):** Receives only a compact structured snapshot (run metadata, 1-line task statuses, `diffStat`, up to 12 recent `decision`/`warning`/`interface` blackboard entries, and a bounded `contracts.md` excerpt), never raw worker transcripts.
+- **Follow-up waves (`troop_steer(action: "followup")`):** Carry forward the prior run's `contracts.md` and high-signal blackboard discoveries so follow-up scouting starts warm, while every worker still starts with a fresh isolated context window containing only its task spec, contracts, and relevant blackboard entries (preserving RFC-0001's anti-saturation guarantee).
 
 ### Configuration & Command Surface (Alignment with RFC-0003)
 
-To keep pi-troop's primary surface at RFC-0003's minimal footprint (6 primary subcommands + default `/troop "<goal>"` + bare `/troop` hub), RFC-0002 introduces **zero new primary subcommands** and **zero Tier-1 wizard knobs**:
+Because Pi's main agent stays alive as the live orchestrator, **no modal commands or escape hatches exist at all** (no `/pi <message>`, no `--session` toggle, no `sessionMode` config knob):
 
-- **Canonical commands reused from RFC-0003:**
-  - `/troop stop` (with `/troop exit` as alias): cleanly completes and leaves an `awaiting_followup` session (while in `running`/`paused`, opens `[Pause | Abort | Cancel]` per RFC-0003).
-  - `/troop` (bare): opens the contextual TUI hub (including Diff, Undo wave, Clear queued follow-ups, Stop).
-  - `/troop undo`: safely rolls back the latest auto-applied wave when on `run.targetBranch`, `HEAD === appliedHeadSha`, and `ctx.cwd` is clean.
-  - `/troop "<goal>"`: starts a new swarm, or attaches a follow-up wave when a session is warm.
-  - `/pi <message>`: single-turn escape hatch to normal Pi without leaving the active Troop Session.
-- **Explicitly omitted / retired additions (preventing surface bloat):**
-  - **No `/troop done`**, **no `/troop queue [list|clear]`**, **no `/troop followup`** (all absorbed by `/troop stop`, bare `/troop` hub, and `/troop "<goal>"` / plain-text input).
-  - **No `> <message>` escape prefix** (replaced by `/pi <message>` to avoid colliding with pasted Markdown blockquotes).
-  - **No `maxWavesPerSession` or `directEditSkipVerifier` config keys:** wave count uses an internal loop-breaker ceiling (`INTERNAL_MAX_WAVES_PER_SESSION = 10`), and `direct_edit` verifier behavior is derived directly from RFC-0003's `profile` (`fast` vs `balanced` / `thorough`).
-- **Opt-in activation (Tier-2 JSON + CLI flag):**
-  - CLI opt-in flag: `/troop --session "<goal>"` enables `sessionMode: "persistent"` for that interactive run.
-  - Tier-2 JSON-only key (`~/.pi/agent/troop.json` or `.pi/troop.json`): `"sessionMode": "oneshot" | "persistent"` (default `"oneshot"` during Phase 1 rollout; always forced to `"oneshot"` when `!ctx.hasUI`). Not added to the Tier-1 `/troop configure` wizard.
+- **Slimmed daily primary command surface:**
+  - `/troop "<goal>"` (with `--plan`, `--no-apply`, `--max-budget`, `--concurrency`, `--yes`, plus `--flag=value` syntax)
+  - `/troop` *(bare)* — contextual TUI hub in interactive Pi (or compact primary help when idle / headless)
+  - `/troop stop [--force]` — zero-LLM kill switch (aliases: `exit`, `abort`)
+  - `/troop undo` — safe 1-step rollback of the latest applied run
+  - `/troop configure` — interactive configuration wizard & CLI sub-actions
+  - `/troop status`, `/troop diff`, `/troop help`
+- **Hidden compatibility aliases (`/troop help --all`):** All legacy subcommands (`plan`, `run`, `review`, `approve`, `inspect`, `logs`, `apply`, `pause`, `resume`, `retry`, `skip`, `add-task`, `diagnose`, `proposals`, `amend`, `steer`, `fail`, `abort`, `clean`) remain functional for scripts and muscle memory without cluttering default help or Tab completion.
 
 ## Impact Analysis
 
@@ -366,119 +313,119 @@ pi-troop features and components that this RFC interacts with.
 
 ### Planning & Contracts
 
-- [x] Codebase scouting & decomposition (follow-up triage prompt, `FollowupPlan`, and paused-state `RecoveryIntent` classifier)
-- [x] Contract freeze (optional incremental `contractVersion++` between waves; breaking-amendment guardrail during paused recovery)
-- [x] Human approval / steering checkpoints (`--plan` / `thorough` wave review vs default auto-run; plain-text recovery on RFC-0003's 4 checkpoints)
+- [x] Codebase scouting & decomposition (follow-up wave context carry-over; `--plan` unified with controller-level auto-apply)
+- [x] Contract freeze (`contracts.md` excerpt surfaced via `troop_inspect` and completion summary)
+- [x] Human approval / steering checkpoints (`pi-troop-wakeup` on pause checkpoints; plain-English resolution via `troop_control` / `troop_steer`)
 
 ### Task DAG & Scheduling
 
-- [x] Task schema & dependency graph (`wave_number` column; unique task IDs across waves, e.g. `w2-t1`)
-- [ ] File ownership & path leasing (unchanged within each wave)
-- [ ] Dynamic task proposals & re-planning (unchanged within each wave; inherits RFC-0003 `auto_admit` guardrails)
-- [x] Retry, backoff, and escalation policies (queued follow-ups wait if active wave pauses/fails; plain-text retry attaches user hint)
+- [x] Task schema & dependency graph (persisted `steering_notes_json` on tasks)
+- [ ] File ownership & path leasing (unchanged; immutable across steering/control)
+- [ ] Dynamic task proposals & re-planning (approvable/rejectable conversationally via `troop_control`)
+- [x] Retry, backoff, and escalation policies (`retryTask` persists user hint; `steerTask` delegation fallback cancels cleanly without burning failure escalation)
 
 ### Blackboard & Shared State
 
-- [x] On-disk state store & durability / crash recovery (`schemaVersion: 2`, `waves` with rollback SHAs & `queued_followups` tables, `/reload` restores `awaiting_followup`)
-- [x] Blackboard entries (carried forward across waves with bounded prompt injection)
+- [x] On-disk state store & durability / crash recovery (additive SQLite migration for `target_branch`, `pre_apply_head_sha`, `applied_head_sha`, `steering_notes_json`)
+- [x] Blackboard entries (top `decision`/`warning`/`interface` highlights surfaced in `TroopCompletionSummary`)
 - [ ] Cross-process worker protocol (unchanged)
 
 ### Worker Execution & Isolation
 
-- [x] Git worktree lifecycle & cleanup (cleanup between waves; preserve run store until `/troop stop`)
-- [ ] Worker roles, prompts, and context construction (workers remain fresh-context per task)
-- [ ] Capability ceilings & tool permissions (unchanged)
+- [x] Git worktree lifecycle & cleanup (automatic cleanup after clean branch landing via controller completion listener)
+- [x] Worker roles, prompts, and context construction (`buildWorkerPrompt` injects persisted steering notes / retry hints)
+- [x] Capability ceilings & tool permissions (`PI_SUBAGENT_CHILD === "1"` guard prevents workers from receiving parent orchestrator tools or hooks)
 
 ### Merge & Verification Gate
 
-- [x] Integration branch & serialized merge queue (re-anchoring integration branch to updated `HEAD` between waves; per-wave `preApplyHeadSha` / `appliedHeadSha` for `/troop undo`)
-- [ ] Rebase / conflict resolution policy (unchanged)
+- [x] Integration branch & serialized merge queue (3-tier smart landing `apply("auto")`: `ff` → clean `merge --no-edit` → `troop/result-<runId>`)
+- [x] Rebase / conflict resolution policy (`git merge --abort` + non-destructive fallback review branch on dirty tree or conflict)
 - [ ] Deterministic verifiers (unchanged)
-- [x] Fresh-context adversarial validation (inherits RFC-0003 `profile` for both `direct_edit` and `followup_wave`)
+- [ ] Fresh-context adversarial validation (unchanged)
 
 ### Runner Backends
 
 - [ ] `RunnerAdapter` interface (unchanged)
-- [ ] `pi-subagents` RPC & workflow integration (unchanged)
+- [x] `pi-subagents` RPC & workflow integration (auto-prefer `rpc_detached` when `suppressNotify` capability is advertised; seamless cancel-with-note + retry fallback in `delegation`)
 - [ ] Alternative / direct SDK runners (unchanged)
 
 ### Pi Extension & UX
 
-- [x] Commands (reuses RFC-0003's `/troop stop` [alias `exit`], bare `/troop` hub, `/troop undo`, `/pi <msg>`, plus opt-in `--session`) & `pi.on("input", ...)` hook
-- [x] TUI widgets & live status views (`TROOP • ready` status pill + compact idle widget; no live streaming/scrollback narration changes)
-- [x] Configuration & budgets (Tier-2 JSON `sessionMode`; cumulative budget reporting across waves)
+- [x] Commands & LLM tools (slimmed primary commands + hidden aliases; 3 parent-session tools `troop_inspect`, `troop_steer`, `troop_control`; `pi.on("before_agent_start")` context injection)
+- [x] TUI widgets & live status views (durable `pi-troop-milestone` scrollback cards replacing duplicate toasts; reactive `pi-troop-wakeup` summaries in interactive mode; bare `/troop` contextual hub)
+- [x] Configuration & budgets (fixed `/troop configure` model-edit & empty-Enter bugs; plain-English budget extension via `troop_control`)
 
 ## Operations
 
 ### Performance & Cost
 
-- **Idle cost:** Zero tokens while `awaiting_followup` — no background polling LLM.
-- **Triage cost:** One small read-only scout call (soft 6 / hard 10 tools) per follow-up or paused-recovery turn. For Q&A (`answer`), this avoids multi-worker fan-out and saves 5–10x tokens compared to cold re-scouting.
-- **Disk overhead:** Worktrees are pruned after each completed & applied wave, so persistent sessions keep only `.pi/troop/<runId>/` metadata (~KB–MB) on disk while idle.
-- **Budget guardrails:** `maxBudgetUsd` remains the single primary economic guardrail enforced cumulatively across waves (and can be raised conversationally when `budget_exceeded` triggers, or via the bare `/troop` prompt `[+$5 & Resume] [+$10 & Resume] [Stop]`). An internal ceiling (`INTERNAL_MAX_WAVES_PER_SESSION = 10`) prevents runaway unattended loops without exposing another knob.
+- **Idle cost:** Zero tokens when no Troop run is active (`before_agent_start` returns `undefined`).
+- **Mid-run cost:** Zero automatic LLM turns during normal execution — milestone cards use `pi.appendEntry` (scrollback only, not LLM history).
+- **Completion / pause cost:** At most one lightweight reactive Pi turn (`pi-troop-wakeup`) per interactive run completion or pause checkpoint, fed a compact structured `TroopCompletionSummary` (never raw worker transcripts). Disabled completely when `!ctx.hasUI`.
+- **Conversational Q&A / small edits:** Zero scout/worktree spin-up — Pi's main agent answers or edits directly.
+- **Disk overhead:** Worktrees and temporary refs are pruned automatically after clean landing.
 
 ### Observability
 
-- All follow-up triage decisions (`answer`, `direct_edit`, `followup_wave`), paused-state recovery classifications, wave boundaries, branch re-anchors, `/troop undo` rollbacks, and queued follow-ups are logged to `events.jsonl` and persisted in `state.sqlite`.
-- `/troop status` displays wave history (e.g. `Wave 1: 4/4 integrated | Wave 2 (active): 1/2 integrated`) alongside cumulative budget.
-- FleetView reflects active waves while running and clears active workers when idle in `awaiting_followup`.
+- All landing outcomes (`run_applied`), rollbacks (`run_undone`), steering notes, and control actions are recorded in `events.jsonl` and `state.sqlite`.
+- Mid-run milestones persist durably in Pi's session scrollback via `pi-troop-milestone` entries.
+- `/troop status` and `troop_inspect` surface inline 1-line failure reasons for failed/blocked tasks.
 
 ### Compatibility
 
-- **On-disk run state:** Additive SQLite migration from `schemaVersion: 1` → `2` (`waves` table with rollback SHAs, `queued_followups` table, defaulted columns on `runs` and `tasks`). Existing completed runs remain readable for `/troop status`, `/troop diff`, and cleanup.
-- **`pi-subagents`:** No new `pi-subagents` RPC features required.
-- **Pi extension API:** Uses existing `pi.on("input", ...)`, `ctx.ui.setStatus(...)`, `ctx.ui.setWidget(...)`, and `ctx.ui.select(...)` APIs in `@earendil-works/pi-coding-agent >= 1.9.0`, without relying on `InputEvent.streamingBehavior` or overriding host keybindings.
+- **On-disk run state:** Additive SQLite columns (`runs.target_branch`, `runs.pre_apply_head_sha`, `runs.applied_head_sha`, `tasks.steering_notes_json`) migrate automatically on open; existing v1 databases remain fully readable.
+- **Headless / CI scripts:** `!ctx.hasUI` runs never trigger `pi-troop-wakeup` turns, never prompt interactively, and keep all legacy subcommands working as hidden compatibility aliases (`/troop help --all`).
+- **Pi extension API:** Uses `@earendil-works/pi-coding-agent >= 1.9.0` APIs (`pi.on("before_agent_start")`, `pi.registerTool`, `pi.appendEntry`, `pi.registerEntryRenderer`, `pi.sendMessage`, `pi.registerMessageRenderer`), with defensive guards for minimal test harnesses.
 
 ## Testing
 
-- **Unit tests:**
-  - `input` hook routing matrix (idle vs `awaiting_followup` vs `running` vs `paused` vs `contract_review` vs terminal; `/pi <message>` single-turn transform vs generic `/` pass-through; pasted `> markdown quote` treated as normal follow-up, NOT escaped; `source === "extension"` pass-through; explicit check that routing does not depend on `streamingBehavior`).
-  - SQLite v1 → v2 additive migration and `waves` (`pre_apply_head_sha`, `applied_head_sha`) / `queued_followups` CRUD.
-  - `FollowupPlan` and `RecoveryIntent` JSON parsers & schema validation, plus breaking-amendment guardrail in recovery triage.
-  - Bounded blackboard carry-over selection.
-- **Integration tests:**
-  - Multi-wave lifecycle on a real temporary Git repo: Wave 1 (`initial`) → auto-apply → manual user commit on `HEAD` → Wave 2 (`followup_wave`) re-anchors cleanly → auto-apply → `/troop stop` (and `/troop exit` alias).
-  - Safe `/troop undo`: succeeds cleanly when on `run.targetBranch`, `HEAD === appliedHeadSha`, and tree is clean; refuses safely with exact `git revert` hint when on a different branch, when tree is dirty, or when a newer manual commit exists on `HEAD`.
-  - Paused-state recovery triage: `budget_exceeded` + `"add $5 and continue"` resumes cleanly; `task_failed` + `"retry t2 with timeout 60s"` retries with hint and auto-resumes; `"skip docs and continue"` skips and auto-resumes.
-  - Dirty working tree between waves: refuses silent overwrite, offers safe isolated fallback.
-  - Branch switch between waves: detects mismatch and prompts instead of applying to wrong branch.
-  - Queued follow-up submitted during Wave 1 executes automatically once Wave 1 settles, and can be cleared via the bare `/troop` hub when paused.
-  - `/reload` while `awaiting_followup` restores persistent status badge and accepts follow-ups without losing wave history.
-- **Real-repository dogfooding:**
-  - Multi-wave scenario in `bench/` testing Wave 1 feature implementation + Wave 2 Q&A (`answer`) + Wave 3 narrow tweak (`direct_edit`) + `/troop undo` + Wave 4 cross-cutting follow-up (`followup_wave`).
+- **Engine unit & real-Git integration tests:**
+  - Additive SQLite migration on v1 databases (`target_branch`, `pre_apply_head_sha`, `applied_head_sha`, `steering_notes_json`).
+  - `apply("auto")` across all 4 outcomes: fast-forward (`ff`), clean merge (`merge --no-edit`), dirty working tree fallback (`troop/result-<runId>`), and merge-conflict cleanup (`git merge --abort` + `troop/result-<runId>`).
+  - Safe `undo()`: succeeds when all 4 preconditions hold; refuses safely with exact `git revert` command on wrong branch, moved `HEAD`, dirty working tree, or repeated undo.
+  - `steerTask` in `rpc_detached` live mode, `delegation` cancel-with-note + retry fallback, queued-note injection, and `retryTask({ hint })` prompt delivery.
+  - `getCompletionSummary()` output including `diffStat`, blackboard highlights, and `contracts.md` excerpt.
+- **Extension & live orchestrator tests (`test/live-orchestrator.test.ts`):**
+  - Idempotent controller-level auto-apply across `/troop "<goal>"`, `--plan` / `plan`, and paused-then-resumed runs (no double-apply or double-wakeup).
+  - Durable `pi-troop-milestone` scrollback entries on scouting, task integration, pause/failure, final verify, and landing — without duplicate per-task toast spam.
+  - Interactive `pi-troop-wakeup` (`triggerTurn: true`) on completion & pause checkpoints, and strict suppression when `!ctx.hasUI`.
+  - `before_agent_start` injects live context + workspace-edit guardrail while active/warm and returns `undefined` when idle; `PI_SUBAGENT_CHILD === "1"` registers zero parent tools/hooks.
+  - End-to-end execution of `troop_inspect`, `troop_steer`, and `troop_control`.
+  - CLI parsing and UX regressions: `/troop undo`, `/troop stop [--force]` (alias `exit`), `/troop "<goal>" --plan`, `--flag=value`, bare `/troop` hub, hidden compatibility aliases, and `/troop configure` fixes.
 
 ## Rollout
 
-Aligned with **Phase C** of [RFC-0003](./0003-ux-simplification-and-autonomy.md) (built on top of RFC-0003's Phase A slimmed surface and Phase B bounded autonomy):
-
-- **Phase 1 (Opt-in):**
-  - Implement `awaiting_followup`, SQLite v2 migration (including rollback SHAs), `pi.on("input", ...)` with `/pi <msg>`, follow-up & paused-state recovery triage, `/troop stop` (alias `/troop exit`), `/troop undo` per-wave integration, and `--session` flag / Tier-2 JSON `sessionMode`.
-  - Default `sessionMode: "oneshot"` initially so existing workflows are unaffected; users opt in via `/troop --session "<goal>"` or Tier-2 JSON `"sessionMode": "persistent"`.
-- **Phase 2 (Dogfooding & Tuning):**
-  - Measure triage accuracy, accidental-trigger rate, and latency on real repos; refine `direct_edit` and paused-recovery heuristics and prompt budgets.
-- **Phase 3 (Default Promotion Gate):**
-  - Only promote `sessionMode: "persistent"` as the interactive default after dogfooding confirms low misclassification and crisp exit ergonomics (keeping `!ctx.hasUI` permanently `"oneshot"`, and exposing a `--oneshot` opt-out flag only if/when default promotion happens).
-- **Docs updates:**
-  - Update `README.md` Quick Start and `docs/reference.md` once Phase 1 lands.
+- **Phase 1 (Shipped on `feat/live-pi-orchestrator-ux`):**
+  - Pi-native live orchestrator (`before_agent_start` context injection + edit guardrail, `troop_inspect`, `troop_steer`, `troop_control`, `PI_SUBAGENT_CHILD` isolation).
+  - Durable `pi-troop-milestone` scrollback cards and interactive-only `pi-troop-wakeup` completion/pause summaries.
+  - Guaranteed controller-level auto-apply (`apply("auto")`), SQLite landing/undo metadata, and safe `/troop undo`.
+  - Reliable steering across `rpc_detached` and `delegation` modes plus retry hints.
+  - Slimmed primary command surface, bare `/troop` hub, `/troop stop`, and `/troop configure` bug fixes.
+- **Phase 2 (Incremental Follow-Ups):**
+  - Multi-wave ledger (`waves` SQLite table) if per-wave history and cross-wave cumulative budget tracking within a single run ID are needed beyond warm follow-up runs.
+  - Full RFC-0003 Phase B bounded self-healing guardrails feeding live status updates directly into the same scrollback & wakeup pipeline.
 
 ## Alternatives
 
-1. **Status quo (one-shot runs only):**
-   - *Pros:* Zero modal state, simplest mental model.
-   - *Cons:* Every iterative follow-up loses warm swarm context (`contracts.md`/blackboard) or forces manual `/troop "..."` repetition, and paused runs remain tied to legacy slash commands.
-2. **Non-modal warm memory (explicit `/troop "<follow-up>"` only):**
-   - *Pros:* No `input` interception and zero risk of mode confusion; normal Pi handles small edits directly.
-   - *Cons:* Users iterating across multiple swarm waves must keep typing `/troop "..."` and manually decide on every turn whether a change belongs in normal Pi or Troop.
-   - *Note:* The wave storage + context carry-over mechanics in this RFC are directly reusable even when `sessionMode === "oneshot"` via `/troop "<follow-up>"` attaching to a warm run when explicitly requested — without needing a separate `/troop followup` subcommand.
-3. **Parent-session `troop` LLM tool (Pi's main agent routes everything):**
-   - *Pros:* No modal UI; Pi handles small questions/edits natively and invokes `troop` for large tasks.
-   - *Cons:* Introduces a parent-session tool (departing from RFC-0001's explicit user-controlled swarm invocation) and leaves token-heavy swarm triggering to the main model's judgment rather than explicit user intent.
+1. **Modal `pi.on("input")` interception with `/pi <message>` escape hatch (earlier RFC-0002 draft):**
+   - *Design:* Intercept all plain interactive messages in Pi via `pi.on("input")`, route them through a read-only `troop-scout` triage classifier (`answer` / `direct_edit` / `followup_wave` or paused-state `RecoveryIntent`), require `/pi <message>` to reach normal Pi for a single turn, and require `/troop stop` to exit modal mode.
+   - *Why rejected in favor of Pi-Native Live Orchestrator:*
+     - **Modal trapping & cognitive tax:** Users had to track whether Pi was "in Troop mode", remember `/pi <msg>` for normal chat, and remember `/troop stop` to leave mode.
+     - **Cold triage latency & redundant tokens:** Every casual question or tiny post-run tweak paid an extra scout LLM round-trip instead of letting Pi's main agent (which already holds the user's conversation context) answer or edit directly.
+     - **Weaker mid-run & completion UX:** `pi.on("input")` only queued messages during active waves and provided no native way to wake Pi up with a human-readable summary when a run landed or paused.
+     - **SDK friction:** `InputEvent.streamingBehavior` is always `undefined` when Pi's main LLM is idle, leaving modal routing without native steer-vs-followup semantics.
+   - *Why the Pi-native approach wins:* `before_agent_start` + 3 focused tools (`troop_inspect`, `troop_steer`, `troop_control`) + `appendEntry` scrollback + `sendMessage(triggerTurn: true)` delivers zero modal trapping, zero idle overhead, immediate Q&A/tweaks in normal Pi, live mid-run steering, and reactive completion summaries — while keeping initial swarm launch explicitly user-controlled (`/troop "<goal>"`).
+2. **Status quo (isolated one-shot runs + manual slash commands only):**
+   - *Pros:* Zero parent-session tools or hooks.
+   - *Cons:* Forces users to memorize 20+ slash commands, loses warm context on follow-ups, and leaves runs ending quietly without conversational summaries or natural steering.
+3. **Always-running LLM supervisor loop (background orchestrator agent):**
+   - *Pros:* Could watch raw worker stdout continuously.
+   - *Cons:* High continuous token burn even during healthy parallel execution and weaker determinism than a TypeScript/SQLite state machine. Event-driven wakeups (`pi-troop-wakeup`) provide reactivity at zero idle cost.
 
 ## Open Questions
 
-1. **Promotion threshold for interactive default:** What dogfooding metrics (triage accuracy, median triage latency, accidental-capture rate) should gate promoting `sessionMode: "persistent"` from opt-in `--session` to the interactive default in Phase 3?
-2. **Mid-wave live steering vs. queuing:** While a wave is actively `running`, should plain text always queue for Wave `N + 1` (simplest, lowest risk of mid-flight churn), or should a lightweight classifier detect urgent cancellation/redirect intent (*"stop, use Postgres instead of SQLite"*) and offer `[Pause & redirect now | Queue for next wave]`?
-3. **Budget extension UX across waves:** When a multi-wave session hits `maxBudgetUsd`, should plain-text recovery (`"add $5"`) and the inline prompt (`[+$5 & Resume] [+$10 & Resume] [Stop]`) always extend the *cumulative* session cap, or reset a per-wave allowance?
+1. **Single-run multi-wave `waves` table vs. linked follow-up runs:** Should follow-up waves launched via `troop_steer(action: "followup")` eventually share a single `SwarmRun` record and `waves` ledger (enabling cumulative multi-wave `/troop undo` stepping), or keep each wave as a clean linked run with carried-forward contracts/blackboard?
+2. **Proactive `/troop` launch tool:** We intentionally keep initial swarm launch explicit via `/troop "<goal>"` (not an unprompted LLM tool) so the main model never triggers multi-worktree runs unexpectedly; follow-ups require an active/warm run via `troop_steer(action: "followup")`. Revisit only if users ask for natural-language cold launches with explicit confirmation.
 
 ## References
 
@@ -488,5 +435,6 @@ Aligned with **Phase C** of [RFC-0003](./0003-ux-simplification-and-autonomy.md)
 
 ## Updates
 
-- 2026-12-11: Initial draft created.
-- 2026-12-12: Aligned with RFC-0003 so persistent sessions shrink rather than bloat pi-troop's surface — removed `/troop done`, `/troop queue`, `/troop followup`, `> ` escape syntax, `maxWavesPerSession`, and `directEditSkipVerifier`; standardized on `/troop stop` (alias `exit`), `/pi <message>`, bare `/troop` contextual hub, and `/troop undo` with per-wave rollback SHAs; added paused-state plain-text recovery triage; documented the Pi SDK `InputEvent.streamingBehavior` constraint.
+- 2026-12-11: Initial draft created (modal `pi.on("input")` persistent session design).
+- 2026-12-12: Aligned with RFC-0003 command surface and documented Pi SDK `InputEvent.streamingBehavior` constraint.
+- 2026-12-12: **Architectural pivot to Pi-Native Event-Driven Live Orchestrator** (implemented on `feat/live-pi-orchestrator-ux`) — replaced modal `pi.on("input")` interception and `/pi <msg>` escape hatches with `pi.on("before_agent_start")` live context injection + workspace-edit guardrail, 3 parent-session orchestrator tools (`troop_inspect`, `troop_steer`, `troop_control`), durable `pi-troop-milestone` scrollback cards (`appendEntry` + `registerEntryRenderer`), reactive interactive-only `pi-troop-wakeup` completion/pause summaries (`sendMessage(..., { triggerTurn: true })`), guaranteed controller-level auto-apply (`apply("auto")`), and deterministic safe `/troop undo`; moved modal `pi.on("input")` interception to Alternatives.
