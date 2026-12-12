@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.2](https://github.com/shettyh/pi-troop/compare/v0.5.1...v0.5.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* resolve polyglot dependency-isolation traps and upgrade live observability UX ([fccee11](https://github.com/shettyh/pi-troop/commit/fccee119f33d2f713504bcf629485d4f2167e17d))
+* resolve polyglot dependency-isolation traps and upgrade live observability UX ([f9ee230](https://github.com/shettyh/pi-troop/commit/f9ee230535e023ff5085f87671227f98cbb752cb))
+
 ## [0.5.1](https://github.com/shettyh/pi-troop/compare/v0.5.0...v0.5.1) (2026-12-12)
 
 
