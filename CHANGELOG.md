@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.7.0](https://github.com/shettyh/pi-troop/compare/v0.6.0...v0.7.0) (2026-12-12)
+
+
+### Features
+
+* **engine:** smart auto-apply, safe undo, reliable steering, and completion summary ([d4dbe2d](https://github.com/shettyh/pi-troop/commit/d4dbe2db6f3164117511f092f9b5e56400eb6d55))
+* **extension:** add live Pi orchestrator UX, scrollback milestones, and controller-level auto-apply ([390c2b5](https://github.com/shettyh/pi-troop/commit/390c2b56d2c769c11bdf499ed198a10624787f7d))
+* Pi-native always-alive orchestrator, durable scrollback comms, smart auto-apply & safe undo ([9f38adb](https://github.com/shettyh/pi-troop/commit/9f38adbfda9d6dc9b4e589d07d5a3dcd6883ea94))
+
+
+### Bug Fixes
+
+* **engine:** guard concurrent delegation steerTask race and detached-HEAD undo on named branch ([dfb4f90](https://github.com/shettyh/pi-troop/commit/dfb4f90f3aa8730b13667f54f3afa9490c79b5ad))
+* **extension:** address reviewer P0/P1/P2 findings for live orchestrator UX ([f356794](https://github.com/shettyh/pi-troop/commit/f356794dcf655c12df73684e78b5430863e5d7ac))
+
 ## [0.6.0](https://github.com/shettyh/pi-troop/compare/v0.5.2...v0.6.0) (2026-12-12)
 
 
