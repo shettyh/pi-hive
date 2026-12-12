@@ -559,7 +559,12 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal("verifierToolBudget" in cfg1, false);
     assert.equal("scoutToolBudget" in DEFAULT_RUN_CONFIG, false);
     assert.equal("verifierToolBudget" in DEFAULT_RUN_CONFIG, false);
-    assert.equal(cfg1.maxTotalSpawns, 32);
+    assert.equal(cfg1.maxTotalSpawns, undefined);
+    assert.equal("maxTotalSpawns" in cfg1, false);
+    assert.equal("maxTotalSpawns" in DEFAULT_RUN_CONFIG, false);
+    assert.equal(cfg1.maxBudgetUsd, undefined);
+    assert.equal("maxBudgetUsd" in cfg1, false);
+    assert.equal("maxBudgetUsd" in DEFAULT_RUN_CONFIG, false);
     assert.equal(cfg1.stallTimeoutMs, 300_000);
     assert.equal(cfg1.worktreeNodeModulesMode, "auto");
     assert.equal(cfg1.requireFreshVerifier, true);
@@ -597,11 +602,60 @@ describe("config defaults, IDs, and hashing", () => {
     const nullBudgets = resolveRunConfig({
       scoutToolBudget: null as unknown as undefined,
       verifierToolBudget: null as unknown as undefined,
+      maxTotalSpawns: null as unknown as undefined,
+      maxBudgetUsd: null as unknown as undefined,
     });
     assert.equal(nullBudgets.scoutToolBudget, undefined);
     assert.equal(nullBudgets.verifierToolBudget, undefined);
+    assert.equal(nullBudgets.maxTotalSpawns, undefined);
+    assert.equal(nullBudgets.maxBudgetUsd, undefined);
     assert.equal("scoutToolBudget" in nullBudgets, false);
     assert.equal("verifierToolBudget" in nullBudgets, false);
+    assert.equal("maxTotalSpawns" in nullBudgets, false);
+    assert.equal("maxBudgetUsd" in nullBudgets, false);
+
+    // Valid maxTotalSpawns and maxBudgetUsd preserved
+    const bounded = resolveRunConfig({
+      maxTotalSpawns: 32,
+      maxBudgetUsd: 5.5,
+    });
+    assert.equal(bounded.maxTotalSpawns, 32);
+    assert.equal(bounded.maxBudgetUsd, 5.5);
+
+    // Invalid maxTotalSpawns / maxBudgetUsd throw
+    for (const badSpawns of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER + 1,
+      "32",
+    ]) {
+      assert.throws(
+        () =>
+          resolveRunConfig({
+            maxTotalSpawns: badSpawns as unknown as number,
+          }),
+        /maxTotalSpawns/,
+      );
+    }
+    for (const badBudget of [
+      0,
+      -0.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "5",
+    ]) {
+      assert.throws(
+        () =>
+          resolveRunConfig({
+            maxBudgetUsd: badBudget as unknown as number,
+          }),
+        /maxBudgetUsd/,
+      );
+    }
 
     // soft == hard and hard == 1 are valid
     const edge = resolveRunConfig({

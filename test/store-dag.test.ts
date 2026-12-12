@@ -195,12 +195,16 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
         .prepare("SELECT config_json FROM runs WHERE id = ?")
         .get("legacy-budgets") as { config_json: string };
       const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
-      // New runs omit tool budgets by default
+      // New runs omit optional caps by default
       assert.equal("scoutToolBudget" in parsed, false);
       assert.equal("verifierToolBudget" in parsed, false);
+      assert.equal("maxTotalSpawns" in parsed, false);
+      assert.equal("maxBudgetUsd" in parsed, false);
 
       parsed.scoutToolBudget = { soft: 25, hard: 40 };
       parsed.verifierToolBudget = { soft: 12, hard: 20 };
+      parsed.maxTotalSpawns = 32;
+      parsed.maxBudgetUsd = 5.5;
       rawDb
         .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
         .run(JSON.stringify(parsed), "legacy-budgets");
@@ -213,11 +217,13 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       const run = reopened.getRun()!;
       assert.deepEqual(run.config.scoutToolBudget, { soft: 25, hard: 40 });
       assert.deepEqual(run.config.verifierToolBudget, { soft: 12, hard: 20 });
+      assert.equal(run.config.maxTotalSpawns, 32);
+      assert.equal(run.config.maxBudgetUsd, 5.5);
     } finally {
       reopened.close();
     }
 
-    // Also verify null budgets in persisted config_json resolve cleanly to unlimited
+    // Also verify null/omitted caps in persisted config_json resolve cleanly to unlimited
     const rawDb2 = new DatabaseSync(dbPath);
     try {
       const row = rawDb2
@@ -226,6 +232,8 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
       parsed.scoutToolBudget = null;
       delete parsed.verifierToolBudget;
+      parsed.maxTotalSpawns = null;
+      parsed.maxBudgetUsd = null;
       rawDb2
         .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
         .run(JSON.stringify(parsed), "legacy-budgets");
@@ -238,8 +246,12 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       const run = reopened2.getRun()!;
       assert.equal(run.config.scoutToolBudget, undefined);
       assert.equal(run.config.verifierToolBudget, undefined);
+      assert.equal(run.config.maxTotalSpawns, undefined);
+      assert.equal(run.config.maxBudgetUsd, undefined);
       assert.equal("scoutToolBudget" in run.config, false);
       assert.equal("verifierToolBudget" in run.config, false);
+      assert.equal("maxTotalSpawns" in run.config, false);
+      assert.equal("maxBudgetUsd" in run.config, false);
     } finally {
       reopened2.close();
     }

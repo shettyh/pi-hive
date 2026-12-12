@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
 import { TroopController } from "../src/controller.ts";
+import { checkCeilingsLocked } from "../src/controller/worker-lifecycle.ts";
 import { countFailedAttempts, countInterruptedAttempts } from "../src/dag.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import type { ScoutDraft, SpawnRequest, VerifierVerdict } from "../src/types.ts";
@@ -2779,5 +2780,149 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       });
       assert.equal("soft" in verifierReq!.toolBudget!, false);
     }
+  });
+
+  it("supports unlimited maxTotalSpawns by default and clearing spawn/budget ceilings to unlimited on resume", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "test" },
+      contractsMarkdown: "# Contracts\n- Ceiling clear resume test\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Task 1",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts written"],
+          skipPerMergeVerify: true,
+          skipVerifier: true,
+        },
+        {
+          id: "t2",
+          title: "Task 2",
+          description: "Write src/b.ts",
+          dependsOn: ["t1"],
+          ownedPaths: ["src/b.ts"],
+          acceptanceCriteria: ["src/b.ts written"],
+          skipPerMergeVerify: true,
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({
+            structuredOutput: draft,
+            usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.05 },
+          });
+          return;
+        }
+        if (req.nodeId.startsWith("t1:")) {
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete({
+            usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.05 },
+          });
+          return;
+        }
+        writeRelFile(req.cwd, "src/b.ts", "export const b = 2;\n");
+        handle.complete({
+          usage: { inputTokens: 100, outputTokens: 50, costUsd: 0.05 },
+        });
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Resume clear caps to unlimited",
+      {
+        repoRoot,
+        runner,
+        worktreeManager: wm,
+        config: {
+          maxTotalSpawns: 2, // scout (1) + t1 (2) -> hits spawn_ceiling before t2
+          maxBudgetUsd: 0.10, // scout (0.05) + t1 (0.05) -> hits budget_exceeded before t2
+        },
+      },
+    );
+    controllersToClose.push(controller);
+    await controller.approveAndFreeze(scouted);
+
+    // 1. Pauses on spawn_ceiling before t2
+    const pausedSpawn = await controller.waitUntilSettled();
+    assert.equal(pausedSpawn.status, "paused");
+    assert.equal(pausedSpawn.pauseReason, "spawn_ceiling");
+    assert.equal(controller.store.getTask("t1")!.status, "integrated");
+
+    // Validation rejects bad resume caps
+    await assert.rejects(
+      () => controller.resume({ maxTotalSpawns: 0 }),
+      /positive integer or none\/unlimited/,
+    );
+    await assert.rejects(
+      () => controller.resume({ maxTotalSpawns: 1.5 }),
+      /positive integer or none\/unlimited/,
+    );
+    await assert.rejects(
+      () => controller.resume({ maxBudgetUsd: 0 }),
+      /positive number or none\/unlimited/,
+    );
+    await assert.rejects(
+      () => controller.resume(),
+      /Spawn ceiling still reached.*none\/unlimited/,
+    );
+
+    // 2. Clearing maxTotalSpawns to unlimited (null) unblocks spawn_ceiling -> hits budget_exceeded
+    const afterClearSpawns = await controller.resume({ maxTotalSpawns: null });
+    assert.equal("maxTotalSpawns" in afterClearSpawns.config, false);
+    assert.equal(afterClearSpawns.config.maxTotalSpawns, undefined);
+    const pausedBudget = await controller.waitUntilSettled();
+    assert.equal(pausedBudget.status, "paused");
+    assert.equal(pausedBudget.pauseReason, "budget_exceeded");
+    await assert.rejects(
+      () => controller.resume(),
+      /Budget ceiling still reached.*none\/unlimited/,
+    );
+
+    // 3. Clearing maxBudgetUsd to unlimited (null) unblocks budget_exceeded and finishes run
+    const afterClearBudget = await controller.resume({ maxBudgetUsd: null });
+    assert.equal("maxBudgetUsd" in afterClearBudget.config, false);
+    assert.equal(afterClearBudget.config.maxBudgetUsd, undefined);
+    const completed = await controller.waitUntilSettled();
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.budget.spawnsUsed, 3);
+    assert.equal(controller.store.getTask("t2")!.status, "integrated");
+
+    // 4. checkCeilingsLocked never triggers spawn_ceiling or budget_exceeded when caps are unlimited
+    assert.equal(
+      checkCeilingsLocked({
+        ...completed,
+        budget: { ...completed.budget, spawnsUsed: 1000, estimatedCostUsd: 999 },
+      }),
+      null,
+    );
+    assert.equal(
+      checkCeilingsLocked({
+        ...completed,
+        config: { ...completed.config, maxTotalSpawns: 100 },
+        budget: { ...completed.budget, spawnsUsed: 100 },
+      }),
+      "spawn_ceiling",
+    );
+    assert.equal(
+      checkCeilingsLocked({
+        ...completed,
+        config: { ...completed.config, maxBudgetUsd: 5 },
+        budget: { ...completed.budget, estimatedCostUsd: 5 },
+      }),
+      "budget_exceeded",
+    );
   });
 });

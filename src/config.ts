@@ -50,7 +50,6 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   maxRetriesPerTask: 2,
   maxInterruptionsPerTask: 3,
   maxVerifierRetries: 1,
-  maxTotalSpawns: 32,
   stallTimeoutMs: 300_000,
   perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
@@ -215,8 +214,6 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       DEFAULT_RUN_CONFIG.maxInterruptionsPerTask,
     maxVerifierRetries:
       partial?.maxVerifierRetries ?? DEFAULT_RUN_CONFIG.maxVerifierRetries,
-    maxTotalSpawns:
-      partial?.maxTotalSpawns ?? DEFAULT_RUN_CONFIG.maxTotalSpawns,
     stallTimeoutMs:
       partial?.stallTimeoutMs ?? DEFAULT_RUN_CONFIG.stallTimeoutMs,
     perMergeVerifyCommands: [
@@ -262,7 +259,34 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       "verifierToolBudget",
     );
   }
-  if (partial?.maxBudgetUsd !== undefined) {
+  if (
+    partial?.maxTotalSpawns !== undefined &&
+    partial.maxTotalSpawns !== null
+  ) {
+    if (
+      typeof partial.maxTotalSpawns !== "number" ||
+      !Number.isSafeInteger(partial.maxTotalSpawns) ||
+      partial.maxTotalSpawns < 1
+    ) {
+      throw new Error(
+        `Invalid maxTotalSpawns "${String(partial.maxTotalSpawns)}": expected a positive integer`,
+      );
+    }
+    config.maxTotalSpawns = partial.maxTotalSpawns;
+  }
+  if (
+    partial?.maxBudgetUsd !== undefined &&
+    partial.maxBudgetUsd !== null
+  ) {
+    if (
+      typeof partial.maxBudgetUsd !== "number" ||
+      !Number.isFinite(partial.maxBudgetUsd) ||
+      partial.maxBudgetUsd <= 0
+    ) {
+      throw new Error(
+        `Invalid maxBudgetUsd "${String(partial.maxBudgetUsd)}": expected a positive number`,
+      );
+    }
     config.maxBudgetUsd = partial.maxBudgetUsd;
   }
   if (partial?.worktreeSetupCommand !== undefined) {

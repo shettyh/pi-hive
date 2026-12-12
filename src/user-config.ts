@@ -57,6 +57,7 @@ export type ConfigFieldSpec =
       kind: "int";
       section: ConfigSection;
       min: 0 | 1;
+      clearableWithNone?: boolean;
       shellCommand?: false;
     }
   | {
@@ -124,7 +125,13 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
     kind: "toolBudget",
     section: "execution",
   },
-  { key: "maxTotalSpawns", kind: "int", section: "execution", min: 1 },
+  {
+    key: "maxTotalSpawns",
+    kind: "int",
+    section: "execution",
+    min: 1,
+    clearableWithNone: true,
+  },
   { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
   { key: "autoApply", kind: "boolean", section: "execution" },
   { key: "stallTimeoutMs", kind: "int", section: "execution", min: 1 },
@@ -228,10 +235,10 @@ export interface PersistedTroopConfig {
   workerExecutionMode?: WorkerExecutionMode;
   proposalPolicy?: ProposalPolicy;
   maxConcurrency?: number;
-  maxBudgetUsd?: number;
+  maxBudgetUsd?: number | null;
   scoutToolBudget?: ToolBudget | null;
   verifierToolBudget?: ToolBudget | null;
-  maxTotalSpawns?: number;
+  maxTotalSpawns?: number | null;
   requireFreshVerifier?: boolean;
   autoApply?: boolean;
   stallTimeoutMs?: number;
@@ -416,6 +423,9 @@ function validateFieldValue(
       }
       return value;
     case "int":
+      if (spec.clearableWithNone && value === null) {
+        return null;
+      }
       if (
         typeof value !== "number" ||
         !Number.isSafeInteger(value) ||
@@ -426,6 +436,9 @@ function validateFieldValue(
       }
       return value;
     case "positiveNumber":
+      if (spec.clearableWithNone && value === null) {
+        return null;
+      }
       if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
         throw new Error(
           `${prefix}Invalid "${spec.key}": expected a positive number`,
@@ -751,6 +764,13 @@ function deepMergeRoleModels(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+const CLEARABLE_CAP_KEYS = new Set<keyof RunConfig>([
+  "scoutToolBudget",
+  "verifierToolBudget",
+  "maxTotalSpawns",
+  "maxBudgetUsd",
+]);
+
 export function mergeConfigOverrides(
   base: Partial<RunConfig>,
   cliOverrides?: Partial<RunConfig>,
@@ -794,7 +814,7 @@ export function mergeConfigOverrides(
       continue;
     }
     if (v === undefined || v === null) {
-      if (k === "scoutToolBudget" || k === "verifierToolBudget") {
+      if (CLEARABLE_CAP_KEYS.has(k)) {
         delete (merged as Record<string, unknown>)[k];
       }
       continue;
@@ -1225,13 +1245,25 @@ export function setPersistedConfigKey(
       target[spec.key] = val;
       break;
     }
-    case "int":
-      target[spec.key] = parseIntValue(rawValue, validKey, spec.min);
+    case "int": {
+      const lower = rawValue.trim().toLowerCase();
+      if (
+        spec.clearableWithNone &&
+        (lower === "none" || lower === "unlimited")
+      ) {
+        target[spec.key] = null;
+      } else {
+        target[spec.key] = parseIntValue(rawValue, validKey, spec.min);
+      }
       break;
+    }
     case "positiveNumber": {
       const lower = rawValue.trim().toLowerCase();
-      if (spec.clearableWithNone && (lower === "none" || lower === "unlimited")) {
-        delete target[spec.key];
+      if (
+        spec.clearableWithNone &&
+        (lower === "none" || lower === "unlimited")
+      ) {
+        target[spec.key] = null;
       } else {
         target[spec.key] = parsePositiveNumberValue(rawValue, validKey);
       }

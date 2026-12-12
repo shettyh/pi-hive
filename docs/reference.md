@@ -23,8 +23,8 @@ This document covers all `/troop` subcommands, CLI flags, configuration options,
 | `--no-apply` / `--apply` | `/troop "<goal>"`, `run` | Disable or enable auto-applying completed changes to your current branch |
 | `--yes`, `-y` | `run` | Skip interactive contract confirmation |
 | `--concurrency <n>` | all | Maximum parallel workers |
-| `--max-budget <usd>` | all | Maximum estimated spend in USD before pausing |
-| `--max-spawns <n>` | all | Maximum total subagent spawns per run |
+| `--max-budget <usd\|none>` | all | Optional maximum estimated spend in USD before pausing (default: unlimited) |
+| `--max-spawns <n\|none>` | all | Optional maximum total subagent spawns per run (default: unlimited) |
 | `--scout-tool-budget <soft/hard\|hard\|none>` | all | Optional read/search tool-call cap for `troop-scout` (default: unlimited) |
 | `--verifier-tool-budget <soft/hard\|hard\|none>` | all | Optional read/search tool-call cap for `troop-verifier` (default: unlimited) |
 | `--no-verifier` | all | Skip fresh-context verifier review before merging |
@@ -71,7 +71,7 @@ Pass `--no-apply` per run or set `/troop configure set autoApply false` to alway
 | Command | Description |
 | --- | --- |
 | `/troop pause [--stop-active]` | Pause dispatching (drains active workers unless `--stop-active`) |
-| `/troop resume [--max-budget <usd>] [--max-spawns <n>]` | Resume a paused run, optionally raising budget or spawn limits |
+| `/troop resume [--max-budget <usd\|none>] [--max-spawns <n\|none>]` | Resume a paused run, optionally raising or clearing budget or spawn limits |
 | `/troop proposals [approve\|reject ...]` | List, approve, or reject follow-up tasks proposed by workers |
 | `/troop amend [--manual] [feedback...]` | Update contracts mid-run (via scout or editor) and reconcile affected tasks |
 | `/troop steer <taskId> <message...>` | Send a live steering message to a detached worker (`rpc_detached` mode) |
@@ -114,7 +114,7 @@ Manage settings with `/troop configure`:
 - **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `scoutToolBudget`, `verifierToolBudget`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
 - **Worktree & Verification:** `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
 
-`scoutToolBudget` and `verifierToolBudget` default to **unlimited** (no tool-call cap passed to `pi-subagents`). Configure either key with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`), or `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
+`maxBudgetUsd`, `maxTotalSpawns`, `scoutToolBudget`, and `verifierToolBudget` all default to **unlimited** (no cap enforced unless configured). Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `maxTotalSpawns` with a positive integer (e.g. `32`), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). All four caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
 
 ### Project Command Trust
 

@@ -60,8 +60,8 @@ export interface PauseOptions {
 }
 
 export interface ResumeOptions {
-  maxBudgetUsd?: number;
-  maxTotalSpawns?: number;
+  maxBudgetUsd?: number | null;
+  maxTotalSpawns?: number | null;
   worktreeSetupCommand?: string;
 }
 

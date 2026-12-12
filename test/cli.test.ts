@@ -463,6 +463,57 @@ describe("tokenizeArgs & parseTroopCommand", () => {
       "error",
     );
 
+    // Per-run --max-spawns and --max-budget flags (space, =, none/unlimited, validation)
+    assert.deepEqual(
+      parseTroopCommand(
+        'plan --max-spawns=25 --max-budget 12.5 "Bounded caps"',
+      ),
+      {
+        kind: "plan",
+        goal: "Bounded caps",
+        configOverrides: {
+          maxTotalSpawns: 25,
+          maxBudgetUsd: 12.5,
+        },
+      },
+    );
+    const runCapsCleared = parseTroopCommand(
+      'run --yes --max-spawns=none --max-budget UNLIMITED "Unbounded caps"',
+    );
+    assert.equal(runCapsCleared.kind, "run");
+    if (runCapsCleared.kind === "run") {
+      assert.equal("maxTotalSpawns" in runCapsCleared.configOverrides, true);
+      assert.equal(runCapsCleared.configOverrides.maxTotalSpawns, undefined);
+      assert.equal("maxBudgetUsd" in runCapsCleared.configOverrides, true);
+      assert.equal(runCapsCleared.configOverrides.maxBudgetUsd, undefined);
+    }
+    assert.equal(parseTroopCommand('plan --max-spawns 0 "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --max-spawns=1.5 "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --max-spawns= "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --max-budget 0 "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --max-budget=-2 "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --max-budget= "Bad"').kind, "error");
+
+    // Resume --max-budget and --max-spawns (= form, none/unlimited -> null, omitted -> absent)
+    assert.deepEqual(
+      parseTroopCommand("resume --max-budget=15.5 --max-spawns=50"),
+      { kind: "resume", maxBudgetUsd: 15.5, maxTotalSpawns: 50 },
+    );
+    assert.deepEqual(
+      parseTroopCommand("resume --max-budget none --max-spawns=UNLIMITED"),
+      { kind: "resume", maxBudgetUsd: null, maxTotalSpawns: null },
+    );
+    const resumeClearSpawnsOnly = parseTroopCommand("resume --max-spawns none");
+    assert.deepEqual(resumeClearSpawnsOnly, {
+      kind: "resume",
+      maxTotalSpawns: null,
+    });
+    assert.equal("maxBudgetUsd" in resumeClearSpawnsOnly, false);
+    assert.equal(parseTroopCommand("resume --max-spawns 0").kind, "error");
+    assert.equal(parseTroopCommand("resume --max-spawns=").kind, "error");
+    assert.equal(parseTroopCommand("resume --max-budget=0").kind, "error");
+    assert.equal(parseTroopCommand("resume --max-budget=").kind, "error");
+
     // Per-run role model & thinking flags on plan and run
     const planWithModels = parseTroopCommand(
       'plan --scout-model anthropic/claude-opus-4:high --worker-model=ollama/qwen2.5:32b --worker-thinking medium --verifier-model openai/gpt-5:xhigh "Split modules"',
@@ -593,6 +644,41 @@ describe("Status, widget, contract review & editor formatters", () => {
       }),
     );
     assert.match(zeroUsageReport, /Budget: \$0\.00 \| Tokens:/);
+    assert.match(zeroUsageReport, /Spawns: 0\/20/);
+
+    // Unlimited maxTotalSpawns omits "/M" in status and widget (no "/undefined" or "/null")
+    const unlimitedSpawnsSnap = makeSnapshot({
+      run: makeRun({
+        budget: {
+          spawnsUsed: 7,
+          inputTokens: 1200,
+          outputTokens: 300,
+          estimatedCostUsd: 0.25,
+        },
+        config: resolveRunConfig({}),
+      }),
+    });
+    const unlimitedSpawnsStatus = formatStatusReport(unlimitedSpawnsSnap);
+    assert.match(unlimitedSpawnsStatus, /Spawns: 7$/m);
+    assert.equal(unlimitedSpawnsStatus.includes("undefined"), false);
+    assert.equal(unlimitedSpawnsStatus.includes("null"), false);
+
+    const unlimitedSpawnsWidget = formatWidgetLines(unlimitedSpawnsSnap);
+    assert.match(unlimitedSpawnsWidget[2], /spawns 7 · bb/);
+    assert.equal(unlimitedSpawnsWidget[2].includes("undefined"), false);
+
+    const spawnPausedStatus = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "spawn_ceiling" }),
+      }),
+    );
+    assert.match(spawnPausedStatus, /--max-spawns <n\|none>/);
+    const budgetPausedStatus = formatStatusReport(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "budget_exceeded" }),
+      }),
+    );
+    assert.match(budgetPausedStatus, /--max-budget <usd\|none>/);
 
     const help = formatHelpText();
     assert.match(help, /\/troop "<goal>"/);
@@ -615,6 +701,8 @@ describe("Status, widget, contract review & editor formatters", () => {
       saveGlobalConfig(
         {
           maxConcurrency: 6,
+          maxBudgetUsd: 10,
+          maxTotalSpawns: 40,
           scoutToolBudget: { soft: 25, hard: 40 },
           verifierToolBudget: { hard: 20 },
           roleModels: {
@@ -625,6 +713,8 @@ describe("Status, widget, contract review & editor formatters", () => {
       );
       saveProjectConfig(repoRoot, {
         proposalPolicy: "auto_admit",
+        maxBudgetUsd: null,
+        maxTotalSpawns: null,
         verifierToolBudget: null,
         worktreeSetupCommand: "npm ci --offline",
         finalVerifyCommands: ["npm test"],
@@ -635,6 +725,8 @@ describe("Status, widget, contract review & editor formatters", () => {
       assert.match(formatted, /worker\.model: anthropic\/claude-sonnet-4 \[global\]/);
       assert.match(formatted, /worker\.thinking: high \[global\]/);
       assert.match(formatted, /maxConcurrency: 6 \[global\]/);
+      assert.match(formatted, /maxBudgetUsd: \(unlimited\) \[project\]/);
+      assert.match(formatted, /maxTotalSpawns: \(unlimited\) \[project\]/);
       assert.match(formatted, /scoutToolBudget: 25\/40 \[global\]/);
       assert.match(formatted, /verifierToolBudget: \(unlimited\) \[project\]/);
       assert.equal(formatted.includes("[object Object]"), false);
@@ -1505,6 +1597,16 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     assert.ok(notifications.some((n) => /Refactor storage layer/.test(n.message)));
 
     await troopCmd.handler("resume --max-budget 10 --max-spawns 40", ctx);
+    await troopCmd.handler("resume --max-budget=none --max-spawns unlimited", ctx);
+    const resumeCalls = calls.filter((c) => c.method === "resume");
+    assert.deepEqual(resumeCalls[0]?.args[0], {
+      maxBudgetUsd: 10,
+      maxTotalSpawns: 40,
+    });
+    assert.deepEqual(resumeCalls[1]?.args[0], {
+      maxBudgetUsd: null,
+      maxTotalSpawns: null,
+    });
     await troopCmd.handler("pause --stop-active", ctx);
     await troopCmd.handler("retry t1", ctx);
     await troopCmd.handler("skip t2 --unblock-dependents", ctx);
@@ -2711,41 +2813,56 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     // Reset cleared project config
     assert.deepEqual(loadProjectConfig(repoRoot), {});
 
-    // 3. Tool budgets in direct /troop configure and TUI wizard (no "[object Object]", prefill round-trip, project none override)
+    // 3. Optional caps (tool budgets, maxTotalSpawns, maxBudgetUsd) in direct /troop configure and TUI wizard
     await troopCmd.handler("configure set scoutToolBudget 25/40", cDirect.ctx);
     await troopCmd.handler("configure set verifierToolBudget 15", cDirect.ctx);
+    await troopCmd.handler("configure set maxTotalSpawns 40", cDirect.ctx);
+    await troopCmd.handler("configure set maxBudgetUsd 12.5", cDirect.ctx);
     await troopCmd.handler("configure set scoutToolBudget none --project", cDirect.ctx);
+    await troopCmd.handler("configure set maxTotalSpawns none --project", cDirect.ctx);
+    await troopCmd.handler("configure set maxBudgetUsd unlimited --project", cDirect.ctx);
     await troopCmd.handler("configure show", cDirect.ctx);
     const lastShow = cDirect.notifications[cDirect.notifications.length - 1]!.message;
     assert.match(lastShow, /scoutToolBudget: \(unlimited\) \[project\]/);
     assert.match(lastShow, /verifierToolBudget: 15 \[global\]/);
+    assert.match(lastShow, /maxTotalSpawns: \(unlimited\) \[project\]/);
+    assert.match(lastShow, /maxBudgetUsd: \(unlimited\) \[project\]/);
     assert.equal(lastShow.includes("[object Object]"), false);
 
-    // TUI wizard displays "25/40" / "unlimited" cleanly and prefills round-trippable strings
+    // TUI wizard displays "25/40" / "40" / "12.5" / "unlimited" cleanly and prefills round-trippable strings
     const cBudgetWiz = makeFakeCtx({
       hasUI: true,
       selects: [
-        // Global -> Execution & Guardrails -> edit scoutToolBudget (currently 25/40) -> update to 30/50
+        // Global -> Execution & Guardrails -> edit scoutToolBudget (25/40) -> 30/50, maxTotalSpawns (40) -> 60
         "Execution & Guardrails",
         "scoutToolBudget (25/40)",
+        "maxTotalSpawns (40)",
         "Back",
-        // Switch to project -> Execution & Guardrails -> inspect scoutToolBudget (currently unlimited) -> clear to unset
+        // Switch to project -> Execution & Guardrails -> inspect unlimited overrides -> clear to unset
         "Switch scope -> project (.pi/troop.json)",
         "Execution & Guardrails",
         "scoutToolBudget (unlimited)",
+        "maxTotalSpawns (unlimited)",
+        "maxBudgetUsd (unlimited)",
         "Back",
         "Done",
       ],
-      inputs: ["30/50", ""],
+      inputs: ["30/50", "60", "", "", "unlimited"],
     });
     await troopCmd.handler("configure", cBudgetWiz.ctx);
     assert.equal(cBudgetWiz.inputCalls[0]?.prefill, "25/40");
-    assert.equal(cBudgetWiz.inputCalls[1]?.prefill, "unlimited");
+    assert.equal(cBudgetWiz.inputCalls[1]?.prefill, "40");
+    assert.equal(cBudgetWiz.inputCalls[2]?.prefill, "unlimited");
+    assert.equal(cBudgetWiz.inputCalls[3]?.prefill, "unlimited");
+    assert.equal(cBudgetWiz.inputCalls[4]?.prefill, "unlimited");
     assert.deepEqual(loadGlobalConfig(userConfigOpts).scoutToolBudget, {
       soft: 30,
       hard: 50,
     });
+    assert.equal(loadGlobalConfig(userConfigOpts).maxTotalSpawns, 60);
     assert.equal("scoutToolBudget" in loadProjectConfig(repoRoot), false);
+    assert.equal("maxTotalSpawns" in loadProjectConfig(repoRoot), false);
+    assert.equal(loadProjectConfig(repoRoot).maxBudgetUsd, null);
     for (const sc of cBudgetWiz.selectCalls) {
       for (const opt of sc.options) {
         assert.equal(opt.includes("[object Object]"), false);

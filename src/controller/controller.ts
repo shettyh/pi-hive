@@ -679,18 +679,31 @@ export class TroopController {
       }
 
       const nextConfig: RunConfig = { ...run.config };
-      if (opts?.maxBudgetUsd !== undefined) {
-        if (!Number.isFinite(opts.maxBudgetUsd) || opts.maxBudgetUsd <= 0) {
-          throw new Error("--max-budget must be a positive number");
+      if (opts?.maxBudgetUsd === null) {
+        delete nextConfig.maxBudgetUsd;
+      } else if (opts?.maxBudgetUsd !== undefined) {
+        if (
+          typeof opts.maxBudgetUsd !== "number" ||
+          !Number.isFinite(opts.maxBudgetUsd) ||
+          opts.maxBudgetUsd <= 0
+        ) {
+          throw new Error(
+            "--max-budget must be a positive number or none/unlimited",
+          );
         }
         nextConfig.maxBudgetUsd = opts.maxBudgetUsd;
       }
-      if (opts?.maxTotalSpawns !== undefined) {
+      if (opts?.maxTotalSpawns === null) {
+        delete nextConfig.maxTotalSpawns;
+      } else if (opts?.maxTotalSpawns !== undefined) {
         if (
-          !Number.isInteger(opts.maxTotalSpawns) ||
+          typeof opts.maxTotalSpawns !== "number" ||
+          !Number.isSafeInteger(opts.maxTotalSpawns) ||
           opts.maxTotalSpawns < 1
         ) {
-          throw new Error("--max-spawns must be a positive integer");
+          throw new Error(
+            "--max-spawns must be a positive integer or none/unlimited",
+          );
         }
         nextConfig.maxTotalSpawns = opts.maxTotalSpawns;
       }
@@ -708,15 +721,16 @@ export class TroopController {
         run.budget.estimatedCostUsd >= nextConfig.maxBudgetUsd
       ) {
         throw new Error(
-          `Budget ceiling still reached ($${run.budget.estimatedCostUsd.toFixed(4)} >= $${nextConfig.maxBudgetUsd}). Pass --max-budget <usd> greater than current spend to resume.`,
+          `Budget ceiling still reached ($${run.budget.estimatedCostUsd.toFixed(4)} >= $${nextConfig.maxBudgetUsd}). Pass --max-budget <usd|none> greater than current spend (or none/unlimited) to resume.`,
         );
       }
       if (
         run.pauseReason === "spawn_ceiling" &&
+        nextConfig.maxTotalSpawns !== undefined &&
         run.budget.spawnsUsed >= nextConfig.maxTotalSpawns
       ) {
         throw new Error(
-          `Spawn ceiling still reached (${run.budget.spawnsUsed} >= ${nextConfig.maxTotalSpawns}). Pass --max-spawns <n> greater than ${run.budget.spawnsUsed} to resume.`,
+          `Spawn ceiling still reached (${run.budget.spawnsUsed} >= ${nextConfig.maxTotalSpawns}). Pass --max-spawns <n|none> greater than ${run.budget.spawnsUsed} (or none/unlimited) to resume.`,
         );
       }
 

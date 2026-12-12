@@ -505,8 +505,21 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = unsetPersistedConfigKey(cfg, "scout.thinking");
     assert.equal(cfg.roleModels?.["troop-scout"], undefined);
 
+    // Explicit unlimited ("none"/"unlimited") persists null; unset deletes key
+    cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "none");
+    assert.equal(cfg.maxBudgetUsd, null);
+    cfg = setPersistedConfigKey(cfg, "maxBudgetUsd", "UNLIMITED");
+    assert.equal(cfg.maxBudgetUsd, null);
+    cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "none");
+    assert.equal(cfg.maxTotalSpawns, null);
+    cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "UNLIMITED");
+    assert.equal(cfg.maxTotalSpawns, null);
+    assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
+
     cfg = unsetPersistedConfigKey(cfg, "maxBudgetUsd");
+    cfg = unsetPersistedConfigKey(cfg, "maxTotalSpawns");
     assert.equal("maxBudgetUsd" in cfg, false);
+    assert.equal("maxTotalSpawns" in cfg, false);
 
     // Tool budgets: JSON syntax, explicit unlimited ("none"/"unlimited"), and unset
     cfg = setPersistedConfigKey(cfg, "scoutToolBudget", '{"soft": 10, "hard": 30}');
@@ -525,7 +538,17 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.throws(() => setPersistedConfigKey(cfg, "nope", "1"), /Unknown config key/);
     assert.throws(() => unsetPersistedConfigKey(cfg, "nope"), /Unknown config key/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxConcurrency", "0"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "maxConcurrency", "none"), /integer/);
+    assert.throws(
+      () => validatePersistedConfig({ maxConcurrency: null }, { scope: "global" }),
+      /maxConcurrency/,
+    );
+    assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "0"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "-2"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "3.5"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "0"), /positive number/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "-5"), /positive number/);
+    assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "Infinity"), /positive number/);
     assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "0"), /positive integer/);
     assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "-10"), /tool budget/);
     assert.throws(() => setPersistedConfigKey(cfg, "scoutToolBudget", "0/20"), /positive integer/);
@@ -614,6 +637,80 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     });
     assert.equal("scoutToolBudget" in cliCleared, false);
     assert.deepEqual(cliCleared.verifierToolBudget, { soft: 10, hard: 18 });
+  });
+
+  it("defaults maxTotalSpawns and maxBudgetUsd to unlimited and supports project null overrides, unset inheritance, and CLI clearing", () => {
+    const tmp = makeTempDir();
+    const homeDir = path.join(tmp, "home");
+    const repoRoot = path.join(tmp, "repo");
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const opts = { homeDir, env: {} };
+
+    // 1. Default: both unlimited (undefined, omitted)
+    const defEff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(defEff.config.maxTotalSpawns, undefined);
+    assert.equal(defEff.config.maxBudgetUsd, undefined);
+    assert.equal("maxTotalSpawns" in defEff.config, false);
+    assert.equal("maxBudgetUsd" in defEff.config, false);
+    assert.equal(defEff.sources.maxTotalSpawns, "default");
+    assert.equal(defEff.sources.maxBudgetUsd, "default");
+
+    // 2. Global configured caps apply cleanly
+    saveGlobalConfig(
+      {
+        maxTotalSpawns: 32,
+        maxBudgetUsd: 10,
+      },
+      opts,
+    );
+    const globEff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(globEff.config.maxTotalSpawns, 32);
+    assert.equal(globEff.config.maxBudgetUsd, 10);
+    assert.equal(globEff.sources.maxTotalSpawns, "global");
+    assert.equal(globEff.sources.maxBudgetUsd, "global");
+
+    // 3. Project can override global caps back to unlimited (persisted as null via "none"/"unlimited")
+    let projCfg: PersistedTroopConfig = {};
+    projCfg = setPersistedConfigKey(projCfg, "maxTotalSpawns", "none");
+    projCfg = setPersistedConfigKey(projCfg, "maxBudgetUsd", "unlimited");
+    assert.equal(projCfg.maxTotalSpawns, null);
+    assert.equal(projCfg.maxBudgetUsd, null);
+    saveProjectConfig(repoRoot, projCfg);
+
+    const projEff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(projEff.config.maxTotalSpawns, undefined);
+    assert.equal(projEff.config.maxBudgetUsd, undefined);
+    assert.equal("maxTotalSpawns" in projEff.config, false);
+    assert.equal("maxBudgetUsd" in projEff.config, false);
+    assert.equal("maxTotalSpawns" in projEff.overrides, false);
+    assert.equal("maxBudgetUsd" in projEff.overrides, false);
+    assert.equal(projEff.sources.maxTotalSpawns, "project");
+    assert.equal(projEff.sources.maxBudgetUsd, "project");
+
+    // 4. Unsetting project keys restores global inheritance
+    projCfg = unsetPersistedConfigKey(projCfg, "maxTotalSpawns");
+    projCfg = unsetPersistedConfigKey(projCfg, "maxBudgetUsd");
+    saveProjectConfig(repoRoot, projCfg);
+    const inheritedEff = loadEffectiveConfig(repoRoot, opts);
+    assert.equal(inheritedEff.config.maxTotalSpawns, 32);
+    assert.equal(inheritedEff.config.maxBudgetUsd, 10);
+    assert.equal(inheritedEff.sources.maxTotalSpawns, "global");
+    assert.equal(inheritedEff.sources.maxBudgetUsd, "global");
+
+    // 5. CLI override can clear configured caps back to unlimited via explicit undefined or null
+    const cliCleared = mergeConfigOverrides(inheritedEff.overrides, {
+      maxTotalSpawns: undefined,
+      maxBudgetUsd: undefined,
+    });
+    assert.equal("maxTotalSpawns" in cliCleared, false);
+    assert.equal("maxBudgetUsd" in cliCleared, false);
+
+    const cliClearedNull = mergeConfigOverrides(inheritedEff.overrides, {
+      maxTotalSpawns: null as unknown as undefined,
+      maxBudgetUsd: null as unknown as undefined,
+    });
+    assert.equal("maxTotalSpawns" in cliClearedNull, false);
+    assert.equal("maxBudgetUsd" in cliClearedNull, false);
   });
 
   it("deep-clones plain-object base fields in mergeConfigOverrides and parses shell/glob lists starting with '['", () => {

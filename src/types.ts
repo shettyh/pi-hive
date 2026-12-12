@@ -64,7 +64,7 @@ export interface RunConfig {
   maxVerifierRetries: number;
   scoutToolBudget?: ToolBudget;
   verifierToolBudget?: ToolBudget;
-  maxTotalSpawns: number;
+  maxTotalSpawns?: number;
   stallTimeoutMs: number;
   maxBudgetUsd?: number;
   perMergeVerifyCommands: string[];

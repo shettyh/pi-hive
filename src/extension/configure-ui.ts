@@ -124,12 +124,12 @@ const FIELD_HINTS: Record<PersistedFieldKey, string> = {
   workerExecutionMode: "worker execution backend",
   proposalPolicy: "worker task proposal admission policy",
   maxConcurrency: "positive integer max parallel workers",
-  maxBudgetUsd: "positive USD cap (or none)",
+  maxBudgetUsd: "positive USD cap, or none/unlimited",
   scoutToolBudget:
     "scout read/search tool call cap: <soft>/<hard>, <hard>, or none/unlimited",
   verifierToolBudget:
     "verifier read/search tool call cap: <soft>/<hard>, <hard>, or none/unlimited",
-  maxTotalSpawns: "positive integer max total spawns per run",
+  maxTotalSpawns: "positive integer max total spawns per run, or none/unlimited",
   requireFreshVerifier: "require fresh-context verifier before merge",
   autoApply: "auto-apply completed swarm changes to current branch",
   stallTimeoutMs: "positive integer milliseconds before stall detection",
