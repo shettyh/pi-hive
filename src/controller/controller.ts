@@ -6,6 +6,7 @@ import {
   generateRunId,
 } from "../config.ts";
 import {
+  isFailureOutcome,
   isMergeEligible,
   recomputeTaskStates,
   selectNextMergeTask,
@@ -27,11 +28,14 @@ import type {
   RunConfig,
   RunnerAdapter,
   ScoutDraft,
+  SteerTaskResult,
   SwarmRun,
   TaskInspection,
   TaskNode,
+  TroopCompletionSummary,
   TroopEvent,
   TroopStatusSnapshot,
+  UndoApplyResult,
 } from "../types.ts";
 import {
   WorktreeManager,
@@ -73,6 +77,7 @@ import {
   type PinnedRunIntegrity,
   type PinnedTaskFlags,
   type ResumeOptions,
+  type RetryTaskOptions,
   type SkipTaskOptions,
   type TroopControllerOptions,
 } from "./types.ts";
@@ -289,10 +294,21 @@ export class TroopController {
     const store = new TroopStore(worktree.repoRoot, runId);
     const controller = new TroopController(runId, store, worktree, opts);
 
+    const targetBranch = await worktree.getCurrentBranch();
+    const runnerWithCaps = opts.runner as RunnerAdapter & {
+      supportsRpcSuppressNotify?: () => boolean;
+    };
+    const effectiveConfig: Partial<RunConfig> | undefined =
+      opts.config?.workerExecutionMode === undefined &&
+      runnerWithCaps.supportsRpcSuppressNotify?.() === true
+        ? { ...opts.config, workerExecutionMode: "rpc_detached" }
+        : opts.config;
+
     const run = store.createRun({
       goal: trimmedGoal,
       baseCommit: worktree.headCommit,
-      config: opts.config,
+      targetBranch,
+      config: effectiveConfig,
       status: "scouting",
       contractVersion: 0,
       contractSha256: "",
@@ -751,8 +767,9 @@ export class TroopController {
     return resumed;
   }
 
-  async retryTask(taskId: string): Promise<TaskNode> {
-    return this.withLock(async () => {
+  async retryTask(taskId: string, opts?: RetryTaskOptions): Promise<TaskNode> {
+    let shouldKickLoop = false;
+    const updated = await this.withLock(async () => {
       const run = this.requireRun();
       const task = this.store.getTask(taskId);
       if (!task) throw new Error(`Unknown task "${taskId}"`);
@@ -766,6 +783,7 @@ export class TroopController {
         );
       }
 
+      const trimmedHint = opts?.hint?.trim();
       const latestAttempt =
         task.attempts.length > 0
           ? task.attempts[task.attempts.length - 1]
@@ -784,7 +802,10 @@ export class TroopController {
 
       await this.worktree.rollbackWorkerWorktree(this.runId, task.id, targetSha);
 
-      const updated = this.store.transaction(() => {
+      const next = this.store.transaction(() => {
+        if (trimmedHint) {
+          this.store.appendTaskSteeringNote(task.id, trimmedHint);
+        }
         if (task.status === "queued_for_merge") {
           const nextAttemptNum = nextAttemptNumber(task);
           this.store.discardAttemptBlackboard(task.id, nextAttemptNum, false);
@@ -826,11 +847,26 @@ export class TroopController {
         taskId: task.id,
         from: task.status,
         to: "ready",
-        reason: `Manual /troop retry (reset budget after attempt #${latestAttemptNum})`,
+        reason: trimmedHint
+          ? `Manual /troop retry with hint (reset budget after attempt #${latestAttemptNum})`
+          : `Manual /troop retry (reset budget after attempt #${latestAttemptNum})`,
       });
+      if (trimmedHint) {
+        this.appendAudit({
+          type: "worker_steered",
+          taskId: task.id,
+          message: trimmedHint,
+          mode: "retry_with_note",
+        });
+      }
       this.emitStateChange();
-      return updated;
+      shouldKickLoop = run.status === "running";
+      return next;
     });
+    if (shouldKickLoop) {
+      this.scheduleTick();
+    }
+    return updated;
   }
 
   async skipTask(taskId: string, opts?: SkipTaskOptions): Promise<TaskNode> {
@@ -1004,19 +1040,135 @@ export class TroopController {
     mode: ApplyIntegrationMode,
     branchName?: string,
   ): Promise<ApplyIntegrationResult> {
-    const run = this.requireRun();
-    if (run.status !== "completed") {
-      return {
-        ok: false,
+    return this.withLock(async () => {
+      const run = this.requireRun();
+      if (run.status !== "completed") {
+        return {
+          ok: false,
+          mode,
+          error: `Run "${this.runId}" is "${run.status}"; only completed runs can be applied.`,
+        };
+      }
+      const effectiveBranchName =
+        mode === "auto"
+          ? (branchName ?? `troop/result-${this.runId}`)
+          : branchName;
+      const res = await this.worktree.applyIntegration(
+        integrationRef(this.runId),
         mode,
-        error: `Run "${this.runId}" is "${run.status}"; only completed runs can be applied.`,
+        effectiveBranchName,
+      );
+      if (res.ok) {
+        const strategy =
+          res.strategyUsed ?? (mode === "auto" ? undefined : mode);
+        const landedOnCheckout =
+          strategy === "ff" ||
+          strategy === "merge" ||
+          strategy === "cherry-pick";
+        if (landedOnCheckout && res.preApplyHeadSha && res.appliedHeadSha) {
+          this.store.updateRun({
+            targetBranch: res.targetBranch ?? null,
+            preApplyHeadSha: res.preApplyHeadSha,
+            appliedHeadSha: res.appliedHeadSha,
+          });
+        }
+        this.appendAudit({
+          type: "run_applied",
+          mode: res.mode,
+          ...(strategy ? { strategyUsed: strategy } : {}),
+          ...(res.targetBranch ? { targetBranch: res.targetBranch } : {}),
+          ...(res.branchName ? { branchName: res.branchName } : {}),
+          ...(res.preApplyHeadSha
+            ? { preApplyHeadSha: res.preApplyHeadSha }
+            : {}),
+          ...(res.appliedHeadSha ? { appliedHeadSha: res.appliedHeadSha } : {}),
+          ...(res.fallbackReason ? { fallbackReason: res.fallbackReason } : {}),
+        });
+        this.emitStateChange();
+      }
+      return res;
+    });
+  }
+
+  async undo(): Promise<UndoApplyResult> {
+    return this.withLock(async () => {
+      const run = this.requireRun();
+      const preSha = run.preApplyHeadSha;
+      const appliedSha = run.appliedHeadSha;
+
+      if (!preSha || !appliedSha) {
+        return {
+          ok: false,
+          error:
+            "Cannot undo: no applied commit range is recorded for this run (it was not landed directly onto a branch or was already undone).",
+        };
+      }
+
+      const manualCommand = `git revert ${preSha}..${appliedSha}`;
+
+      const currentBranch = await this.worktree.getCurrentBranch();
+      if (run.targetBranch) {
+        if (!currentBranch) {
+          return {
+            ok: false,
+            error: `Cannot undo: repository is on detached HEAD (expected branch "${run.targetBranch}").`,
+            manualCommand,
+          };
+        }
+        if (currentBranch !== run.targetBranch) {
+          return {
+            ok: false,
+            error: `Cannot undo: checked-out branch is "${currentBranch}", expected "${run.targetBranch}".`,
+            manualCommand,
+          };
+        }
+      }
+
+      const headSha = await this.worktree.resolveRef("HEAD");
+      if (!headSha || headSha !== appliedSha) {
+        return {
+          ok: false,
+          error: `Cannot undo: HEAD is at ${headSha ? headSha.slice(0, 8) : "unknown"}, expected applied commit ${appliedSha.slice(0, 8)} (newer commits exist on this branch).`,
+          manualCommand,
+        };
+      }
+
+      const isClean = await this.worktree.isWorkingTreeClean();
+      if (!isClean) {
+        return {
+          ok: false,
+          error:
+            "Cannot undo: working tree has uncommitted changes. Commit or stash them first.",
+          manualCommand,
+        };
+      }
+
+      const resolvedPre = await this.worktree.resolveRef(`${preSha}^{commit}`);
+      if (!resolvedPre) {
+        return {
+          ok: false,
+          error: `Cannot undo: pre-apply commit ${preSha.slice(0, 8)} is not reachable in git.`,
+          manualCommand,
+        };
+      }
+
+      await this.worktree.resetHard(resolvedPre);
+      this.store.updateRun({ appliedHeadSha: null });
+      this.appendAudit({
+        type: "run_undone",
+        revertedFromSha: appliedSha,
+        restoredHeadSha: resolvedPre,
+        ...(currentBranch ? { branchName: currentBranch } : {}),
+      });
+      this.emitStateChange();
+
+      return {
+        ok: true,
+        revertedFromSha: appliedSha,
+        restoredHeadSha: resolvedPre,
+        ...(currentBranch ? { branchName: currentBranch } : {}),
       };
-    }
-    return this.worktree.applyIntegration(
-      integrationRef(this.runId),
-      mode,
-      branchName,
-    );
+    });
   }
 
   listProposals(status?: ProposalStatus): ProposalSpliceDiagnostics[] {
@@ -1154,49 +1306,230 @@ export class TroopController {
     return rejected;
   }
 
-  async steerTask(taskId: string, message: string): Promise<void> {
+  async steerTask(taskId: string, message: string): Promise<SteerTaskResult> {
     const trimmed = message.trim();
     if (!trimmed) {
       throw new Error("Steer message must be a non-empty string");
     }
-    const currentRun = this.requireRun();
-    if (currentRun.config.workerExecutionMode !== "rpc_detached") {
-      throw new Error(
-        `Cannot steer task "${taskId}" in workerExecutionMode "${currentRun.config.workerExecutionMode}" (requires "rpc_detached")`,
-      );
-    }
-    if (!this.runner.supportsSteer) {
-      throw new Error(
-        'Active runner does not support live steer (start run with workerExecutionMode: "rpc_detached")',
-      );
-    }
 
-    const runnerRunId = await this.withLock(async () => {
+    type SteerPlan =
+      | { kind: "live"; runnerRunId: string }
+      | {
+          kind: "restart_running";
+          runnerRunId?: string;
+          currentAttempt: number;
+          rollbackSha: string;
+        }
+      | { kind: "done"; result: SteerTaskResult };
+
+    let shouldKickLoop = false;
+    const plan = await this.withLock<SteerPlan>(async () => {
+      const run = this.requireRun();
       const task = this.store.getTask(taskId);
       if (!task) throw new Error(`Unknown task "${taskId}"`);
-      if (task.status !== "running") {
-        throw new Error(
-          `Cannot steer task "${taskId}" in status "${task.status}" (must be running)`,
-        );
+
+      if (task.status === "running") {
+        const canLiveSteer =
+          run.config.workerExecutionMode === "rpc_detached" &&
+          this.runner.supportsSteer;
+        const activeRunId =
+          task.activeRunId ?? this.sessions.findActiveRunIdForTask(taskId);
+
+        if (canLiveSteer && activeRunId) {
+          return { kind: "live", runnerRunId: activeRunId };
+        }
+
+        // Delegation / non-live-steerable fallback:
+        // Detach active worker BEFORE stopping so any stopped/late event from the
+        // cancelled worker cannot race or burn failure/interruption escalation.
+        const detachedMeta = this.sessions.detachActiveWorkerForTask(taskId);
+        const runnerRunId = activeRunId ?? detachedMeta?.runnerRunId;
+        const currentAttempt = detachedMeta?.attempt ?? nextAttemptNumber(task);
+        const rollbackSha =
+          task.attemptBaseSha ??
+          detachedMeta?.attemptBaseSha ??
+          this.pinned?.expectedIntegrationSha ??
+          run.expectedIntegrationSha;
+
+        this.store.transaction(() => {
+          this.store.revokeAttemptTokens(task.id, currentAttempt);
+          this.store.appendTaskSteeringNote(task.id, trimmed);
+        });
+
+        return {
+          kind: "restart_running",
+          runnerRunId,
+          currentAttempt,
+          rollbackSha,
+        };
       }
-      const activeRunId =
-        task.activeRunId ?? this.sessions.findActiveRunIdForTask(taskId);
-      if (!activeRunId) {
-        throw new Error(
-          `Cannot steer task "${taskId}": runner runId is not yet assigned`,
-        );
+
+      if (
+        task.status === "pending" ||
+        task.status === "ready" ||
+        task.status === "blocked"
+      ) {
+        this.store.appendTaskSteeringNote(task.id, trimmed);
+        this.appendAudit({
+          type: "worker_steered",
+          taskId,
+          message: trimmed,
+          mode: "queued_note",
+        });
+        this.emitStateChange();
+        return {
+          kind: "done",
+          result: { mode: "queued_note", taskId, message: trimmed },
+        };
       }
-      return activeRunId;
+
+      if (task.status === "failed") {
+        const latestAttempt =
+          task.attempts.length > 0
+            ? task.attempts[task.attempts.length - 1]
+            : undefined;
+        const latestAttemptNum = latestAttempt?.attempt ?? 0;
+        const integrationSha =
+          this.pinned?.expectedIntegrationSha ?? run.expectedIntegrationSha;
+        const staleContract =
+          (task.activeContractVersion ?? 0) < run.contractVersion;
+        const wasRebaseConflict = latestAttempt?.outcome === "rebase_conflict";
+        const targetSha =
+          staleContract || wasRebaseConflict
+            ? integrationSha
+            : (task.attemptBaseSha ?? integrationSha);
+
+        await this.worktree.rollbackWorkerWorktree(this.runId, task.id, targetSha);
+
+        this.store.transaction(() => {
+          this.store.appendTaskSteeringNote(task.id, trimmed);
+          if (staleContract) {
+            this.store.setTaskRetryContext(task.id, {
+              contractAmendedNote: `Contract amended to v${run.contractVersion}; prior attempt diagnostics cleared and worktree reset to current integration.`,
+            });
+          }
+          if (this.store.getLastEscalatedTaskId() === task.id) {
+            this.store.setLastEscalatedTaskId(null);
+          }
+          this.store.updateTask(task.id, {
+            status: "ready",
+            retryResetAttempt: latestAttemptNum,
+            attemptBaseSha: targetSha,
+            activeContractVersion: staleContract
+              ? null
+              : task.activeContractVersion,
+            activeRunId: null,
+            pendingSpawnRequestId: null,
+            candidateCommitSha: null,
+            leaseHeld: false,
+          });
+          this.applyRecomputedStates();
+        });
+
+        this.appendAudit({
+          type: "worker_steered",
+          taskId,
+          message: trimmed,
+          mode: "retry_with_note",
+        });
+        this.appendAudit({
+          type: "task_status_changed",
+          taskId,
+          from: "failed",
+          to: "ready",
+          reason: "Steered failed task; reset to ready with steering note",
+        });
+        this.emitStateChange();
+        shouldKickLoop = run.status === "running";
+        return {
+          kind: "done",
+          result: { mode: "retry_with_note", taskId, message: trimmed },
+        };
+      }
+
+      throw new Error(
+        `Cannot steer task "${taskId}" in status "${task.status}"`,
+      );
     });
 
-    await this.runner.steer(runnerRunId, trimmed);
-    this.sessions.touchTaskActivity(taskId);
-    this.appendAudit({
-      type: "worker_steered",
-      taskId,
-      runnerRunId,
-      message: trimmed,
+    if (plan.kind === "done") {
+      if (shouldKickLoop) this.scheduleTick();
+      return plan.result;
+    }
+
+    if (plan.kind === "live") {
+      await this.runner.steer(plan.runnerRunId, trimmed);
+      this.sessions.touchTaskActivity(taskId);
+      this.appendAudit({
+        type: "worker_steered",
+        taskId,
+        runnerRunId: plan.runnerRunId,
+        message: trimmed,
+        mode: "live",
+      });
+      return { mode: "live", taskId, message: trimmed };
+    }
+
+    // plan.kind === "restart_running"
+    if (plan.runnerRunId) {
+      try {
+        await this.runner.stop(plan.runnerRunId);
+      } catch {
+        // Best-effort cancellation of active delegation worker.
+      }
+    }
+
+    await this.withLock(async () => {
+      if (this.closed) return;
+      const run = this.requireRun();
+      const liveTask = this.store.getTask(taskId);
+      if (!liveTask || liveTask.status !== "running") return;
+
+      await this.worktree.rollbackWorkerWorktree(
+        this.runId,
+        taskId,
+        plan.rollbackSha,
+      );
+
+      this.store.transaction(() => {
+        this.store.discardAttemptBlackboard(taskId, plan.currentAttempt, false);
+        this.store.discardAttemptProposals(
+          taskId,
+          plan.currentAttempt,
+          "Steered and restarted with user note",
+        );
+        this.store.updateTask(taskId, {
+          status: "ready",
+          leaseHeld: true,
+          activeRunId: null,
+          pendingSpawnRequestId: null,
+          candidateCommitSha: null,
+          attemptBaseSha: plan.rollbackSha,
+        });
+      });
+
+      this.appendAudit({
+        type: "worker_steered",
+        taskId,
+        ...(plan.runnerRunId ? { runnerRunId: plan.runnerRunId } : {}),
+        message: trimmed,
+        mode: "retry_with_note",
+      });
+      this.appendAudit({
+        type: "task_status_changed",
+        taskId,
+        from: "running",
+        to: "ready",
+        reason: "Steered in non-live mode; restarted with steering note",
+      });
+      this.emitStateChange();
+      shouldKickLoop = run.status === "running";
     });
+
+    if (shouldKickLoop) {
+      this.scheduleTick();
+    }
+    return { mode: "retry_with_note", taskId, message: trimmed };
   }
 
   getBridgeSocketPath(): string | undefined {
@@ -1360,6 +1693,137 @@ export class TroopController {
 
   getLastDiagnostic(): string | undefined {
     return this.lastDiagnostic;
+  }
+
+  async getCompletionSummary(): Promise<TroopCompletionSummary> {
+    const run = this.requireRun();
+    const tasks = this.store.listTasks();
+
+    const createdMs = Date.parse(run.createdAt);
+    const endMs = isRunTerminal(run.status)
+      ? Date.parse(run.updatedAt)
+      : Date.now();
+    const durationMs =
+      Number.isFinite(createdMs) && Number.isFinite(endMs)
+        ? Math.max(0, endMs - createdMs)
+        : 0;
+
+    const counts = {
+      total: tasks.length,
+      integrated: 0,
+      failed: 0,
+      skipped: 0,
+      blocked: 0,
+      active: 0,
+      queued: 0,
+    };
+
+    const taskSummaries: TroopCompletionSummary["tasks"] = [];
+    for (const t of tasks) {
+      if (t.status === "integrated") counts.integrated++;
+      else if (t.status === "failed") counts.failed++;
+      else if (t.status === "skipped") counts.skipped++;
+      else if (t.status === "blocked") counts.blocked++;
+      else if (t.status === "running" || t.status === "verifying")
+        counts.active++;
+      else counts.queued++;
+
+      const lastAttempt =
+        t.attempts.length > 0 ? t.attempts[t.attempts.length - 1] : undefined;
+      const lastIntegrated = [...t.attempts]
+        .reverse()
+        .find((a) => a.outcome === "integrated");
+      const commitSha =
+        lastIntegrated?.verifiedIntegrationSha ?? t.candidateCommitSha;
+      const summary =
+        t.status === "integrated"
+          ? (lastIntegrated?.summary ?? lastAttempt?.summary)
+          : t.status !== "failed"
+            ? lastAttempt?.summary
+            : undefined;
+      const error =
+        t.status === "failed"
+          ? lastAttempt?.summary
+          : lastAttempt && isFailureOutcome(lastAttempt.outcome)
+            ? lastAttempt.summary
+            : undefined;
+
+      taskSummaries.push({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        ...(summary ? { summary } : {}),
+        ...(error ? { error } : {}),
+        ...(commitSha ? { commitSha } : {}),
+        ownedPaths: [...t.ownedPaths],
+      });
+    }
+
+    const highlightKinds = new Set(["decision", "warning", "interface_note"]);
+    const blackboardHighlights = this.store
+      .readBlackboard({ includeProvisional: true })
+      .filter((e) => e.status !== "discarded" && highlightKinds.has(e.kind))
+      .slice(-12)
+      .map((e) => ({
+        id: e.id,
+        category: e.kind,
+        title:
+          e.paths && e.paths.length > 0
+            ? `${e.kind} (${e.paths.join(", ")})`
+            : e.kind,
+        body: e.summary,
+        ...(e.taskId ? { authorTaskId: e.taskId } : {}),
+      }));
+
+    let diffStat = "";
+    try {
+      const intHead = await this.worktree.resolveRef(integrationRef(this.runId));
+      if (intHead) {
+        diffStat = await this.worktree.diffStat(run.baseCommit, intHead);
+      } else if (run.preApplyHeadSha && run.appliedHeadSha) {
+        diffStat = await this.worktree.diffStat(
+          run.preApplyHeadSha,
+          run.appliedHeadSha,
+        );
+      } else if (run.baseCommit && run.expectedIntegrationSha) {
+        diffStat = await this.worktree.diffStat(
+          run.baseCommit,
+          run.expectedIntegrationSha,
+        );
+      }
+    } catch {
+      diffStat = "";
+    }
+
+    let contractsExcerpt = "";
+    try {
+      if (existsSync(this.store.contractsPath)) {
+        const raw = readFileSync(this.store.contractsPath, "utf8").trim();
+        contractsExcerpt =
+          raw.length > 2500
+            ? `${raw.slice(0, 2500)}\n... [truncated]`
+            : raw;
+      }
+    } catch {
+      contractsExcerpt = "";
+    }
+
+    return {
+      runId: run.id,
+      goal: run.goal,
+      status: run.status,
+      ...(run.pauseReason ? { pauseReason: run.pauseReason } : {}),
+      durationMs,
+      budget: { ...run.budget },
+      counts,
+      tasks: taskSummaries,
+      blackboardHighlights,
+      diffStat,
+      contractsExcerpt,
+      ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
+      ...(run.preApplyHeadSha ? { preApplyHeadSha: run.preApplyHeadSha } : {}),
+      ...(run.appliedHeadSha ? { appliedHeadSha: run.appliedHeadSha } : {}),
+    };
   }
 
   async shutdown(): Promise<void> {

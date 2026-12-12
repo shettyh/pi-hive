@@ -1222,10 +1222,15 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     });
     assert.equal(propRes.proposal.proposedByTaskId, "t2");
 
-    // Live steerTask works on running worker, records audit event, and rejects non-running task.
+    // Live steerTask works on running worker, records audit event, and queues a note on pending task.
     const t1RunId = ctrl1.store.getTask("t1")!.activeRunId!;
     const t2RunId = ctrl1.store.getTask("t2")!.activeRunId!;
-    await ctrl1.steerTask("t1", "Use strict exports");
+    const liveSteerRes = await ctrl1.steerTask("t1", "Use strict exports");
+    assert.deepEqual(liveSteerRes, {
+      mode: "live",
+      taskId: "t1",
+      message: "Use strict exports",
+    });
     assert.deepEqual(runner1.steers, [
       { runId: t1RunId, message: "Use strict exports" },
     ]);
@@ -1234,10 +1239,13 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         .readEvents()
         .some((e) => e.type === "worker_steered" && e.taskId === "t1"),
     );
-    await assert.rejects(
-      () => ctrl1.steerTask("t3", "not running"),
-      /must be running/i,
-    );
+    const queuedSteerRes = await ctrl1.steerTask("t3", "not running");
+    assert.deepEqual(queuedSteerRes, {
+      mode: "queued_note",
+      taskId: "t3",
+      message: "not running",
+    });
+    assert.deepEqual(ctrl1.store.getTask("t3")?.steeringNotes, ["not running"]);
 
     // Wait for >=2 watchdog status probes after steerTask (past stallTimeoutMs):
     // strictly advancing lastActivityAt refreshes the watchdog and suppresses false stalls!
@@ -1457,6 +1465,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
     const alerts2: string[] = [];
     let workerHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
+    let workerSpawnCount = 0;
     let verifierHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
 
     const runnerB = new FakeRunnerAdapter({
@@ -1483,6 +1492,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
           acceptanceCriteria: ["src/b.ts exists"],
           rationale: "Check pendingProposalsCount gating",
         });
+        workerSpawnCount++;
         workerHandle = handle;
       },
     });
@@ -1500,16 +1510,21 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     });
     controllersToClose.push(cB);
     await cB.approveAndFreeze(draft1);
-    await waitForCondition(() => Boolean(workerHandle));
+    await waitForCondition(() => workerSpawnCount === 1);
 
     // Fix 4b: Proposal posted by still-running t1 is NOT yet counted as actionable!
     assert.equal(cB.getSnapshot().pendingProposalsCount, 0);
 
-    // Fix 3: steerTask rejects in delegation mode even when runner.supportsSteer === true
-    await assert.rejects(
-      () => cB.steerTask("t1", "try steer"),
-      /workerExecutionMode "delegation"/,
-    );
+    // Delegation mode does NOT call live runner.steer() even when runner.supportsSteer === true;
+    // instead it falls back cleanly to retry_with_note and restarts the worker with the steering note.
+    const delegationSteer = await cB.steerTask("t1", "try steer");
+    assert.deepEqual(delegationSteer, {
+      mode: "retry_with_note",
+      taskId: "t1",
+      message: "try steer",
+    });
+    assert.deepEqual(runnerB.steers, []);
+    await waitForCondition(() => workerSpawnCount === 2);
 
     // Wait for delegation worker stall -> alert MUST NOT suggest /troop steer
     await waitForCondition(() =>

@@ -91,6 +91,8 @@ export interface BudgetState {
   estimatedCostUsd: number;
 }
 
+export type RunBudget = BudgetState;
+
 export interface SwarmRun {
   schemaVersion: 1;
   id: string;
@@ -102,6 +104,9 @@ export interface SwarmRun {
   contractSha256: string;
   status: RunStatus;
   pauseReason?: PauseReason;
+  targetBranch?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
   createdAt: string;
   updatedAt: string;
   config: RunConfig;
@@ -201,6 +206,7 @@ export interface TaskNode {
   worktreePath?: string;
   worktreeBranch?: string;
   candidateCommitSha?: string;
+  steeringNotes?: string[];
 }
 
 export type BlackboardEntryStatus = "provisional" | "committed" | "discarded";
@@ -312,6 +318,60 @@ export interface TroopStatusSnapshot {
   activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
   lastDiagnostic?: string;
   activeVerifyingTaskId?: string;
+}
+
+export interface UndoApplyResult {
+  ok: boolean;
+  revertedFromSha?: string;
+  restoredHeadSha?: string;
+  branchName?: string;
+  error?: string;
+  manualCommand?: string;
+}
+
+export interface SteerTaskResult {
+  mode: "live" | "retry_with_note" | "queued_note";
+  taskId: string;
+  message: string;
+}
+
+export interface TroopCompletionSummary {
+  runId: string;
+  goal: string;
+  status: RunStatus;
+  pauseReason?: PauseReason;
+  durationMs: number;
+  budget: RunBudget;
+  counts: {
+    total: number;
+    integrated: number;
+    failed: number;
+    skipped: number;
+    blocked: number;
+    active: number;
+    queued: number;
+  };
+  tasks: Array<{
+    id: string;
+    title: string;
+    status: TaskStatus;
+    summary?: string;
+    error?: string;
+    commitSha?: string;
+    ownedPaths: string[];
+  }>;
+  blackboardHighlights: Array<{
+    id: string;
+    category: string;
+    title: string;
+    body: string;
+    authorTaskId?: string;
+  }>;
+  diffStat: string;
+  contractsExcerpt: string;
+  targetBranch?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
 }
 
 export interface ScoutTaskDraft {
@@ -562,8 +622,25 @@ export type TroopEvent =
   | (TroopEventBase & {
       type: "worker_steered";
       taskId: string;
-      runnerRunId: string;
+      runnerRunId?: string;
       message: string;
+      mode?: "live" | "retry_with_note" | "queued_note";
+    })
+  | (TroopEventBase & {
+      type: "run_applied";
+      mode: "auto" | "ff" | "merge" | "cherry-pick" | "branch";
+      strategyUsed?: "ff" | "merge" | "cherry-pick" | "branch";
+      targetBranch?: string;
+      branchName?: string;
+      preApplyHeadSha?: string;
+      appliedHeadSha?: string;
+      fallbackReason?: string;
+    })
+  | (TroopEventBase & {
+      type: "run_undone";
+      revertedFromSha: string;
+      restoredHeadSha: string;
+      branchName?: string;
     })
   | (TroopEventBase & {
       type: "error";

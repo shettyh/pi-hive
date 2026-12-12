@@ -240,6 +240,16 @@ export class RunnerSessionTracker {
     return undefined;
   }
 
+  detachActiveWorkerForTask(taskId: string): ActiveWorkerMeta | undefined {
+    for (const meta of this.activeWorkersByRequest.values()) {
+      if (meta.taskId === taskId) {
+        this.unregisterWorker(meta.requestId, meta.runnerRunId);
+        return meta;
+      }
+    }
+    return undefined;
+  }
+
   touchTaskActivity(taskId: string): void {
     let touchedWorker = false;
     const now = new Date().toISOString();
