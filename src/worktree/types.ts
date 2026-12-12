@@ -216,12 +216,23 @@ export interface DiffStatAndPatchResult {
   truncated: boolean;
 }
 
-export type ApplyIntegrationMode = "merge" | "ff" | "cherry-pick" | "branch";
+export type ApplyIntegrationStrategy =
+  | "ff"
+  | "merge"
+  | "cherry-pick"
+  | "branch";
+
+export type ApplyIntegrationMode = "auto" | ApplyIntegrationStrategy;
 
 export interface ApplyIntegrationResult {
   ok: boolean;
   mode: ApplyIntegrationMode;
+  strategyUsed?: ApplyIntegrationStrategy;
+  fallbackReason?: string;
   headSha?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
+  targetBranch?: string;
   branchName?: string;
   error?: string;
 }

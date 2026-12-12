@@ -318,6 +318,7 @@ export interface WorkerPromptInput {
   subdirPrefix?: string;
   retryContext?: WorkerRetryContext;
   contractAmendedNote?: string;
+  steeringNotes?: readonly string[];
 }
 
 function formatVerdictForPrompt(verdict: VerifierVerdict): string {
@@ -633,6 +634,15 @@ export function buildWorkerPrompt(input: WorkerPromptInput): string {
     input.contractAmendedNote,
   );
   if (retrySection) sections.push(retrySection);
+
+  const steeringNotes = (input.steeringNotes ?? task.steeringNotes ?? [])
+    .map((n) => n.trim())
+    .filter((n) => n.length > 0);
+  if (steeringNotes.length > 0) {
+    sections.push(
+      `## Operator Steering & Guidance (Follow Strictly)\nThe operator provided the following direct guidance for this task. Prioritize these instructions alongside the contract and acceptance criteria:\n${steeringNotes.map((n) => `- ${truncateText(n, MAX_PROMPT_SNIPPET_CHARS)}`).join("\n")}`,
+    );
+  }
 
   return sections.join("\n\n");
 }

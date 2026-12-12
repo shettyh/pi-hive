@@ -13,9 +13,11 @@ import {
 import {
   applyIntegration,
   canonicalKey,
+  getCurrentBranch,
   gitExec,
   integrationRef,
   isWithinDirectory,
+  isWorkingTreeClean,
   normalizePosixRelPath,
   pathExists,
   resolveWorktreeCacheRoot,
@@ -740,6 +742,27 @@ export class WorktreeManager {
       { allowFailure: true },
     );
     return res.code === 0 ? res.stdout.trim() : null;
+  }
+
+  getCurrentBranch(): Promise<string | undefined> {
+    return getCurrentBranch(this.repoRoot);
+  }
+
+  isWorkingTreeClean(): Promise<boolean> {
+    return isWorkingTreeClean(this.repoRoot);
+  }
+
+  async resetHard(targetSha: string): Promise<void> {
+    await gitExec(this.repoRoot, ["reset", "--hard", targetSha]);
+  }
+
+  async diffStat(baseSha: string, headSha: string): Promise<string> {
+    const res = await gitExec(
+      this.repoRoot,
+      ["diff", "--stat", `${baseSha}..${headSha}`],
+      { allowFailure: true },
+    );
+    return res.code === 0 ? res.stdout.trim() : "";
   }
 
   async diffStatAndPatch(

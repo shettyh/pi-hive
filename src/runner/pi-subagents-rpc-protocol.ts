@@ -57,6 +57,7 @@ export interface SubagentRpcPingData {
     asyncSpawn?: boolean;
     steer?: boolean;
     nonRecoveringSteer?: boolean;
+    suppressNotify?: boolean;
     stop?: boolean;
     status?: boolean;
     cost?: { version: number } | boolean;
@@ -159,7 +160,7 @@ export function formatRpcModelWithThinking(
  */
 export function buildRpcSpawnParams(
   req: SpawnRequest,
-  opts?: { timeoutMs?: number },
+  opts?: { timeoutMs?: number; suppressNotify?: boolean },
 ): Record<string, unknown> {
   const params: Record<string, unknown> = {
     agent: req.agent,
@@ -169,6 +170,9 @@ export function buildRpcSpawnParams(
     async: true,
     acceptance: false,
   };
+  if (opts?.suppressNotify === true) {
+    params.suppressNotify = true;
+  }
 
   if (typeof req.label === "string") {
     const label = req.label.trim().slice(0, MAX_RPC_LABEL_LEN);

@@ -162,6 +162,17 @@ export class PiSubagentsRpcClient {
     return this.ready && this.pingData?.capabilities?.asyncSpawn !== false;
   }
 
+  getPingData(): SubagentRpcPingData | undefined {
+    return this.pingData;
+  }
+
+  supportsSuppressNotify(): boolean {
+    if (this.disposed) return false;
+    return (
+      this.isReady() && this.pingData?.capabilities?.suppressNotify === true
+    );
+  }
+
   hasTrackedRuns(): boolean {
     return this.runsByRunId.size > 0 || this.pendingByRequestId.size > 0;
   }
@@ -340,6 +351,7 @@ export class PiSubagentsRpcClient {
 
     const params = buildRpcSpawnParams(req, {
       timeoutMs: this.defaultTimeoutMs,
+      suppressNotify: this.supportsSuppressNotify(),
     });
 
     let data: unknown;

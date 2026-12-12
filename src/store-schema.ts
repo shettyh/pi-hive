@@ -31,6 +31,9 @@ CREATE TABLE IF NOT EXISTS runs (
   status TEXT NOT NULL,
   pause_reason TEXT,
   last_escalated_task_id TEXT,
+  target_branch TEXT,
+  pre_apply_head_sha TEXT,
+  applied_head_sha TEXT,
   config_json TEXT NOT NULL,
   budget_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -61,7 +64,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   worktree_path TEXT,
   worktree_branch TEXT,
   candidate_commit_sha TEXT,
-  retry_context_json TEXT
+  retry_context_json TEXT,
+  steering_notes_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS attempts (
@@ -155,6 +159,9 @@ export interface RunRow {
   contract_sha256: string;
   status: string;
   pause_reason: string | null;
+  target_branch?: string | null;
+  pre_apply_head_sha?: string | null;
+  applied_head_sha?: string | null;
   config_json: string;
   budget_json: string;
   created_at: string;
@@ -185,6 +192,7 @@ export interface TaskRow {
   worktree_path: string | null;
   worktree_branch: string | null;
   candidate_commit_sha: string | null;
+  steering_notes_json?: string | null;
 }
 
 export interface AttemptRow {
@@ -244,7 +252,11 @@ export function ensureAdditiveColumns(db: DatabaseSync): void {
     }
   };
   ensureColumn("runs", "last_escalated_task_id", "TEXT");
+  ensureColumn("runs", "target_branch", "TEXT");
+  ensureColumn("runs", "pre_apply_head_sha", "TEXT");
+  ensureColumn("runs", "applied_head_sha", "TEXT");
   ensureColumn("tasks", "retry_context_json", "TEXT");
+  ensureColumn("tasks", "steering_notes_json", "TEXT");
 }
 
 export function rowToSwarmRun(row: RunRow): SwarmRun {
@@ -270,6 +282,21 @@ export function rowToSwarmRun(row: RunRow): SwarmRun {
   };
   if (row.pause_reason !== null) {
     run.pauseReason = row.pause_reason as PauseReason;
+  }
+  if (typeof row.target_branch === "string" && row.target_branch.length > 0) {
+    run.targetBranch = row.target_branch;
+  }
+  if (
+    typeof row.pre_apply_head_sha === "string" &&
+    row.pre_apply_head_sha.length > 0
+  ) {
+    run.preApplyHeadSha = row.pre_apply_head_sha;
+  }
+  if (
+    typeof row.applied_head_sha === "string" &&
+    row.applied_head_sha.length > 0
+  ) {
+    run.appliedHeadSha = row.applied_head_sha;
   }
   return run;
 }
@@ -333,6 +360,18 @@ export function rowToTaskNode(row: TaskRow, attempts: TaskAttempt[]): TaskNode {
   if (row.worktree_branch !== null) node.worktreeBranch = row.worktree_branch;
   if (row.candidate_commit_sha !== null) {
     node.candidateCommitSha = row.candidate_commit_sha;
+  }
+  if (
+    typeof row.steering_notes_json === "string" &&
+    row.steering_notes_json.length > 0
+  ) {
+    const parsed: unknown = JSON.parse(row.steering_notes_json);
+    if (Array.isArray(parsed)) {
+      const notes = parsed.filter((v): v is string => typeof v === "string");
+      if (notes.length > 0) {
+        node.steeringNotes = notes;
+      }
+    }
   }
   return node;
 }
