@@ -1896,4 +1896,77 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(done.status, "completed");
     assert.equal(controller.getSnapshot().draftTaskCount, undefined);
   });
+
+  it("14. pause(--stop-active) aborts an in-flight Step 3 verify command without misclassifying verify_cmd_failed", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const markerPath = path.join(repoRoot, ".verify-started-marker");
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "verify abort regression" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Write A",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [
+        `touch '${markerPath}' && exec sleep 30`,
+      ],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+        handle.complete();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Abort in-flight Step 3 verify command",
+      { repoRoot, runner, worktreeManager: wm },
+    );
+    controllersToClose.push(controller);
+
+    await controller.approveAndFreeze(scouted);
+
+    // Wait until Step 3 verify command is actually running
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(markerPath) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(
+      existsSync(markerPath),
+      true,
+      "Expected Step 3 verify command to start",
+    );
+
+    await controller.pause({ stopActive: true, reason: "user" });
+
+    // Wait for merge lane to finish rolling back the aborted Step 3 command
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "paused");
+    assert.equal(settled.pauseReason, "user");
+    const task = controller.store.getTask("t1")!;
+    assert.equal(task.status, "queued_for_merge");
+    assert.equal(
+      task.attempts.some((a) => a.outcome === "verify_cmd_failed"),
+      false,
+      "Aborted Step 3 verify command must not be misclassified as verify_cmd_failed",
+    );
+    assert.equal(countFailedAttempts(task), 0);
+  });
 });

@@ -1,13 +1,17 @@
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
+  VALID_NODE_MODULES_MODES,
+  VALID_PROPOSAL_POLICIES,
+  VALID_ROLES,
+  VALID_WORKER_MODES,
   resolveRunConfig,
   sha256,
 } from "./config.ts";
+import { isPlainObject, writeFileAtomic } from "./io.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
@@ -31,28 +35,137 @@ export type ThinkingLevelValue = (typeof VALID_THINKING_LEVELS)[number];
 
 const VALID_THINKING_SET = new Set<string>(VALID_THINKING_LEVELS);
 
-const VALID_ROLES = Object.freeze([
-  "troop-scout",
-  "troop-worker",
-  "troop-verifier",
-] as const);
+export type ConfigSection = "execution" | "worktree";
 
-const VALID_PROPOSAL_POLICIES = new Set<ProposalPolicy>([
-  "human_gate",
-  "auto_admit",
+export type PersistedFieldKey = Exclude<
+  keyof PersistedTroopConfig,
+  "roleModels" | "trustedProjectCommands"
+>;
+
+export type ConfigFieldSpec =
+  | {
+      key: PersistedFieldKey;
+      kind: "enum";
+      section: ConfigSection;
+      choices: readonly string[];
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
+      kind: "int";
+      section: ConfigSection;
+      min: 0 | 1;
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
+      kind: "positiveNumber";
+      section: ConfigSection;
+      clearableWithNone?: boolean;
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
+      kind: "boolean";
+      section: ConfigSection;
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
+      kind: "string";
+      section: ConfigSection;
+      shellCommand?: boolean;
+    }
+  | {
+      key: PersistedFieldKey;
+      kind: "stringList";
+      section: ConfigSection;
+      delimiter: "," | ";";
+      dedupe?: boolean;
+      shellCommand?: boolean;
+      additiveProtectedPaths?: boolean;
+    };
+
+export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
+  {
+    key: "workerExecutionMode",
+    kind: "enum",
+    section: "execution",
+    choices: VALID_WORKER_MODES,
+  },
+  {
+    key: "proposalPolicy",
+    kind: "enum",
+    section: "execution",
+    choices: VALID_PROPOSAL_POLICIES,
+  },
+  { key: "maxConcurrency", kind: "int", section: "execution", min: 1 },
+  {
+    key: "maxBudgetUsd",
+    kind: "positiveNumber",
+    section: "execution",
+    clearableWithNone: true,
+  },
+  { key: "maxTotalSpawns", kind: "int", section: "execution", min: 1 },
+  { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
+  { key: "autoApply", kind: "boolean", section: "execution" },
+  { key: "stallTimeoutMs", kind: "int", section: "execution", min: 1 },
+  { key: "maxProposedTasksPerRun", kind: "int", section: "execution", min: 0 },
+  { key: "maxProposalDepth", kind: "int", section: "execution", min: 0 },
+  {
+    key: "worktreeNodeModulesMode",
+    kind: "enum",
+    section: "worktree",
+    choices: VALID_NODE_MODULES_MODES,
+  },
+  {
+    key: "worktreeSetupCommand",
+    kind: "string",
+    section: "worktree",
+    shellCommand: true,
+  },
+  {
+    key: "perMergeVerifyCommands",
+    kind: "stringList",
+    section: "worktree",
+    delimiter: ";",
+    shellCommand: true,
+  },
+  {
+    key: "finalVerifyCommands",
+    kind: "stringList",
+    section: "worktree",
+    delimiter: ";",
+    shellCommand: true,
+  },
+  {
+    key: "protectedPaths",
+    kind: "stringList",
+    section: "worktree",
+    delimiter: ",",
+    dedupe: true,
+    additiveProtectedPaths: true,
+  },
+  {
+    key: "preserveVerifyCachePaths",
+    kind: "stringList",
+    section: "worktree",
+    delimiter: ",",
+    dedupe: true,
+  },
 ]);
 
-const VALID_WORKER_MODES = new Set<WorkerExecutionMode>([
-  "delegation",
-  "rpc_detached",
-]);
+const FIELD_SPEC_MAP = new Map<string, ConfigFieldSpec>(
+  CONFIG_FIELD_SPECS.map((spec) => [spec.key, spec]),
+);
 
-const VALID_NODE_MODULES_MODES = new Set<WorktreeNodeModulesMode>([
-  "auto",
-  "setup_command",
-  "cow_clone",
-  "symlink",
-]);
+const NON_SHELL_SCALAR_KEYS = CONFIG_FIELD_SPECS.filter(
+  (s) => !s.shellCommand && !(s.kind === "stringList" && s.additiveProtectedPaths),
+).map((s) => s.key);
+
+const SHELL_COMMAND_KEYS = CONFIG_FIELD_SPECS.filter(
+  (s) => s.shellCommand,
+).map((s) => s.key);
 
 export const CONFIGURABLE_KEYS = Object.freeze([
   "scout.model",
@@ -83,16 +196,12 @@ export type ConfigurableKey = (typeof CONFIGURABLE_KEYS)[number];
 
 const CONFIGURABLE_KEY_SET = new Set<string>(CONFIGURABLE_KEYS);
 
-const ROLE_KEY_MAP: Readonly<
-  Record<
-    "scout" | "worker" | "verifier",
-    TroopRole
-  >
-> = Object.freeze({
-  scout: "troop-scout",
-  worker: "troop-worker",
-  verifier: "troop-verifier",
-});
+const ROLE_KEY_MAP: Readonly<Record<"scout" | "worker" | "verifier", TroopRole>> =
+  Object.freeze({
+    scout: "troop-scout",
+    worker: "troop-worker",
+    verifier: "troop-verifier",
+  });
 
 export interface PersistedTroopConfig {
   roleModels?: Partial<Record<TroopRole, RoleModelOverride>>;
@@ -119,22 +228,7 @@ export interface PersistedTroopConfig {
 const KNOWN_PERSISTED_KEYS = new Set<string>([
   "$schema",
   "roleModels",
-  "workerExecutionMode",
-  "proposalPolicy",
-  "maxConcurrency",
-  "maxBudgetUsd",
-  "maxTotalSpawns",
-  "requireFreshVerifier",
-  "autoApply",
-  "stallTimeoutMs",
-  "maxProposedTasksPerRun",
-  "maxProposalDepth",
-  "worktreeNodeModulesMode",
-  "preserveVerifyCachePaths",
-  "protectedPaths",
-  "worktreeSetupCommand",
-  "perMergeVerifyCommands",
-  "finalVerifyCommands",
+  ...CONFIG_FIELD_SPECS.map((s) => s.key),
   "trustedProjectCommands",
 ]);
 
@@ -196,10 +290,6 @@ function normalizeRepoRootKey(repoRoot: string): string {
   }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function dedupeStrings(items: readonly string[]): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -245,54 +335,15 @@ function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
       out.roleModels = rm;
     }
   }
-  if (cfg.workerExecutionMode !== undefined) {
-    out.workerExecutionMode = cfg.workerExecutionMode;
+
+  for (const spec of CONFIG_FIELD_SPECS) {
+    const val = cfg[spec.key];
+    if (val === undefined) continue;
+    (out as Record<string, unknown>)[spec.key] = Array.isArray(val)
+      ? [...val]
+      : val;
   }
-  if (cfg.proposalPolicy !== undefined) {
-    out.proposalPolicy = cfg.proposalPolicy;
-  }
-  if (cfg.maxConcurrency !== undefined) {
-    out.maxConcurrency = cfg.maxConcurrency;
-  }
-  if (cfg.maxBudgetUsd !== undefined) {
-    out.maxBudgetUsd = cfg.maxBudgetUsd;
-  }
-  if (cfg.maxTotalSpawns !== undefined) {
-    out.maxTotalSpawns = cfg.maxTotalSpawns;
-  }
-  if (cfg.requireFreshVerifier !== undefined) {
-    out.requireFreshVerifier = cfg.requireFreshVerifier;
-  }
-  if (cfg.autoApply !== undefined) {
-    out.autoApply = cfg.autoApply;
-  }
-  if (cfg.stallTimeoutMs !== undefined) {
-    out.stallTimeoutMs = cfg.stallTimeoutMs;
-  }
-  if (cfg.maxProposedTasksPerRun !== undefined) {
-    out.maxProposedTasksPerRun = cfg.maxProposedTasksPerRun;
-  }
-  if (cfg.maxProposalDepth !== undefined) {
-    out.maxProposalDepth = cfg.maxProposalDepth;
-  }
-  if (cfg.worktreeNodeModulesMode !== undefined) {
-    out.worktreeNodeModulesMode = cfg.worktreeNodeModulesMode;
-  }
-  if (cfg.preserveVerifyCachePaths !== undefined) {
-    out.preserveVerifyCachePaths = [...cfg.preserveVerifyCachePaths];
-  }
-  if (cfg.protectedPaths !== undefined) {
-    out.protectedPaths = [...cfg.protectedPaths];
-  }
-  if (cfg.worktreeSetupCommand !== undefined) {
-    out.worktreeSetupCommand = cfg.worktreeSetupCommand;
-  }
-  if (cfg.perMergeVerifyCommands !== undefined) {
-    out.perMergeVerifyCommands = [...cfg.perMergeVerifyCommands];
-  }
-  if (cfg.finalVerifyCommands !== undefined) {
-    out.finalVerifyCommands = [...cfg.finalVerifyCommands];
-  }
+
   if (cfg.trustedProjectCommands !== undefined) {
     const entries = Object.entries(cfg.trustedProjectCommands);
     if (entries.length > 0) {
@@ -302,11 +353,7 @@ function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   return out;
 }
 
-function validateStringArray(
-  value: unknown,
-  field: string,
-  opts?: { allowEmpty?: boolean },
-): string[] {
+function validateStringArray(value: unknown, field: string): string[] {
   if (!Array.isArray(value)) {
     throw new Error(`Invalid "${field}": expected an array of strings`);
   }
@@ -319,10 +366,124 @@ function validateStringArray(
     }
     out.push(item.trim());
   }
-  if (!opts?.allowEmpty && out.length === 0) {
-    return out;
-  }
   return out;
+}
+
+function formatExpectedChoices(choices: readonly string[]): string {
+  if (choices.length === 2) {
+    return `"${choices[0]}" or "${choices[1]}"`;
+  }
+  return `one of ${choices.join(", ")}`;
+}
+
+function validateFieldValue(
+  spec: ConfigFieldSpec,
+  value: unknown,
+  prefix: string,
+): unknown {
+  switch (spec.kind) {
+    case "enum":
+      if (typeof value !== "string" || !spec.choices.includes(value)) {
+        throw new Error(
+          `${prefix}Invalid "${spec.key}": expected ${formatExpectedChoices(spec.choices)}`,
+        );
+      }
+      return value;
+    case "int":
+      if (
+        typeof value !== "number" ||
+        !Number.isSafeInteger(value) ||
+        value < spec.min
+      ) {
+        const label = spec.min === 1 ? "positive integer" : "non-negative integer";
+        throw new Error(`${prefix}Invalid "${spec.key}": expected a ${label}`);
+      }
+      return value;
+    case "positiveNumber":
+      if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+        throw new Error(
+          `${prefix}Invalid "${spec.key}": expected a positive number`,
+        );
+      }
+      return value;
+    case "boolean":
+      if (typeof value !== "boolean") {
+        throw new Error(`${prefix}Invalid "${spec.key}": expected a boolean`);
+      }
+      return value;
+    case "string":
+      if (typeof value !== "string" || value.trim().length === 0) {
+        throw new Error(
+          `${prefix}Invalid "${spec.key}": expected a non-empty string`,
+        );
+      }
+      return value.trim();
+    case "stringList":
+      try {
+        const items = validateStringArray(value, spec.key);
+        return spec.dedupe ? dedupeStrings(items) : items;
+      } catch (err) {
+        throw new Error(
+          `${prefix}${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+  }
+}
+
+function validateRoleModelsField(
+  rawRoleModels: unknown,
+  prefix: string,
+): Partial<Record<TroopRole, RoleModelOverride>> | undefined {
+  if (!isPlainObject(rawRoleModels)) {
+    throw new Error(`${prefix}Invalid "roleModels": expected an object`);
+  }
+  const rm: Partial<Record<TroopRole, RoleModelOverride>> = {};
+  for (const [roleKey, roleVal] of Object.entries(rawRoleModels)) {
+    if (!(VALID_ROLES as readonly string[]).includes(roleKey)) {
+      throw new Error(
+        `${prefix}Invalid role "${roleKey}" in "roleModels". Expected one of: ${VALID_ROLES.join(", ")}`,
+      );
+    }
+    if (!isPlainObject(roleVal)) {
+      throw new Error(
+        `${prefix}Invalid "roleModels.${roleKey}": expected an object with optional "model" and "thinking"`,
+      );
+    }
+    for (const field of Object.keys(roleVal)) {
+      if (field !== "model" && field !== "thinking") {
+        throw new Error(
+          `${prefix}Unknown field "${field}" in "roleModels.${roleKey}" (expected "model" or "thinking")`,
+        );
+      }
+    }
+    const entry: RoleModelOverride = {};
+    if (roleVal.model !== undefined) {
+      if (typeof roleVal.model !== "string" || roleVal.model.trim().length === 0) {
+        throw new Error(
+          `${prefix}Invalid "roleModels.${roleKey}.model": expected a non-empty string`,
+        );
+      }
+      entry.model = roleVal.model.trim();
+    }
+    if (roleVal.thinking !== undefined) {
+      if (typeof roleVal.thinking !== "string") {
+        throw new Error(
+          `${prefix}Invalid "roleModels.${roleKey}.thinking": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
+        );
+      }
+      const normThinking = roleVal.thinking.trim().toLowerCase();
+      if (!VALID_THINKING_SET.has(normThinking)) {
+        throw new Error(
+          `${prefix}Invalid "roleModels.${roleKey}.thinking" "${roleVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
+        );
+      }
+      entry.thinking = normThinking;
+    }
+    if (entry.model !== undefined || entry.thinking !== undefined) {
+      rm[roleKey as TroopRole] = entry;
+    }
+  }
+  return Object.keys(rm).length > 0 ? rm : undefined;
 }
 
 export function validatePersistedConfig(
@@ -349,261 +510,17 @@ export function validatePersistedConfig(
   const out: PersistedTroopConfig = {};
 
   if (raw.roleModels !== undefined) {
-    if (!isPlainObject(raw.roleModels)) {
-      throw new Error(`${prefix}Invalid "roleModels": expected an object`);
-    }
-    const rm: Partial<Record<TroopRole, RoleModelOverride>> = {};
-    for (const [roleKey, roleVal] of Object.entries(raw.roleModels)) {
-      if (!(VALID_ROLES as readonly string[]).includes(roleKey)) {
-        throw new Error(
-          `${prefix}Invalid role "${roleKey}" in "roleModels". Expected one of: ${VALID_ROLES.join(", ")}`,
-        );
-      }
-      if (!isPlainObject(roleVal)) {
-        throw new Error(
-          `${prefix}Invalid "roleModels.${roleKey}": expected an object with optional "model" and "thinking"`,
-        );
-      }
-      for (const field of Object.keys(roleVal)) {
-        if (field !== "model" && field !== "thinking") {
-          throw new Error(
-            `${prefix}Unknown field "${field}" in "roleModels.${roleKey}" (expected "model" or "thinking")`,
-          );
-        }
-      }
-      const entry: RoleModelOverride = {};
-      if (roleVal.model !== undefined) {
-        if (typeof roleVal.model !== "string" || roleVal.model.trim().length === 0) {
-          throw new Error(
-            `${prefix}Invalid "roleModels.${roleKey}.model": expected a non-empty string`,
-          );
-        }
-        entry.model = roleVal.model.trim();
-      }
-      if (roleVal.thinking !== undefined) {
-        if (typeof roleVal.thinking !== "string") {
-          throw new Error(
-            `${prefix}Invalid "roleModels.${roleKey}.thinking": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
-          );
-        }
-        const normThinking = roleVal.thinking.trim().toLowerCase();
-        if (!VALID_THINKING_SET.has(normThinking)) {
-          throw new Error(
-            `${prefix}Invalid "roleModels.${roleKey}.thinking" "${roleVal.thinking}": expected one of ${VALID_THINKING_LEVELS.join(", ")}`,
-          );
-        }
-        entry.thinking = normThinking;
-      }
-      if (entry.model !== undefined || entry.thinking !== undefined) {
-        rm[roleKey as TroopRole] = entry;
-      }
-    }
-    if (Object.keys(rm).length > 0) {
-      out.roleModels = rm;
-    }
+    const rm = validateRoleModelsField(raw.roleModels, prefix);
+    if (rm) out.roleModels = rm;
   }
 
-  if (raw.workerExecutionMode !== undefined) {
-    if (
-      typeof raw.workerExecutionMode !== "string" ||
-      !VALID_WORKER_MODES.has(raw.workerExecutionMode as WorkerExecutionMode)
-    ) {
-      throw new Error(
-        `${prefix}Invalid "workerExecutionMode": expected "delegation" or "rpc_detached"`,
-      );
-    }
-    out.workerExecutionMode = raw.workerExecutionMode as WorkerExecutionMode;
-  }
-
-  if (raw.proposalPolicy !== undefined) {
-    if (
-      typeof raw.proposalPolicy !== "string" ||
-      !VALID_PROPOSAL_POLICIES.has(raw.proposalPolicy as ProposalPolicy)
-    ) {
-      throw new Error(
-        `${prefix}Invalid "proposalPolicy": expected "human_gate" or "auto_admit"`,
-      );
-    }
-    out.proposalPolicy = raw.proposalPolicy as ProposalPolicy;
-  }
-
-  if (raw.maxConcurrency !== undefined) {
-    if (
-      typeof raw.maxConcurrency !== "number" ||
-      !Number.isSafeInteger(raw.maxConcurrency) ||
-      raw.maxConcurrency < 1
-    ) {
-      throw new Error(
-        `${prefix}Invalid "maxConcurrency": expected a positive integer`,
-      );
-    }
-    out.maxConcurrency = raw.maxConcurrency;
-  }
-
-  if (raw.maxBudgetUsd !== undefined) {
-    if (
-      typeof raw.maxBudgetUsd !== "number" ||
-      !Number.isFinite(raw.maxBudgetUsd) ||
-      raw.maxBudgetUsd <= 0
-    ) {
-      throw new Error(
-        `${prefix}Invalid "maxBudgetUsd": expected a positive number`,
-      );
-    }
-    out.maxBudgetUsd = raw.maxBudgetUsd;
-  }
-
-  if (raw.maxTotalSpawns !== undefined) {
-    if (
-      typeof raw.maxTotalSpawns !== "number" ||
-      !Number.isSafeInteger(raw.maxTotalSpawns) ||
-      raw.maxTotalSpawns < 1
-    ) {
-      throw new Error(
-        `${prefix}Invalid "maxTotalSpawns": expected a positive integer`,
-      );
-    }
-    out.maxTotalSpawns = raw.maxTotalSpawns;
-  }
-
-  if (raw.requireFreshVerifier !== undefined) {
-    if (typeof raw.requireFreshVerifier !== "boolean") {
-      throw new Error(
-        `${prefix}Invalid "requireFreshVerifier": expected a boolean`,
-      );
-    }
-    out.requireFreshVerifier = raw.requireFreshVerifier;
-  }
-
-  if (raw.autoApply !== undefined) {
-    if (typeof raw.autoApply !== "boolean") {
-      throw new Error(
-        `${prefix}Invalid "autoApply": expected a boolean`,
-      );
-    }
-    out.autoApply = raw.autoApply;
-  }
-
-  if (raw.stallTimeoutMs !== undefined) {
-    if (
-      typeof raw.stallTimeoutMs !== "number" ||
-      !Number.isSafeInteger(raw.stallTimeoutMs) ||
-      raw.stallTimeoutMs < 1
-    ) {
-      throw new Error(
-        `${prefix}Invalid "stallTimeoutMs": expected a positive integer`,
-      );
-    }
-    out.stallTimeoutMs = raw.stallTimeoutMs;
-  }
-
-  if (raw.maxProposedTasksPerRun !== undefined) {
-    if (
-      typeof raw.maxProposedTasksPerRun !== "number" ||
-      !Number.isSafeInteger(raw.maxProposedTasksPerRun) ||
-      raw.maxProposedTasksPerRun < 0
-    ) {
-      throw new Error(
-        `${prefix}Invalid "maxProposedTasksPerRun": expected a non-negative integer`,
-      );
-    }
-    out.maxProposedTasksPerRun = raw.maxProposedTasksPerRun;
-  }
-
-  if (raw.maxProposalDepth !== undefined) {
-    if (
-      typeof raw.maxProposalDepth !== "number" ||
-      !Number.isSafeInteger(raw.maxProposalDepth) ||
-      raw.maxProposalDepth < 0
-    ) {
-      throw new Error(
-        `${prefix}Invalid "maxProposalDepth": expected a non-negative integer`,
-      );
-    }
-    out.maxProposalDepth = raw.maxProposalDepth;
-  }
-
-  if (raw.worktreeNodeModulesMode !== undefined) {
-    if (
-      typeof raw.worktreeNodeModulesMode !== "string" ||
-      !VALID_NODE_MODULES_MODES.has(
-        raw.worktreeNodeModulesMode as WorktreeNodeModulesMode,
-      )
-    ) {
-      throw new Error(
-        `${prefix}Invalid "worktreeNodeModulesMode": expected one of auto, setup_command, cow_clone, symlink`,
-      );
-    }
-    out.worktreeNodeModulesMode =
-      raw.worktreeNodeModulesMode as WorktreeNodeModulesMode;
-  }
-
-  if (raw.preserveVerifyCachePaths !== undefined) {
-    try {
-      out.preserveVerifyCachePaths = dedupeStrings(
-        validateStringArray(
-          raw.preserveVerifyCachePaths,
-          "preserveVerifyCachePaths",
-          { allowEmpty: true },
-        ),
-      );
-    } catch (err) {
-      throw new Error(
-        `${prefix}${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  if (raw.protectedPaths !== undefined) {
-    try {
-      out.protectedPaths = dedupeStrings(
-        validateStringArray(raw.protectedPaths, "protectedPaths", {
-          allowEmpty: true,
-        }),
-      );
-    } catch (err) {
-      throw new Error(
-        `${prefix}${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  if (raw.worktreeSetupCommand !== undefined) {
-    if (
-      typeof raw.worktreeSetupCommand !== "string" ||
-      raw.worktreeSetupCommand.trim().length === 0
-    ) {
-      throw new Error(
-        `${prefix}Invalid "worktreeSetupCommand": expected a non-empty string`,
-      );
-    }
-    out.worktreeSetupCommand = raw.worktreeSetupCommand.trim();
-  }
-
-  if (raw.perMergeVerifyCommands !== undefined) {
-    try {
-      out.perMergeVerifyCommands = validateStringArray(
-        raw.perMergeVerifyCommands,
-        "perMergeVerifyCommands",
-        { allowEmpty: true },
-      );
-    } catch (err) {
-      throw new Error(
-        `${prefix}${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  if (raw.finalVerifyCommands !== undefined) {
-    try {
-      out.finalVerifyCommands = validateStringArray(
-        raw.finalVerifyCommands,
-        "finalVerifyCommands",
-        { allowEmpty: true },
-      );
-    } catch (err) {
-      throw new Error(
-        `${prefix}${err instanceof Error ? err.message : String(err)}`,
+  for (const spec of CONFIG_FIELD_SPECS) {
+    const val = raw[spec.key];
+    if (val !== undefined) {
+      (out as Record<string, unknown>)[spec.key] = validateFieldValue(
+        spec,
+        val,
+        prefix,
       );
     }
   }
@@ -672,55 +589,38 @@ function writeConfigFileAtomic(
     scope,
     sourceLabel: `${scope} config (${filePath})`,
   });
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(filePath)}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`,
-  );
-  const serialized = `${JSON.stringify(validated, null, 2)}\n`;
-  try {
-    fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) {
-        fs.unlinkSync(tmpPath);
-      }
-    } catch {
-      // Ignore temp file cleanup failure.
-    }
-    throw err;
-  }
+  writeFileAtomic(filePath, `${JSON.stringify(validated, null, 2)}\n`, {
+    mode: 0o600,
+  });
   return filePath;
 }
 
 export function loadGlobalConfig(opts?: UserConfigOptions): PersistedTroopConfig {
-  const filePath = resolveGlobalConfigPath(opts);
-  return readConfigFile(filePath, "global").config;
+  return readConfigFile(resolveGlobalConfigPath(opts), "global").config;
 }
 
 export function saveGlobalConfig(
   cfg: PersistedTroopConfig,
   opts?: UserConfigOptions,
 ): string {
-  const filePath = resolveGlobalConfigPath(opts);
-  return writeConfigFileAtomic(filePath, cfg, "global");
+  return writeConfigFileAtomic(resolveGlobalConfigPath(opts), cfg, "global");
 }
 
 export function loadProjectConfig(repoRoot: string): PersistedTroopConfig {
-  const filePath = resolveProjectConfigPath(repoRoot);
-  return readConfigFile(filePath, "project").config;
+  return readConfigFile(resolveProjectConfigPath(repoRoot), "project").config;
 }
 
 export function saveProjectConfig(
   repoRoot: string,
   cfg: PersistedTroopConfig,
 ): string {
-  const filePath = resolveProjectConfigPath(repoRoot);
   const sanitized = clonePersistedConfig(cfg);
   delete sanitized.trustedProjectCommands;
-  return writeConfigFileAtomic(filePath, sanitized, "project");
+  return writeConfigFileAtomic(
+    resolveProjectConfigPath(repoRoot),
+    sanitized,
+    "project",
+  );
 }
 
 export function computeProjectCommandsFingerprint(
@@ -731,13 +631,11 @@ export function computeProjectCommandsFingerprint(
 ): string | undefined {
   const setup = cfg.worktreeSetupCommand?.trim() || undefined;
   const perMerge =
-    cfg.perMergeVerifyCommands && cfg.perMergeVerifyCommands.length > 0
-      ? cfg.perMergeVerifyCommands.map((c) => c.trim()).filter((c) => c.length > 0)
-      : [];
+    cfg.perMergeVerifyCommands?.map((c) => c.trim()).filter((c) => c.length > 0) ??
+    [];
   const finalVerify =
-    cfg.finalVerifyCommands && cfg.finalVerifyCommands.length > 0
-      ? cfg.finalVerifyCommands.map((c) => c.trim()).filter((c) => c.length > 0)
-      : [];
+    cfg.finalVerifyCommands?.map((c) => c.trim()).filter((c) => c.length > 0) ??
+    [];
 
   if (!setup && perMerge.length === 0 && finalVerify.length === 0) {
     return undefined;
@@ -777,8 +675,7 @@ export function trustProjectCommands(
   if (!fingerprint || !fingerprint.trim()) {
     throw new Error("Project command fingerprint must be a non-empty string");
   }
-  const current = loadGlobalConfig(opts);
-  const next = clonePersistedConfig(current);
+  const next = clonePersistedConfig(loadGlobalConfig(opts));
   const normalized = normalizeRepoRootKey(repoRoot);
   next.trustedProjectCommands = {
     ...(next.trustedProjectCommands ?? {}),
@@ -806,18 +703,12 @@ function deepMergeRoleModels(
 
     if (o) {
       if ("model" in o) {
-        if (o.model === undefined) {
-          delete nextRole.model;
-        } else {
-          nextRole.model = o.model;
-        }
+        if (o.model === undefined) delete nextRole.model;
+        else nextRole.model = o.model;
       }
       if ("thinking" in o) {
-        if (o.thinking === undefined) {
-          delete nextRole.thinking;
-        } else {
-          nextRole.thinking = o.thinking;
-        }
+        if (o.thinking === undefined) delete nextRole.thinking;
+        else nextRole.thinking = o.thinking;
       }
     }
 
@@ -835,14 +726,12 @@ export function mergeConfigOverrides(
 ): Partial<RunConfig> {
   const merged: Partial<RunConfig> = { ...base };
 
-  if (base.preserveVerifyCachePaths !== undefined) {
-    merged.preserveVerifyCachePaths = [...base.preserveVerifyCachePaths];
-  }
-  if (base.perMergeVerifyCommands !== undefined) {
-    merged.perMergeVerifyCommands = [...base.perMergeVerifyCommands];
-  }
-  if (base.finalVerifyCommands !== undefined) {
-    merged.finalVerifyCommands = [...base.finalVerifyCommands];
+  for (const spec of CONFIG_FIELD_SPECS) {
+    if (spec.kind !== "stringList" || spec.additiveProtectedPaths) continue;
+    const val = base[spec.key as keyof RunConfig];
+    if (Array.isArray(val)) {
+      (merged as Record<string, unknown>)[spec.key] = [...val];
+    }
   }
   if (base.protectedPaths !== undefined) {
     merged.protectedPaths = mergeAdditiveProtectedPaths(base.protectedPaths);
@@ -861,8 +750,9 @@ export function mergeConfigOverrides(
   for (const [k, v] of Object.entries(cliOverrides) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths") continue;
-    if (v === undefined) continue;
+    if (k === "roleModels" || k === "protectedPaths" || v === undefined) {
+      continue;
+    }
     if (Array.isArray(v)) {
       (merged as Record<string, unknown>)[k] = [...v];
     } else if (isPlainObject(v)) {
@@ -894,6 +784,29 @@ export function mergeConfigOverrides(
   return merged;
 }
 
+function applyRoleModelsLayer(
+  overrides: Partial<RunConfig>,
+  sources: Record<ConfigurableKey, ConfigSource>,
+  roleModels: Partial<Record<TroopRole, RoleModelOverride>> | undefined,
+  sourceLabel: "global" | "project",
+): void {
+  if (!roleModels) return;
+  const rm = deepMergeRoleModels(overrides.roleModels, roleModels);
+  if (rm) {
+    overrides.roleModels = rm;
+  }
+  for (const [prefix, role] of Object.entries(ROLE_KEY_MAP) as Array<
+    ["scout" | "worker" | "verifier", TroopRole]
+  >) {
+    if (roleModels[role]?.model !== undefined) {
+      sources[`${prefix}.model`] = sourceLabel;
+    }
+    if (roleModels[role]?.thinking !== undefined) {
+      sources[`${prefix}.thinking`] = sourceLabel;
+    }
+  }
+}
+
 export function loadEffectiveConfig(
   repoRoot?: string | null,
   opts?: UserConfigOptions,
@@ -918,77 +831,34 @@ export function loadEffectiveConfig(
 
   const overrides: Partial<RunConfig> = {};
 
-  const applyScalarKey = <K extends keyof PersistedTroopConfig & keyof RunConfig>(
-    key: K & ConfigurableKey,
+  const applyFieldKeys = (
+    keys: readonly PersistedFieldKey[],
     src: PersistedTroopConfig,
     sourceLabel: "global" | "project",
   ): void => {
-    const val = src[key];
-    if (val === undefined) return;
-    if (Array.isArray(val)) {
-      (overrides as Record<string, unknown>)[key] = [...val];
-    } else {
-      (overrides as Record<string, unknown>)[key] = val;
+    for (const key of keys) {
+      const val = src[key];
+      if (val === undefined) continue;
+      (overrides as Record<string, unknown>)[key] = Array.isArray(val)
+        ? [...val]
+        : val;
+      sources[key as ConfigurableKey] = sourceLabel;
     }
-    sources[key] = sourceLabel;
   };
 
-  const nonShellScalarKeys = [
-    "workerExecutionMode",
-    "proposalPolicy",
-    "maxConcurrency",
-    "maxBudgetUsd",
-    "maxTotalSpawns",
-    "requireFreshVerifier",
-    "autoApply",
-    "stallTimeoutMs",
-    "maxProposedTasksPerRun",
-    "maxProposalDepth",
-    "worktreeNodeModulesMode",
-    "preserveVerifyCachePaths",
-  ] as const;
-
-  const shellKeys = [
-    "worktreeSetupCommand",
-    "perMergeVerifyCommands",
-    "finalVerifyCommands",
-  ] as const;
-
   // 1. Apply global layer
-  for (const key of nonShellScalarKeys) {
-    applyScalarKey(key, globalConfig, "global");
-  }
-  for (const key of shellKeys) {
-    applyScalarKey(key, globalConfig, "global");
-  }
+  applyFieldKeys(NON_SHELL_SCALAR_KEYS, globalConfig, "global");
+  applyFieldKeys(SHELL_COMMAND_KEYS, globalConfig, "global");
   if (globalConfig.protectedPaths !== undefined) {
     overrides.protectedPaths = mergeAdditiveProtectedPaths(
       globalConfig.protectedPaths,
     );
     sources.protectedPaths = "global";
   }
-  if (globalConfig.roleModels) {
-    const rm = deepMergeRoleModels(undefined, globalConfig.roleModels);
-    if (rm) {
-      overrides.roleModels = rm;
-    }
-    for (const [prefix, role] of Object.entries(ROLE_KEY_MAP) as Array<
-      ["scout" | "worker" | "verifier", TroopRole]
-    >) {
-      if (globalConfig.roleModels[role]?.model !== undefined) {
-        sources[`${prefix}.model`] = "global";
-      }
-      if (globalConfig.roleModels[role]?.thinking !== undefined) {
-        sources[`${prefix}.thinking`] = "global";
-      }
-    }
-  }
+  applyRoleModelsLayer(overrides, sources, globalConfig.roleModels, "global");
 
   // 2. Apply project layer (safe keys unconditionally; protectedPaths additively; shell commands only if trusted)
-  for (const key of nonShellScalarKeys) {
-    applyScalarKey(key, projectConfig, "project");
-  }
-
+  applyFieldKeys(NON_SHELL_SCALAR_KEYS, projectConfig, "project");
   if (projectConfig.protectedPaths !== undefined) {
     overrides.protectedPaths = mergeAdditiveProtectedPaths(
       globalConfig.protectedPaths,
@@ -996,26 +866,7 @@ export function loadEffectiveConfig(
     );
     sources.protectedPaths = "project";
   }
-
-  if (projectConfig.roleModels) {
-    const rm = deepMergeRoleModels(
-      overrides.roleModels,
-      projectConfig.roleModels,
-    );
-    if (rm) {
-      overrides.roleModels = rm;
-    }
-    for (const [prefix, role] of Object.entries(ROLE_KEY_MAP) as Array<
-      ["scout" | "worker" | "verifier", TroopRole]
-    >) {
-      if (projectConfig.roleModels[role]?.model !== undefined) {
-        sources[`${prefix}.model`] = "project";
-      }
-      if (projectConfig.roleModels[role]?.thinking !== undefined) {
-        sources[`${prefix}.thinking`] = "project";
-      }
-    }
-  }
+  applyRoleModelsLayer(overrides, sources, projectConfig.roleModels, "project");
 
   let untrustedProjectShellCommands: UntrustedProjectShellCommands | undefined;
   const projectFingerprint = computeProjectCommandsFingerprint(projectConfig);
@@ -1026,9 +877,7 @@ export function loadEffectiveConfig(
       projectFingerprint,
     );
     if (trusted) {
-      for (const key of shellKeys) {
-        applyScalarKey(key, projectConfig, "project");
-      }
+      applyFieldKeys(SHELL_COMMAND_KEYS, projectConfig, "project");
     } else {
       const untrusted: UntrustedProjectShellCommands = {
         repoRoot,
@@ -1038,44 +887,28 @@ export function loadEffectiveConfig(
       if (projectConfig.worktreeSetupCommand?.trim()) {
         untrusted.worktreeSetupCommand = projectConfig.worktreeSetupCommand.trim();
       }
-      if (
-        projectConfig.perMergeVerifyCommands &&
-        projectConfig.perMergeVerifyCommands.length > 0
-      ) {
+      if (projectConfig.perMergeVerifyCommands?.length) {
         untrusted.perMergeVerifyCommands = [
           ...projectConfig.perMergeVerifyCommands,
         ];
       }
-      if (
-        projectConfig.finalVerifyCommands &&
-        projectConfig.finalVerifyCommands.length > 0
-      ) {
+      if (projectConfig.finalVerifyCommands?.length) {
         untrusted.finalVerifyCommands = [...projectConfig.finalVerifyCommands];
       }
       untrustedProjectShellCommands = untrusted;
     }
   } else {
     // Empty verify command arrays execute nothing, so they are safe to apply without trust.
-    if (
-      projectConfig.perMergeVerifyCommands !== undefined &&
-      projectConfig.perMergeVerifyCommands.length === 0
-    ) {
-      overrides.perMergeVerifyCommands = [];
-      sources.perMergeVerifyCommands = "project";
-    }
-    if (
-      projectConfig.finalVerifyCommands !== undefined &&
-      projectConfig.finalVerifyCommands.length === 0
-    ) {
-      overrides.finalVerifyCommands = [];
-      sources.finalVerifyCommands = "project";
+    for (const key of ["perMergeVerifyCommands", "finalVerifyCommands"] as const) {
+      if (projectConfig[key] !== undefined && projectConfig[key].length === 0) {
+        overrides[key] = [];
+        sources[key] = "project";
+      }
     }
   }
 
-  const config = resolveRunConfig(overrides);
-
   const result: EffectiveConfigResult = {
-    config,
+    config: resolveRunConfig(overrides),
     overrides,
     globalConfigPath,
     globalConfigExists: globalLoaded.exists,
@@ -1172,11 +1005,15 @@ function parseIntValue(raw: string, key: string, min: number): number {
 function parsePositiveNumberValue(raw: string, key: string): number {
   const trimmed = raw.trim();
   if (!trimmed) {
-    throw new Error(`Invalid number value "${raw}" for "${key}". Expected a positive number`);
+    throw new Error(
+      `Invalid number value "${raw}" for "${key}". Expected a positive number`,
+    );
   }
   const n = Number(trimmed);
   if (!Number.isFinite(n) || n <= 0) {
-    throw new Error(`Invalid number value "${raw}" for "${key}". Expected a positive number`);
+    throw new Error(
+      `Invalid number value "${raw}" for "${key}". Expected a positive number`,
+    );
   }
   return n;
 }
@@ -1197,7 +1034,7 @@ function parseStringListValue(
         `Invalid JSON array for "${key}": ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    const items = validateStringArray(parsed, key, { allowEmpty: true });
+    const items = validateStringArray(parsed, key);
     return opts?.dedupe ? dedupeStrings(items) : items;
   }
   const items = trimmed
@@ -1261,7 +1098,6 @@ export function setPersistedConfigKey(
       return next;
     }
 
-    // field === "thinking"
     const trimmed = rawValue.trim().toLowerCase();
     if (!trimmed || trimmed === "inherit" || trimmed === "none") {
       if (next.roleModels?.[role]) {
@@ -1283,95 +1119,48 @@ export function setPersistedConfigKey(
     return next;
   }
 
-  switch (validKey) {
-    case "workerExecutionMode": {
+  const spec = FIELD_SPEC_MAP.get(validKey)!;
+  const target = next as Record<string, unknown>;
+  switch (spec.kind) {
+    case "enum": {
       const val = rawValue.trim();
-      if (!VALID_WORKER_MODES.has(val as WorkerExecutionMode)) {
+      if (!spec.choices.includes(val)) {
         throw new Error(
-          `Invalid workerExecutionMode "${rawValue}". Expected one of: delegation, rpc_detached`,
+          `Invalid ${spec.key} "${rawValue}". Expected one of: ${spec.choices.join(", ")}`,
         );
       }
-      next.workerExecutionMode = val as WorkerExecutionMode;
+      target[spec.key] = val;
       break;
     }
-    case "proposalPolicy": {
-      const val = rawValue.trim();
-      if (!VALID_PROPOSAL_POLICIES.has(val as ProposalPolicy)) {
-        throw new Error(
-          `Invalid proposalPolicy "${rawValue}". Expected one of: human_gate, auto_admit`,
-        );
-      }
-      next.proposalPolicy = val as ProposalPolicy;
+    case "int":
+      target[spec.key] = parseIntValue(rawValue, validKey, spec.min);
       break;
-    }
-    case "maxConcurrency":
-      next.maxConcurrency = parseIntValue(rawValue, validKey, 1);
-      break;
-    case "maxBudgetUsd": {
+    case "positiveNumber": {
       const lower = rawValue.trim().toLowerCase();
-      if (lower === "none" || lower === "unlimited") {
-        delete next.maxBudgetUsd;
+      if (spec.clearableWithNone && (lower === "none" || lower === "unlimited")) {
+        delete target[spec.key];
       } else {
-        next.maxBudgetUsd = parsePositiveNumberValue(rawValue, validKey);
+        target[spec.key] = parsePositiveNumberValue(rawValue, validKey);
       }
       break;
     }
-    case "maxTotalSpawns":
-      next.maxTotalSpawns = parseIntValue(rawValue, validKey, 1);
+    case "boolean":
+      target[spec.key] = parseBooleanValue(rawValue, validKey);
       break;
-    case "requireFreshVerifier":
-      next.requireFreshVerifier = parseBooleanValue(rawValue, validKey);
-      break;
-    case "autoApply":
-      next.autoApply = parseBooleanValue(rawValue, validKey);
-      break;
-    case "stallTimeoutMs":
-      next.stallTimeoutMs = parseIntValue(rawValue, validKey, 1);
-      break;
-    case "maxProposedTasksPerRun":
-      next.maxProposedTasksPerRun = parseIntValue(rawValue, validKey, 0);
-      break;
-    case "maxProposalDepth":
-      next.maxProposalDepth = parseIntValue(rawValue, validKey, 0);
-      break;
-    case "worktreeNodeModulesMode": {
-      const val = rawValue.trim();
-      if (!VALID_NODE_MODULES_MODES.has(val as WorktreeNodeModulesMode)) {
-        throw new Error(
-          `Invalid worktreeNodeModulesMode "${rawValue}". Expected one of: auto, setup_command, cow_clone, symlink`,
-        );
-      }
-      next.worktreeNodeModulesMode = val as WorktreeNodeModulesMode;
-      break;
-    }
-    case "worktreeSetupCommand": {
+    case "string": {
       const trimmed = rawValue.trim();
       if (!trimmed) {
         throw new Error(
-          `Invalid "worktreeSetupCommand": expected a non-empty command (use unset to clear)`,
+          `Invalid "${spec.key}": expected a non-empty command (use unset to clear)`,
         );
       }
-      next.worktreeSetupCommand = trimmed;
+      target[spec.key] = trimmed;
       break;
     }
-    case "perMergeVerifyCommands":
-      next.perMergeVerifyCommands = parseStringListValue(rawValue, validKey, ";");
-      break;
-    case "finalVerifyCommands":
-      next.finalVerifyCommands = parseStringListValue(rawValue, validKey, ";");
-      break;
-    case "protectedPaths":
-      next.protectedPaths = parseStringListValue(rawValue, validKey, ",", {
-        dedupe: true,
+    case "stringList":
+      target[spec.key] = parseStringListValue(rawValue, validKey, spec.delimiter, {
+        dedupe: spec.dedupe,
       });
-      break;
-    case "preserveVerifyCachePaths":
-      next.preserveVerifyCachePaths = parseStringListValue(
-        rawValue,
-        validKey,
-        ",",
-        { dedupe: true },
-      );
       break;
   }
 

@@ -111,15 +111,14 @@ export function computeTopologicalDepths(
   const taskIds = new Set(tasks.map((t) => t.id));
   const inDegree = new Map<string, number>();
   const dependents = new Map<string, string[]>();
-  const uniqueDeps = new Map<string, string[]>();
 
   for (const task of tasks) {
-    const deps: string[] = [];
+    let uniqueDepCount = 0;
     const seen = new Set<string>();
     for (const depId of task.dependsOn) {
       if (taskIds.has(depId) && !seen.has(depId)) {
         seen.add(depId);
-        deps.push(depId);
+        uniqueDepCount += 1;
         let list = dependents.get(depId);
         if (!list) {
           list = [];
@@ -128,8 +127,7 @@ export function computeTopologicalDepths(
         list.push(task.id);
       }
     }
-    uniqueDeps.set(task.id, deps);
-    inDegree.set(task.id, deps.length);
+    inDegree.set(task.id, uniqueDepCount);
   }
 
   const depths = new Map<string, number>();

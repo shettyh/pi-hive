@@ -12,6 +12,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { getRunBridge, readWorkerBinding } from "../src/bridge.ts";
 import { TroopController } from "../src/controller.ts";
+import { buildCleanGitEnv as buildBaseCleanGitEnv } from "../src/io.ts";
 import { UnixSocketBridgeClient } from "../src/ipc-bridge.ts";
 import { FakeRunnerAdapter, type FakeRunHandle } from "../src/runner/fake.ts";
 import { TroopStore, getRunDir, listRuns } from "../src/store.ts";
@@ -39,20 +40,12 @@ const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 const CMD_MAX_OUTPUT_BYTES = 128 * 1024;
 
 function buildCleanGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
-  delete env.GIT_INDEX_FILE;
-  delete env.GIT_COMMON_DIR;
-  delete env.GIT_OBJECT_DIRECTORY;
-  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
-  delete env.GIT_PREFIX;
+  const env = buildBaseCleanGitEnv(extra);
   for (const key of Object.keys(env)) {
     if (key.startsWith("NODE_TEST_")) {
       delete env[key];
     }
   }
-  env.GIT_TERMINAL_PROMPT = "0";
   return env;
 }
 
@@ -619,36 +612,18 @@ export async function runReferenceSmoke(
         (step.proposals?.length ?? 0) > 0;
       if (!hasBridgeWork) return;
 
-      if (binding.transport === "unix_socket") {
-        if (!binding.socketPath) {
-          throw new Error(
-            `Worker binding for "${binding.taskId}" uses unix_socket without socketPath`,
-          );
-        }
-        if (step.readBlackboard) {
-          await udsClient.readBlackboard(binding.socketPath, binding.token, {});
-          udsRequestsVerified++;
-        }
-        for (const post of step.blackboardPosts ?? []) {
-          await udsClient.postBlackboard(
-            binding.socketPath,
-            binding.token,
-            post,
-          );
-          udsRequestsVerified++;
-        }
-        for (const proposal of step.proposals ?? []) {
-          await udsClient.proposeTask(
-            binding.socketPath,
-            binding.token,
-            proposal,
-          );
-          udsRequestsVerified++;
-        }
-        return;
-      }
+      const isUds = binding.transport === "unix_socket";
+      const bridge = isUds
+        ? (() => {
+            if (!binding.socketPath) {
+              throw new Error(
+                `Worker binding for "${binding.taskId}" uses unix_socket without socketPath`,
+              );
+            }
+            return udsClient.createBridgeHandler(binding.socketPath);
+          })()
+        : getRunBridge(binding.runId);
 
-      const bridge = getRunBridge(binding.runId);
       if (!bridge) {
         throw new Error(
           `In-process run bridge not registered for run "${binding.runId}"`,
@@ -656,9 +631,11 @@ export async function runReferenceSmoke(
       }
       if (step.readBlackboard) {
         await bridge.readBlackboard(binding.token, {});
+        if (isUds) udsRequestsVerified++;
       }
       for (const post of step.blackboardPosts ?? []) {
         await bridge.postBlackboard(binding.token, post);
+        if (isUds) udsRequestsVerified++;
       }
       for (const proposal of step.proposals ?? []) {
         if (!bridge.proposeTask) {
@@ -667,6 +644,7 @@ export async function runReferenceSmoke(
           );
         }
         await bridge.proposeTask(binding.token, proposal);
+        if (isUds) udsRequestsVerified++;
       }
     };
 

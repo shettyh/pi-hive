@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
+import { buildCleanGitEnv, isPlainObject, writeFileAtomic } from "./io.ts";
 import type {
   BlackboardEntry,
   BlackboardEntryKind,
@@ -80,12 +80,11 @@ export interface BridgeHandler {
  * on worker task proposals (`verifyCommands`, `skipPerMergeVerify`, `skipVerifier`).
  */
 export function assertNoForbiddenProposalFields(value: unknown): void {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainObject(value)) {
     return;
   }
-  const rec = value as Record<string, unknown>;
   for (const field of FORBIDDEN_PROPOSAL_FIELDS) {
-    if (rec[field] !== undefined) {
+    if (value[field] !== undefined) {
       throw new Error(
         `troop_propose_task forbids "${field}" (proposed tasks inherit frozen run-level verification policy only)`,
       );
@@ -125,12 +124,12 @@ function validateNonEmptyStringArray(
 export function validateBridgeProposeTaskParams(
   value: unknown,
 ): BridgeProposeTaskParams {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainObject(value)) {
     throw new Error("Invalid troop_propose_task params: expected an object");
   }
   assertNoForbiddenProposalFields(value);
 
-  const rec = value as Record<string, unknown>;
+  const rec = value;
   for (const field of ["title", "description", "rationale"] as const) {
     const raw = rec[field];
     if (typeof raw !== "string" || raw.trim().length === 0) {
@@ -203,10 +202,10 @@ export function getRunBridge(runId: string): BridgeHandler | undefined {
 }
 
 export function validateWorkerBinding(value: unknown): TroopExtensionBinding {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isPlainObject(value)) {
     throw new Error("Invalid TroopExtensionBinding: expected a JSON object");
   }
-  const rec = value as Record<string, unknown>;
+  const rec = value;
   if (typeof rec.runId !== "string" || rec.runId.trim().length === 0) {
     throw new Error("Invalid TroopExtensionBinding: runId must be a non-empty string");
   }
@@ -255,15 +254,6 @@ export function validateWorkerBinding(value: unknown): TroopExtensionBinding {
   return binding;
 }
 
-function cleanGitEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-  delete env.GIT_DIR;
-  delete env.GIT_WORK_TREE;
-  delete env.GIT_INDEX_FILE;
-  delete env.GIT_COMMON_DIR;
-  return env;
-}
-
 /**
  * Resolves `<worktreeGitDir>/pi-troop-binding.json` strictly using `worktreePath`
  * as git's `cwd` (never `process.cwd()` or inherited `GIT_*` env vars).
@@ -277,7 +267,7 @@ export function resolveWorkerBindingPath(worktreePath: string): string {
     ["rev-parse", "--git-path", WORKER_BINDING_FILENAME],
     {
       cwd: worktreePath,
-      env: cleanGitEnv(),
+      env: buildCleanGitEnv(),
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -295,18 +285,9 @@ export function writeWorkerBinding(
   binding: TroopExtensionBinding,
 ): void {
   const validated = validateWorkerBinding(binding);
-  const dir = path.dirname(bindingFilePath);
-  mkdirSync(dir, { recursive: true });
-
-  const tmpPath = path.join(
-    dir,
-    `.${path.basename(bindingFilePath)}.${randomBytes(6).toString("hex")}.tmp`,
-  );
-  writeFileSync(tmpPath, `${JSON.stringify(validated, null, 2)}\n`, {
-    encoding: "utf8",
+  writeFileAtomic(bindingFilePath, `${JSON.stringify(validated, null, 2)}\n`, {
     mode: 0o600,
   });
-  renameSync(tmpPath, bindingFilePath);
 }
 
 export function readWorkerBinding(
@@ -357,13 +338,13 @@ export function readWorkerBindingFromEnv(
     );
   }
 
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+  if (!isPlainObject(parsed)) {
     throw new Error(
       `Invalid ${WORKER_BINDING_ENV_VAR}: expected a JSON object`,
     );
   }
 
-  const entry = (parsed as Record<string, unknown>)[WORKER_BINDING_ENV_KEY];
+  const entry = parsed[WORKER_BINDING_ENV_KEY];
   if (entry === undefined) {
     throw new Error(
       `${WORKER_BINDING_ENV_VAR} is missing key "${WORKER_BINDING_ENV_KEY}"`,
