@@ -56,6 +56,17 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
     description: "Show current swarm run status, tasks, and budget",
   },
   {
+    name: "inspect",
+    usage: "/troop inspect <taskId>",
+    description:
+      "Show full task details, attempts, blackboard entries, proposals, and live activity",
+  },
+  {
+    name: "logs",
+    usage: "/troop logs [limit]",
+    description: "Show recent run audit log events (default 20, max 200)",
+  },
+  {
     name: "diff",
     usage: "/troop diff [taskId]",
     description: "Show diff for the integration branch or a specific task",
@@ -72,8 +83,10 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   },
   {
     name: "resume",
-    usage: "/troop resume [--max-budget <usd>] [--max-spawns <n>]",
-    description: "Resume a paused swarm run (optionally raising budget/spawn caps)",
+    usage:
+      '/troop resume [--max-budget <usd>] [--max-spawns <n>] [--worktree-setup "<cmd>"]',
+    description:
+      "Resume a paused swarm run (optionally raising caps or setting worktree setup command)",
   },
   {
     name: "retry",
@@ -173,10 +186,17 @@ export type TroopCommand =
   | { kind: "review" }
   | { kind: "approve" }
   | { kind: "status" }
+  | { kind: "inspect"; taskId: string }
+  | { kind: "logs"; limit?: number }
   | { kind: "diff"; taskId?: string }
   | { kind: "apply"; mode?: ApplyIntegrationMode; branchName?: string }
   | { kind: "pause"; stopActive: boolean }
-  | { kind: "resume"; maxBudgetUsd?: number; maxTotalSpawns?: number }
+  | {
+      kind: "resume";
+      maxBudgetUsd?: number;
+      maxTotalSpawns?: number;
+      worktreeSetupCommand?: string;
+    }
   | { kind: "retry"; taskId: string }
   | { kind: "skip"; taskId: string; unblockDependents: boolean }
   | {
@@ -885,6 +905,30 @@ export function parseTroopCommand(args: string): TroopCommand {
     case "configure":
       return parseConfigureCommand(rest);
 
+    case "inspect":
+      if (rest.length !== 1 || rest[0].startsWith("-")) {
+        return { kind: "error", message: "Usage: /troop inspect <taskId>" };
+      }
+      return { kind: "inspect", taskId: rest[0] };
+
+    case "logs": {
+      if (rest.length === 0) {
+        return { kind: "logs" };
+      }
+      if (rest.length > 1) {
+        return { kind: "error", message: "Usage: /troop logs [limit]" };
+      }
+      const parsed = parsePositiveInt(rest[0], "limit");
+      if (!parsed.ok) {
+        return {
+          kind: "error",
+          message:
+            "Usage: /troop logs [limit] (limit must be an integer between 1 and 200)",
+        };
+      }
+      return { kind: "logs", limit: Math.min(parsed.value, 200) };
+    }
+
     case "diff":
       if (rest.length > 1 || (rest[0] && rest[0].startsWith("-"))) {
         return { kind: "error", message: "Usage: /troop diff [taskId]" };
@@ -932,16 +976,42 @@ export function parseTroopCommand(args: string): TroopCommand {
     case "resume": {
       let maxBudgetUsd: number | undefined;
       let maxTotalSpawns: number | undefined;
-      for (let i = 0; i < rest.length; i++) {
-        const tok = rest[i];
-        if (tok === "--max-budget") {
-          const parsed = parsePositiveNumber(rest[++i], "--max-budget");
+      let worktreeSetupCommand: string | undefined;
+      for (let i = 0; i < restDetailed.length; i++) {
+        const { value: tok } = restDetailed[i];
+        const { flag, inlineValue } = splitFlagEquals(tok);
+        if (flag === "--max-budget") {
+          const raw = inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
+          const parsed = parsePositiveNumber(raw, "--max-budget");
           if (!parsed.ok) return { kind: "error", message: parsed.error };
           maxBudgetUsd = parsed.value;
-        } else if (tok === "--max-spawns") {
-          const parsed = parsePositiveInt(rest[++i], "--max-spawns");
+        } else if (flag === "--max-spawns") {
+          const raw = inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
+          const parsed = parsePositiveInt(raw, "--max-spawns");
           if (!parsed.ok) return { kind: "error", message: parsed.error };
           maxTotalSpawns = parsed.value;
+        } else if (flag === "--worktree-setup") {
+          let raw: string | undefined;
+          if (inlineValue !== undefined) {
+            raw = inlineValue;
+          } else {
+            const nextTok = restDetailed[++i];
+            if (!nextTok || (!nextTok.quoted && nextTok.value.startsWith("--"))) {
+              return {
+                kind: "error",
+                message: "--worktree-setup requires a non-empty command",
+              };
+            }
+            raw = nextTok.value;
+          }
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            return {
+              kind: "error",
+              message: "--worktree-setup requires a non-empty command",
+            };
+          }
+          worktreeSetupCommand = trimmed;
         } else {
           return {
             kind: "error",
@@ -952,6 +1022,9 @@ export function parseTroopCommand(args: string): TroopCommand {
       const cmd: TroopCommand = { kind: "resume" };
       if (maxBudgetUsd !== undefined) cmd.maxBudgetUsd = maxBudgetUsd;
       if (maxTotalSpawns !== undefined) cmd.maxTotalSpawns = maxTotalSpawns;
+      if (worktreeSetupCommand !== undefined) {
+        cmd.worktreeSetupCommand = worktreeSetupCommand;
+      }
       return cmd;
     }
 
@@ -1060,6 +1133,8 @@ export function formatHelpText(): string {
     "approve",
     "configure",
     "status",
+    "inspect",
+    "logs",
     "diff",
     "apply",
     "clean",

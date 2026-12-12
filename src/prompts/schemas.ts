@@ -192,6 +192,7 @@ Verification guidance:
 - Split fast incremental checks into suggestedPerMergeVerifyCommands and full-repo checks into suggestedFinalVerifyCommands.
 - Set skipPerMergeVerify: true ONLY on early interface-changing tasks whose callers are repaired by downstream tasks before final verification.
 - Set skipVerifier: true ONLY on narrow mechanical or test-only tasks fully attested by deterministic checks.
+- suggestedWorktreeSetupCommand: Whenever suggestedPerMergeVerifyCommands or suggestedFinalVerifyCommands invoke Node/JS/workspace tooling in a sub-package (e.g., "npm --prefix sync-server test"), OR when any task owns a dependency manifest ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", etc.), OR in monorepo workspaces ("pnpm-workspace.yaml", "package.json#workspaces"), set suggestedWorktreeSetupCommand to a fast deterministic install command (e.g., "npm --prefix sync-server ci" or "npm ci") so isolated Git worktrees have dependencies ready.
 - suggestedPreserveVerifyCachePaths: ONLY suggest untracked build-cache directories that are ALREADY matched by .gitignore in the repository (e.g., ".turbo", "target"); omit paths for new or unignored directories (e.g., a new subdirectory not yet covered by .gitignore).
 - Return valid JSON matching the requested ScoutDraft schema.`;
 

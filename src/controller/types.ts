@@ -2,16 +2,19 @@ import type { ProposalArbitrationResult } from "../proposals.ts";
 import type { recomputeTaskStates } from "../dag.ts";
 import type { TroopStore } from "../store.ts";
 import type {
+  ActiveWorkerActivity,
   PauseReason,
   RunConfig,
   RunStatus,
   RunnerAdapter,
   ScoutDraft,
   SwarmRun,
+  TaskInspection,
   TaskNode,
   TroopEvent,
   TroopStatusSnapshot,
 } from "../types.ts";
+export type { ActiveWorkerActivity, TaskInspection };
 import type { WorktreeManager } from "../worktree.ts";
 import type { WorkerBridgeHost } from "./bridge-host.ts";
 import type { RunnerSessionTracker } from "./runner-sessions.ts";
@@ -57,6 +60,7 @@ export interface PauseOptions {
 export interface ResumeOptions {
   maxBudgetUsd?: number;
   maxTotalSpawns?: number;
+  worktreeSetupCommand?: string;
 }
 
 export interface SkipTaskOptions {

@@ -23,7 +23,9 @@ import type {
   RunnerAdapter,
   ScoutDraft,
   SwarmRun,
+  TaskInspection,
   TaskNode,
+  TroopEvent,
 } from "../types.ts";
 import type { UserConfigOptions } from "../user-config.ts";
 import type {
@@ -44,6 +46,7 @@ export interface TroopControllerLike {
   resume(opts?: {
     maxBudgetUsd?: number;
     maxTotalSpawns?: number;
+    worktreeSetupCommand?: string;
   }): Promise<unknown>;
   retryTask(taskId: string): Promise<unknown>;
   skipTask(
@@ -78,6 +81,8 @@ export interface TroopControllerLike {
   abort(): Promise<unknown>;
   clean(opts?: { deleteBranches?: boolean }): Promise<void>;
   getSnapshot(): TroopStatusSnapshot;
+  inspectTask(taskId: string): TaskInspection;
+  getRecentAuditEvents(limit?: number): TroopEvent[];
   getLastDiagnostic(): string | undefined;
   shutdown(): Promise<void>;
 }

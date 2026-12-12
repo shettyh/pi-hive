@@ -18,7 +18,8 @@ export type PauseReason =
   | "verifier_error"
   | "verifier_escalation"
   | "final_verify_failed"
-  | "recovered";
+  | "recovered"
+  | "setup_required";
 
 export type TaskStatus =
   | "pending"
@@ -279,6 +280,25 @@ export interface ApplyAmendmentResult {
   resolvedBlockersCount: number;
 }
 
+export interface ActiveWorkerActivity {
+  taskId: string;
+  attempt: number;
+  startedAt: string;
+  lastActivityAt: string;
+  currentAction?: string;
+  toolName?: string;
+  recentOutput?: string;
+  stalled?: boolean;
+}
+
+export interface TaskInspection {
+  runId: string;
+  task: TaskNode;
+  blackboard: BlackboardEntry[];
+  proposals: ProposedTask[];
+  activeActivity?: ActiveWorkerActivity;
+}
+
 export interface TroopStatusSnapshot {
   run: SwarmRun;
   tasks: TaskNode[];
@@ -289,6 +309,9 @@ export interface TroopStatusSnapshot {
   pendingProposalsCount?: number;
   pendingContractBlockersCount?: number;
   draftTaskCount?: number;
+  activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
+  lastDiagnostic?: string;
+  activeVerifyingTaskId?: string;
 }
 
 export interface ScoutTaskDraft {
@@ -369,6 +392,8 @@ export interface RunnerEvent {
   structuredOutput?: unknown;
   error?: string;
   usage?: RunUsage;
+  currentAction?: string;
+  toolName?: string;
 }
 
 export interface RunnerAdapter {

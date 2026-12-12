@@ -4,10 +4,13 @@ import {
   TROOP_SUBCOMMAND_SPECS,
   formatAmendmentApplied,
   formatAmendmentDraft,
+  formatAuditLogs,
+  formatFooterStatus,
   formatHelpText,
   formatPauseReasonMessage,
   formatProposalsList,
   formatStatusReport,
+  formatTaskInspection,
   formatTroopStatus,
   formatWidgetLines,
   parseAmendmentFromEditor,
@@ -22,7 +25,9 @@ import type {
   ProposalSpliceDiagnostics,
   ProposedTask,
   SwarmRun,
+  TaskInspection,
   TaskNode,
+  TroopEvent,
 } from "../src/types.ts";
 
 function makeRun(overrides?: Partial<SwarmRun>): SwarmRun {
@@ -799,6 +804,429 @@ describe("Phase 2 pure formatters: proposals list & amendment draft/applied/edit
         base,
       ).ok,
       false,
+    );
+  });
+});
+
+describe("Observability CLI parsers & formatters (inspect, logs, resume --worktree-setup, live widget, footer pill)", () => {
+  it("parses /troop inspect, /troop logs, and /troop resume --worktree-setup and documents them in help", () => {
+    assert.deepEqual(parseTroopCommand("inspect t0-rust-ffi"), {
+      kind: "inspect",
+      taskId: "t0-rust-ffi",
+    });
+    assert.equal(parseTroopCommand("inspect").kind, "error");
+    assert.equal(parseTroopCommand("inspect t1 t2").kind, "error");
+    assert.equal(parseTroopCommand("inspect --flag").kind, "error");
+
+    assert.deepEqual(parseTroopCommand("logs"), { kind: "logs" });
+    assert.deepEqual(parseTroopCommand("logs 50"), { kind: "logs", limit: 50 });
+    assert.deepEqual(parseTroopCommand("logs 999"), {
+      kind: "logs",
+      limit: 200,
+    });
+    assert.equal(parseTroopCommand("logs 0").kind, "error");
+    assert.equal(parseTroopCommand("logs -5").kind, "error");
+    assert.equal(parseTroopCommand("logs abc").kind, "error");
+    assert.equal(parseTroopCommand("logs 10 20").kind, "error");
+
+    assert.deepEqual(
+      parseTroopCommand(
+        'resume --worktree-setup "npm --prefix sync-server ci"',
+      ),
+      {
+        kind: "resume",
+        worktreeSetupCommand: "npm --prefix sync-server ci",
+      },
+    );
+    assert.deepEqual(
+      parseTroopCommand(
+        'resume --max-budget 8 --max-spawns 30 --worktree-setup="pnpm install --frozen-lockfile"',
+      ),
+      {
+        kind: "resume",
+        maxBudgetUsd: 8,
+        maxTotalSpawns: 30,
+        worktreeSetupCommand: "pnpm install --frozen-lockfile",
+      },
+    );
+    assert.equal(parseTroopCommand("resume --worktree-setup").kind, "error");
+    assert.equal(parseTroopCommand('resume --worktree-setup ""').kind, "error");
+    assert.equal(
+      parseTroopCommand('resume --worktree-setup "   "').kind,
+      "error",
+    );
+    assert.equal(
+      parseTroopCommand("resume --worktree-setup --max-spawns 10").kind,
+      "error",
+    );
+
+    const names = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
+    assert.ok(names.includes("inspect"));
+    assert.ok(names.includes("logs"));
+
+    const help = formatHelpText();
+    assert.match(help, /\/troop inspect <taskId>/);
+    assert.match(help, /\/troop logs \[limit\]/);
+    assert.match(help, /--worktree-setup "<cmd>"/);
+  });
+
+  it("formats setup_required pause guidance, compact status paths, live worker activity, diagnostic summary, and footer pill", () => {
+    const setupMsg = formatPauseReasonMessage("setup_required");
+    assert.match(
+      setupMsg,
+      /paused \(setup_required\) — run \/troop resume --worktree-setup "<cmd>", or \/troop logs for details/,
+    );
+
+    const nowMs = Date.parse("2026-12-11T19:07:14Z");
+    const runningSnap = makeSnapshot({
+      tasks: [
+        makeTask({
+          id: "t0",
+          title: "Schema",
+          status: "integrated",
+          ownedPaths: [
+            "src/a.ts",
+            "src/b.ts",
+            "src/c.ts",
+            "src/d.ts",
+            "src/e.ts",
+          ],
+        }),
+        makeTask({
+          id: "t1-rust-ffi",
+          title: "Rust FFI",
+          status: "running",
+          leaseHeld: true,
+          ownedPaths: ["rust/ffi/a.rs", "rust/ffi/b.rs", "rust/ffi/c.rs"],
+        }),
+        makeTask({
+          id: "t2-schema",
+          title: "Verify Schema",
+          status: "verifying",
+          leaseHeld: true,
+          ownedPaths: ["src/schema.ts"],
+        }),
+      ],
+      activeWorkers: 1,
+      activeVerifyingTaskId: "t2-schema",
+      activeWorkerActivities: {
+        "t1-rust-ffi": {
+          taskId: "t1-rust-ffi",
+          attempt: 1,
+          startedAt: "2026-12-11T19:05:00Z",
+          lastActivityAt: "2026-12-11T19:07:10Z",
+          currentAction: "bash: cargo build --release",
+          toolName: "bash",
+          stalled: false,
+        },
+      },
+    });
+
+    // Compact /troop status truncates >2 ownedPaths, shows live activity, and includes inspect/logs hint
+    const status = formatStatusReport(runningSnap, nowMs);
+    assert.match(status, /src\/a\.ts, src\/b\.ts \(\+3 more\)/);
+    assert.doesNotMatch(status, /src\/e\.ts/);
+    assert.match(status, /rust\/ffi\/a\.rs, rust\/ffi\/b\.rs \(\+1 more\)/);
+    assert.match(status, /active 2m14s: bash: cargo build --release/);
+    assert.match(status, /\/troop inspect <taskId>/);
+    assert.match(status, /\/troop logs/);
+
+    // Live widget includes verifying line and active worker line with elapsed time & currentAction
+    const widget = formatWidgetLines(runningSnap, nowMs);
+    assert.ok(widget.some((l) => /✓ verifying t2-schema/.test(l)));
+    assert.ok(
+      widget.some((l) =>
+        /▶ t1-rust-ffi \(2m14s\) bash: cargo build --release/.test(l),
+      ),
+    );
+
+    // Stalled worker tag & >4 active worker cap in widget
+    const manyActiveSnap = makeSnapshot({
+      tasks: [
+        makeTask({ id: "t1", status: "running" }),
+        makeTask({ id: "t2", status: "running" }),
+        makeTask({ id: "t3", status: "running" }),
+        makeTask({ id: "t4", status: "running" }),
+        makeTask({ id: "t5", status: "running" }),
+      ],
+      activeWorkers: 5,
+      activeWorkerActivities: {
+        t1: {
+          taskId: "t1",
+          attempt: 1,
+          startedAt: "2026-12-11T19:05:00Z",
+          lastActivityAt: "2026-12-11T19:05:01Z",
+          currentAction: "bash: gradle assembleDebug",
+          stalled: true,
+        },
+        t2: {
+          taskId: "t2",
+          attempt: 1,
+          startedAt: "2026-12-11T19:06:00Z",
+          lastActivityAt: "2026-12-11T19:07:00Z",
+          currentAction: "edit src/two.ts",
+        },
+        t3: {
+          taskId: "t3",
+          attempt: 1,
+          startedAt: "2026-12-11T19:06:30Z",
+          lastActivityAt: "2026-12-11T19:07:00Z",
+          currentAction: "edit src/three.ts",
+        },
+        t4: {
+          taskId: "t4",
+          attempt: 1,
+          startedAt: "2026-12-11T19:06:40Z",
+          lastActivityAt: "2026-12-11T19:07:00Z",
+          currentAction: "edit src/four.ts",
+        },
+        t5: {
+          taskId: "t5",
+          attempt: 1,
+          startedAt: "2026-12-11T19:06:50Z",
+          lastActivityAt: "2026-12-11T19:07:00Z",
+          currentAction: "edit src/five.ts",
+        },
+      },
+    });
+    const manyWidget = formatWidgetLines(manyActiveSnap, nowMs);
+    assert.ok(manyWidget.some((l) => /\[stalled\?\]/.test(l)));
+    assert.ok(manyWidget.some((l) => /\(\+2 more active\)/.test(l)));
+
+    // Paused (setup_required) with long (~290 char) lastDiagnostic preserves recovery command in status & logs, truncates in widget
+    const longSetupDiag =
+      'Dependency isolation trap: task "t1" owns manifest "sync-server/package-lock.json" while existing repo node_modules requires isolated setup; configure worktreeSetupCommand via /troop resume --worktree-setup "npm --prefix sync-server ci" or /troop configure set worktreeSetupCommand "npm --prefix sync-server ci" --project.';
+    const setupPausedSnap = makeSnapshot({
+      run: makeRun({ status: "paused", pauseReason: "setup_required" }),
+      tasks: [makeTask({ id: "t1", status: "failed" })],
+      activeWorkers: 0,
+      lastDiagnostic: longSetupDiag,
+    });
+    const setupStatus = formatStatusReport(setupPausedSnap, nowMs);
+    assert.match(setupStatus, /Diagnostic: Dependency isolation trap/);
+    assert.match(
+      setupStatus,
+      /Diagnostic:.*\/troop resume --worktree-setup "npm --prefix sync-server ci"/,
+    );
+    assert.match(setupStatus, /\/troop resume --worktree-setup "<cmd>"/);
+
+    const setupWidget = formatWidgetLines(setupPausedSnap, nowMs);
+    assert.ok(setupWidget.some((l) => /paused \(setup_required\)/.test(l)));
+    assert.ok(setupWidget.some((l) => /diag: Dependency isolation trap/.test(l)));
+    assert.ok(
+      setupWidget.some((l) =>
+        /Run \/troop inspect t1 or \/troop logs for details/.test(l),
+      ),
+    );
+
+    // Footer status pill across all lifecycle states
+    assert.equal(formatFooterStatus(null), undefined);
+    assert.equal(
+      formatFooterStatus(runningSnap),
+      "troop: running 1/3 (1 active, verifying t2-schema)",
+    );
+    assert.equal(
+      formatFooterStatus(
+        makeSnapshot({
+          tasks: [
+            makeTask({ id: "t0", status: "integrated" }),
+            makeTask({ id: "t1", status: "running" }),
+            makeTask({ id: "t2", status: "running" }),
+          ],
+          activeWorkers: 2,
+        }),
+      ),
+      "troop: running 1/3 (2 active)",
+    );
+    assert.equal(
+      formatFooterStatus(setupPausedSnap),
+      "troop: paused (setup_required)",
+    );
+    assert.equal(
+      formatFooterStatus(
+        makeSnapshot({
+          run: makeRun({ status: "completed" }),
+          tasks: [
+            makeTask({ id: "t0", status: "integrated" }),
+            makeTask({ id: "t1", status: "integrated" }),
+          ],
+          activeWorkers: 0,
+        }),
+      ),
+      "troop: completed 2/2",
+    );
+    assert.equal(
+      formatFooterStatus(
+        makeSnapshot({
+          run: makeRun({ status: "contract_review" }),
+          tasks: [],
+          draftTaskCount: 5,
+          activeWorkers: 0,
+        }),
+      ),
+      "troop: contract_review (5 tasks)",
+    );
+  });
+
+  it("formats full untruncated /troop inspect output and /troop logs audit trail", () => {
+    const longBlocker = `Contract missing User.tenantId field required across services. ${"Detailed explanation. ".repeat(20)}END_OF_BLOCKER`;
+    const inspection: TaskInspection = {
+      runId: "20261211-190000-def456",
+      task: makeTask({
+        id: "t2",
+        title: "Sync server auth",
+        description: "Wire JWT verification",
+        dependsOn: ["t0", "t1"],
+        ownedPaths: [
+          "sync-server/src/a.ts",
+          "sync-server/src/b.ts",
+          "sync-server/src/c.ts",
+          "sync-server/src/d.ts",
+        ],
+        acceptanceCriteria: ["Rejects expired tokens", "All unit tests pass"],
+        verifyCommands: ["npm --prefix sync-server test"],
+        status: "running",
+        leaseHeld: true,
+        attempts: [
+          {
+            attempt: 1,
+            contractVersion: 1,
+            baseIntegrationSha: "11111111",
+            attemptBaseSha: "11111111",
+            outcome: "verifier_rejected",
+            summary: "Missing audience claim check in verifyJwt()",
+            verdict: {
+              pass: false,
+              blockers: [
+                {
+                  category: "correctness_bug",
+                  path: "sync-server/src/a.ts",
+                  line: 42,
+                  description: "aud claim not validated",
+                  requiredFix: "Pass audience option to jwt.verify",
+                },
+              ],
+              nonBlockingNotes: [],
+            },
+            startedAt: "2026-12-11T19:00:00Z",
+            endedAt: "2026-12-11T19:01:35Z",
+          },
+        ],
+      }),
+      blackboard: [
+        {
+          id: "bb-1",
+          taskId: "t2",
+          attempt: 1,
+          status: "provisional",
+          kind: "contract_blocker",
+          summary: longBlocker,
+          paths: ["sync-server/src/a.ts"],
+          createdAt: "2026-12-11T19:01:00Z",
+        },
+      ],
+      proposals: [makeProposal({ id: "prop-9", proposedByTaskId: "t2" })],
+      activeActivity: {
+        taskId: "t2",
+        attempt: 2,
+        startedAt: "2026-12-11T19:02:00Z",
+        lastActivityAt: "2026-12-11T19:03:00Z",
+        toolName: "bash",
+        currentAction: "bash: npm --prefix sync-server test",
+        recentOutput: "Running 14 tests...",
+      },
+    };
+
+    const inspectOut = formatTaskInspection(
+      inspection,
+      Date.parse("2026-12-11T19:03:10Z"),
+    );
+    assert.match(inspectOut, /Task t2 \[running\] — Sync server auth/);
+    assert.match(inspectOut, /sync-server\/src\/d\.ts/);
+    assert.match(inspectOut, /npm --prefix sync-server test/);
+    assert.match(inspectOut, /#1 \[verifier_rejected\] \(1m35s, contract v1\)/);
+    assert.match(inspectOut, /Blocker \[correctness_bug\] sync-server\/src\/a\.ts:42/);
+    assert.ok(inspectOut.includes("END_OF_BLOCKER"));
+    assert.match(inspectOut, /prop-9 \[pending\]/);
+    assert.match(inspectOut, /Live worker activity \(attempt #2\):/);
+    assert.match(inspectOut, /Elapsed: 1m10s \| Quiet: 10s/);
+
+    // Audit logs formatting
+    assert.match(
+      formatAuditLogs([], { runId: "r-empty" }),
+      /No audit events recorded for run r-empty/,
+    );
+    const sampleEvents: TroopEvent[] = [
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:00:05.123Z",
+        runId: "r1",
+        type: "run_created",
+        goal: "Add sync server",
+        baseCommit: "1111111122222222",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:01:12.000Z",
+        runId: "r1",
+        type: "task_status_changed",
+        taskId: "t1",
+        from: "running",
+        to: "verifying",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:02:00.000Z",
+        runId: "r1",
+        type: "verify_command_finished",
+        phase: "per_merge",
+        taskId: "t1",
+        command: "npm test",
+        exitCode: 0,
+        durationMs: 4200,
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:03:00.000Z",
+        runId: "r1",
+        type: "stall_detected",
+        role: "troop-worker",
+        taskId: "t2",
+        requestId: "req-1",
+        idleMs: 300_000,
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:04:00.000Z",
+        runId: "r1",
+        type: "error",
+        scope: "worktree_setup",
+        taskId: "t2",
+        message:
+          'Dependency isolation trap for sync-server/package-lock.json while repo node_modules exists; recover by running /troop resume --worktree-setup "npm --prefix sync-server ci"',
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:05:00.000Z",
+        runId: "r1",
+        type: "future_custom_event",
+        taskId: "t2",
+        summary: "Forward-compatible event payload",
+      } as unknown as TroopEvent,
+    ];
+    const logsOut = formatAuditLogs(sampleEvents, { runId: "r1" });
+    assert.match(logsOut, /Recent audit logs \(r1\) \(6 events\):/);
+    assert.match(logsOut, /19:00:05 run_created — goal="Add sync server"/);
+    assert.match(logsOut, /19:01:12 task_status_changed \[t1\] — running -> verifying/);
+    assert.match(logsOut, /19:02:00 verify_command_finished \[t1\] — per_merge exit=0 \(4s\) `npm test`/);
+    assert.match(logsOut, /19:03:00 stall_detected \[t2\] — troop-worker quiet 300s/);
+    assert.match(
+      logsOut,
+      /19:04:00 error \[t2\] — \[worktree_setup\].*\/troop resume --worktree-setup "npm --prefix sync-server ci"/,
+    );
+    assert.match(
+      logsOut,
+      /19:05:00 future_custom_event \[t2\] — Forward-compatible event payload/,
     );
   });
 });
