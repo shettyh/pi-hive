@@ -175,7 +175,7 @@ This promotes durable mid-run scrollback comms and completion summaries **out of
    - Sequence on `completed`:
      1. If `autoApply` is enabled, run `ctrl.apply("auto")` first (smart fallback: `ff` → clean `merge --no-edit` → `troop/result-<runId>`), and run best-effort `ctrl.clean({ deleteBranches: true })` after clean branch landing.
      2. Emit the final `pi-troop-milestone` landing card.
-     3. Gather a structured `TroopCompletionSummary` (`ctrl.getCompletionSummary()`, including task statuses/summaries, `diffStat`, up to 12 recent `decision`/`warning`/`interface` blackboard highlights, `contracts.md` excerpt, budget, and landing/undo SHAs).
+     3. Gather a structured `TroopCompletionSummary` (`ctrl.getCompletionSummary()`, including task statuses/summaries, `diffStat`, up to 12 recent `decision`/`warning`/`interface_note` blackboard highlights, `contracts.md` excerpt, budget, and landing/undo SHAs).
      4. If `ctx.hasUI` is true, call `pi.sendMessage({ customType: "pi-troop-wakeup", content, display: true, details }, { triggerTurn: true, deliverAs: "followUp" })`. Pi wakes up once and presents a concise, human-readable summary covering what changed, what passed verification, how it landed, and `/troop undo` guidance.
    - Sequence on `paused` (human checkpoint) or `failed`:
      - Emit the milestone card and (when `ctx.hasUI`) send a `pi-troop-wakeup` so Pi explains the exact pause reason and concrete recovery options in chat.
@@ -291,7 +291,7 @@ Follow-up waves currently launch as warm linked runs carrying forward prior `con
 
 To preserve institutional memory without saturating context windows:
 
-- **Main agent (`before_agent_start` + `pi-troop-wakeup`):** Receives only a compact structured snapshot (run metadata, 1-line task statuses, `diffStat`, up to 12 recent `decision`/`warning`/`interface` blackboard entries, and a bounded `contracts.md` excerpt), never raw worker transcripts.
+- **Main agent (`before_agent_start` + `pi-troop-wakeup`):** Receives only a compact structured snapshot (run metadata, 1-line task statuses, `diffStat`, up to 12 recent `decision`/`warning`/`interface_note` blackboard entries, and a bounded `contracts.md` excerpt), never raw worker transcripts.
 - **Follow-up waves (`troop_steer(action: "followup")`):** Carry forward the prior run's `contracts.md` and high-signal blackboard discoveries so follow-up scouting starts warm, while every worker still starts with a fresh isolated context window containing only its task spec, contracts, and relevant blackboard entries (preserving RFC-0001's anti-saturation guarantee).
 
 ### Configuration & Command Surface (Alignment with RFC-0003)
@@ -301,7 +301,7 @@ Because Pi's main agent stays alive as the live orchestrator, **no modal command
 - **Slimmed daily primary command surface:**
   - `/troop "<goal>"` (with `--plan`, `--no-apply`, `--max-budget`, `--concurrency`, `--yes`, plus `--flag=value` syntax)
   - `/troop` *(bare)* — contextual TUI hub in interactive Pi (or compact primary help when idle / headless)
-  - `/troop stop [--force]` — zero-LLM kill switch (aliases: `exit`, `abort`)
+  - `/troop stop [--force]` — zero-LLM kill switch (aborts immediately; `--force` also cleans up worktrees and temporary branches; aliases: `exit`, `abort`)
   - `/troop undo` — safe 1-step rollback of the latest applied run
   - `/troop configure` — interactive configuration wizard & CLI sub-actions
   - `/troop status`, `/troop diff`, `/troop help`
@@ -327,7 +327,7 @@ pi-troop features and components that this RFC interacts with.
 ### Blackboard & Shared State
 
 - [x] On-disk state store & durability / crash recovery (additive SQLite migration for `target_branch`, `pre_apply_head_sha`, `applied_head_sha`, `steering_notes_json`)
-- [x] Blackboard entries (top `decision`/`warning`/`interface` highlights surfaced in `TroopCompletionSummary`)
+- [x] Blackboard entries (top `decision`/`warning`/`interface_note` highlights surfaced in `TroopCompletionSummary`)
 - [ ] Cross-process worker protocol (unchanged)
 
 ### Worker Execution & Isolation

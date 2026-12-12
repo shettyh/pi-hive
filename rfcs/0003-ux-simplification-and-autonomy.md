@@ -82,7 +82,7 @@ Daily interactive usage reduces to **default goal execution**, a **contextual ba
 | `/troop status` | Run progress, task states with inline 1-line failure reasons, and budget usage. | `inspect`, `logs` (hidden aliases; also available via `troop_inspect`) |
 | `/troop diff [taskId]` | Unified integration-branch or single-task diff. | *(kept)* |
 | `/troop undo` | Safe 1-step rollback of the last applied run. Refuses unless on `run.targetBranch`, `HEAD === appliedHeadSha`, and `ctx.cwd` is clean; otherwise prints exact manual `git revert` guidance. | New reversibility net making default `autoApply` safe |
-| `/troop stop` | Zero-LLM kill switch / context-aware stop: in TUI while running/paused, prompts `[Pause (keep progress) \| Abort run \| Cancel]`; with `--force` or `!ctx.hasUI`, aborts immediately. Aliases: `exit`, `abort`. | `abort` (alias), `exit` (alias), `pause --stop-active` |
+| `/troop stop` | Zero-LLM kill switch: aborts the active run immediately without prompting; `--force` also cleans up temporary worktrees and branches. Aliases: `exit`, `abort`. | `abort` (alias), `exit` (alias), `pause --stop-active` |
 | `/troop configure` | Interactive defaults wizard (with fixed model-edit & empty-Enter behavior) plus `show` / `set` / `unset` / `reset` CLI sub-actions for scripting. | *(kept; upgraded)* |
 | `/troop help` | Compact primary command card. Pass `/troop help --all` to display all hidden compatibility aliases (including `apply`, `plan`, `run`, `pause`, `resume`, `steer`, `proposals`, `amend`, `diagnose`, `clean`, etc.). | *(slimmed default output)* |
 
@@ -120,7 +120,7 @@ Tab completion (`TROOP_SUBCOMMAND_SPECS` / `getArgumentCompletions`) returns onl
 | 8 | `logs` | **Hidden Compatibility Alias** | Maps to `/troop status --logs [limit]`. |
 | 9 | `diff` | **Keep Primary** | Unified or per-task diff; scrollable overlay in TUI. |
 | 10 | `apply` | **Hidden Compatibility Alias** | Automatic controller-level smart landing handles normal runs; `/troop apply [auto\|ff\|merge\|cherry-pick\|branch]` stays available for manual/scripted landing and via bare `/troop` hub / `troop_control`. |
-| 11 | `pause` | **Hidden Compatibility Alias** | Interactive users use bare `/troop` or `/troop stop` → `Pause`. |
+| 11 | `pause` | **Hidden Compatibility Alias** | Interactive users use bare `/troop` hub or ask Pi (`troop_control`). |
 | 12 | `resume` | **Hidden Compatibility Alias** | Interactive users use bare `/troop`; fixed to re-attach completion & `autoApply`. |
 | 13 | `retry` | **Hidden Compatibility Alias** | Automated on first pass (Phase B); interactive recovery via bare `/troop` or RFC-0002 text. |
 | 14 | `skip` | **Hidden Compatibility Alias** | Interactive recovery via bare `/troop` or RFC-0002 plain text. |
