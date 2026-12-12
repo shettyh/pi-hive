@@ -68,6 +68,21 @@ const MAX_PROCESS_TERMINAL_REPOLL_DELAY_MS = 1_000;
 const DEFAULT_JOBS_CHANGED_COALESCE_MS = 250;
 const MAX_RECENT_UNTRACKED_COMPLETIONS = 64;
 
+function sanitizeSingleLine(raw: string, maxLen = 120): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function firstNonEmptyString(...values: unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim().length > 0) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
 interface TrackedRpcRun {
   runId?: string;
   requestId?: string;
@@ -784,11 +799,41 @@ export class PiSubagentsRpcClient {
         ? ` (${raw.reason.trim()})`
         : "";
 
+    const rawTool = firstNonEmptyString(
+      raw.currentTool,
+      raw.toolName,
+      raw.tool,
+    );
+    const toolName = rawTool ? sanitizeSingleLine(rawTool, 48) : undefined;
+    const rawToolArgs = firstNonEmptyString(
+      raw.currentToolArgs,
+      raw.toolArgs,
+      raw.args,
+    );
+    const explicitAction = firstNonEmptyString(raw.currentAction, raw.action);
+    let currentAction: string | undefined;
+    if (explicitAction) {
+      currentAction = sanitizeSingleLine(explicitAction, 120);
+    } else if (toolName) {
+      const cleanArgs = rawToolArgs ? sanitizeSingleLine(rawToolArgs, 100) : "";
+      if (cleanArgs) {
+        const sep = toolName.toLowerCase() === "bash" ? ": " : " ";
+        currentAction = sanitizeSingleLine(`${toolName}${sep}${cleanArgs}`, 120);
+      } else {
+        currentAction = toolName;
+      }
+    } else {
+      currentAction = sanitizeSingleLine(`child:${statusLabel}${reason}`, 120);
+    }
+
+    const recentOutput = firstNonEmptyString(raw.recentOutput, raw.output);
     const ev: RunnerEvent = {
       type: "progress",
       runId: entry.runId ?? runId,
-      output: `child:${statusLabel}${reason}`,
+      output: recentOutput ?? `child:${statusLabel}${reason}`,
+      currentAction,
     };
+    if (toolName) ev.toolName = toolName;
     if (entry.requestId) ev.requestId = entry.requestId;
     if (entry.nodeId) ev.nodeId = entry.nodeId;
     dispatchRunnerEvent(this.listeners, ev);

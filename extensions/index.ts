@@ -6,11 +6,14 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   TROOP_SUBCOMMAND_SPECS,
+  formatAuditLogs,
   formatContractReviewSummary,
+  formatFooterStatus,
   formatHelpText,
   formatPauseReasonMessage,
   formatProposalsList,
   formatStatusReport,
+  formatTaskInspection,
   formatWidgetLines,
   parseTroopCommand,
   type TroopStatusSnapshotLike,
@@ -47,7 +50,7 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
-import type { RunnerAdapter, ScoutDraft } from "../src/types.ts";
+import type { RunnerAdapter, ScoutDraft, TaskStatus } from "../src/types.ts";
 import { DEFAULT_RUN_CONFIG } from "../src/user-config.ts";
 import type {
   ApplyIntegrationMode,
@@ -187,6 +190,7 @@ export function createPiTroopExtension(
     let lastObservedRunId: string | null = null;
     let lastObservedPendingProposals = 0;
     let lastObservedPauseKey: string | null = null;
+    let lastObservedTaskStatuses = new Map<string, TaskStatus>();
 
     function clearPendingStartupReconcile(): void {
       if (pendingStartupReconcile?.timer) {
@@ -203,6 +207,7 @@ export function createPiTroopExtension(
         lastObservedRunId = null;
         lastObservedPendingProposals = 0;
         lastObservedPauseKey = null;
+        lastObservedTaskStatuses.clear();
         return;
       }
       lastObservedRunId = snapshot.run.id;
@@ -211,6 +216,9 @@ export function createPiTroopExtension(
         snapshot.run.status === "paused"
           ? `${snapshot.run.id}:${snapshot.run.pauseReason ?? "user"}`
           : null;
+      lastObservedTaskStatuses = new Map(
+        snapshot.tasks.map((t) => [t.id, t.status]),
+      );
     }
 
     function refreshWidget(
@@ -222,6 +230,7 @@ export function createPiTroopExtension(
       ctx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined, {
         placement: "aboveEditor",
       });
+      ctx.ui.setStatus(WIDGET_KEY, formatFooterStatus(snapshot));
     }
 
     const flowHooks: ExtensionFlowHooks = {
@@ -271,6 +280,38 @@ export function createPiTroopExtension(
             snapshot.run.status === "paused"
               ? `${snapshot.run.id}:${snapshot.run.pauseReason ?? "user"}`
               : null;
+
+          if (
+            sameRun &&
+            activeCtx &&
+            (snapshot.run.status === "running" ||
+              snapshot.run.status === "verifying_final")
+          ) {
+            const totalTasks = snapshot.tasks.length;
+            const integratedCount = snapshot.tasks.filter(
+              (t) => t.status === "integrated",
+            ).length;
+            for (const task of snapshot.tasks) {
+              const prevStatus = lastObservedTaskStatuses.get(task.id);
+              if (prevStatus === undefined || prevStatus === task.status) {
+                continue;
+              }
+              if (
+                task.status === "verifying" &&
+                snapshot.run.status === "running"
+              ) {
+                activeCtx.ui.notify(
+                  `Verifying task "${task.id}" (${task.title}) in merge lane...`,
+                  "info",
+                );
+              } else if (task.status === "integrated") {
+                activeCtx.ui.notify(
+                  `Integrated task "${task.id}" (${integratedCount}/${totalTasks} done)`,
+                  "info",
+                );
+              }
+            }
+          }
 
           if (nextPending > prevPending && activeCtx) {
             activeCtx.ui.notify(
@@ -477,7 +518,8 @@ export function createPiTroopExtension(
           } else if (
             snap.run.status === "paused" &&
             (snap.run.pauseReason === "proposal_review" ||
-              snap.run.pauseReason === "contract_amendment")
+              snap.run.pauseReason === "contract_amendment" ||
+              snap.run.pauseReason === "setup_required")
           ) {
             ctx.ui.notify(
               formatPauseReasonMessage(snap.run.pauseReason, snap),
@@ -666,6 +708,8 @@ export function createPiTroopExtension(
 
           const allowTerminal =
             cmd.kind === "status" ||
+            cmd.kind === "inspect" ||
+            cmd.kind === "logs" ||
             cmd.kind === "diff" ||
             cmd.kind === "apply" ||
             cmd.kind === "clean";
@@ -716,6 +760,22 @@ export function createPiTroopExtension(
               const snap = ctrl.getSnapshot();
               refreshWidget(ctx, snap);
               ctx.ui.notify(formatStatusReport(snap), "info");
+              break;
+            }
+
+            case "inspect": {
+              const inspection = ctrl.inspectTask(cmd.taskId);
+              ctx.ui.notify(formatTaskInspection(inspection), "info");
+              break;
+            }
+
+            case "logs": {
+              const snap = ctrl.getSnapshot();
+              const events = ctrl.getRecentAuditEvents(cmd.limit);
+              ctx.ui.notify(
+                formatAuditLogs(events, { runId: snap.run.id, limit: cmd.limit }),
+                "info",
+              );
               break;
             }
 
@@ -773,6 +833,9 @@ export function createPiTroopExtension(
               await ctrl.resume({
                 maxBudgetUsd: cmd.maxBudgetUsd,
                 maxTotalSpawns: cmd.maxTotalSpawns,
+                ...(cmd.worktreeSetupCommand !== undefined
+                  ? { worktreeSetupCommand: cmd.worktreeSetupCommand }
+                  : {}),
               });
               const snap = ctrl.getSnapshot();
               refreshWidget(ctx, snap);

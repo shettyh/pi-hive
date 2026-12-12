@@ -1,4 +1,5 @@
 import type {
+  ActiveWorkerActivity,
   ApplyAmendmentResult,
   ContractAmendmentDraft,
   PauseReason,
@@ -6,7 +7,9 @@ import type {
   ScoutDraft,
   ScoutTaskDraft,
   SwarmRun,
+  TaskInspection,
   TaskNode,
+  TroopEvent,
 } from "../types.ts";
 import {
   CONFIG_FIELD_SPECS,
@@ -27,6 +30,53 @@ export interface TroopStatusSnapshotLike {
   pendingProposalsCount?: number;
   pendingContractBlockersCount?: number;
   draftTaskCount?: number;
+  activeWorkerActivities?: Record<string, ActiveWorkerActivity>;
+  lastDiagnostic?: string;
+  activeVerifyingTaskId?: string;
+}
+
+const MAX_WIDGET_LIVE_LINES = 4;
+
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return `${mins}m${String(secs).padStart(2, "0")}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h${String(remMins).padStart(2, "0")}m`;
+}
+
+function truncateSingleLine(raw: string, maxLen: number): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  const budget = Math.max(1, maxLen - 1);
+  const slice = collapsed.slice(0, budget);
+  const lastSpace = slice.lastIndexOf(" ");
+  if (lastSpace > Math.floor(budget * 0.7)) {
+    return `${slice.slice(0, lastSpace).trimEnd()}…`;
+  }
+  return `${slice.trimEnd()}…`;
+}
+
+function formatShortTime(iso: string): string {
+  const m = /T(\d{2}:\d{2}:\d{2})/.exec(iso);
+  if (m) return m[1];
+  const parsed = Date.parse(iso);
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toISOString().slice(11, 19);
+  }
+  return iso.slice(0, 8);
+}
+
+function formatActivityElapsed(
+  startedAt: string,
+  nowMs: number,
+): string | undefined {
+  const startMs = Date.parse(startedAt);
+  if (!Number.isFinite(startMs)) return undefined;
+  return formatDurationMs(Math.max(0, nowMs - startMs));
 }
 
 function pluralize(count: number, singular: string, plural = `${singular}s`): string {
@@ -148,6 +198,8 @@ export function formatPauseReasonMessage(
       return "paused (verifier_error) — run /troop status or /troop resume";
     case "recovered":
       return "paused (recovered) — run /troop status or /troop resume";
+    case "setup_required":
+      return 'paused (setup_required) — run /troop resume --worktree-setup "<cmd>", or /troop logs for details';
     default:
       return `paused (${reason}) — /troop status or /troop resume`;
   }
@@ -213,6 +265,13 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
         hints.push("/troop resume");
         break;
       }
+      case "setup_required":
+        hints.push(
+          '/troop resume --worktree-setup "<cmd>"',
+          "/troop logs",
+          "/troop abort",
+        );
+        break;
       default:
         if (pendingProposals > 0) hints.push("/troop proposals");
         if (pendingBlockers > 0) hints.push("/troop amend");
@@ -223,7 +282,10 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
   return hints;
 }
 
-export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
+export function formatStatusReport(
+  snapshot: TroopStatusSnapshotLike,
+  nowMs = Date.now(),
+): string {
   const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
     snapshot;
   const pendingProposals = snapshot.pendingProposalsCount ?? 0;
@@ -257,6 +319,11 @@ export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
 
   if (run.status === "paused") {
     lines.push(`Pause: ${formatPauseReasonMessage(run.pauseReason, snapshot)}`);
+    if (snapshot.lastDiagnostic && snapshot.lastDiagnostic.trim().length > 0) {
+      lines.push(
+        `Diagnostic: ${truncateSingleLine(snapshot.lastDiagnostic, 160)}`,
+      );
+    }
   }
 
   const attentionItems: string[] = [];
@@ -285,8 +352,26 @@ export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
         task.attempts.length > 0
           ? ` (${task.attempts[task.attempts.length - 1].outcome})`
           : "";
+      const pathsStr = formatCompactOwnedPaths(task.ownedPaths, 2);
+      const act =
+        task.status === "running"
+          ? snapshot.activeWorkerActivities?.[task.id]
+          : undefined;
+      let liveSuffix = "";
+      if (act) {
+        const elapsed = formatActivityElapsed(act.startedAt, nowMs);
+        const actionSummary = act.currentAction
+          ? truncateSingleLine(act.currentAction, 64)
+          : act.recentOutput
+            ? truncateSingleLine(act.recentOutput, 64)
+            : undefined;
+        const stalledTag = act.stalled ? " [stalled?]" : "";
+        const elapsedTag = elapsed ? ` ${elapsed}` : "";
+        const actionPart = actionSummary ? `: ${actionSummary}` : "";
+        liveSuffix = ` | active${elapsedTag}${stalledTag}${actionPart}`;
+      }
       lines.push(
-        `  - ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${task.ownedPaths.join(", ")}`,
+        `  - ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${pathsStr}${liveSuffix}`,
       );
     }
   } else if (run.status === "contract_review") {
@@ -306,14 +391,60 @@ export function formatStatusReport(snapshot: TroopStatusSnapshotLike): string {
   if (hints.length > 0) {
     lines.push("", `Next: ${hints.join("  |  ")}`);
   }
+  lines.push("Inspect: /troop inspect <taskId>  |  /troop logs");
 
   return lines.join("\n");
 }
 
 export const formatTroopStatus = formatStatusReport;
 
+export function formatFooterStatus(
+  snapshot: TroopStatusSnapshotLike | null,
+): string | undefined {
+  if (!snapshot) return undefined;
+  const { run, tasks, activeWorkers, mergeQueueDepth } = snapshot;
+  const counts = countTasksByStatus(tasks);
+
+  switch (run.status) {
+    case "scouting":
+      return "troop: scouting...";
+    case "contract_review":
+      return typeof snapshot.draftTaskCount === "number" &&
+        snapshot.draftTaskCount > 0
+        ? `troop: contract_review (${snapshot.draftTaskCount} tasks)`
+        : "troop: contract_review";
+    case "running": {
+      const verifyingId =
+        snapshot.activeVerifyingTaskId ??
+        tasks.find((t) => t.status === "verifying")?.id;
+      const details: string[] = [];
+      if (activeWorkers > 0) {
+        details.push(`${activeWorkers} active`);
+      }
+      if (verifyingId) {
+        details.push(`verifying ${verifyingId}`);
+      } else if (activeWorkers === 0 && mergeQueueDepth > 0) {
+        details.push(`${mergeQueueDepth} queued`);
+      }
+      const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+      return `troop: running ${counts.integrated}/${counts.total}${suffix}`;
+    }
+    case "verifying_final":
+      return `troop: verifying_final ${counts.integrated}/${counts.total}`;
+    case "paused":
+      return `troop: paused (${run.pauseReason ?? "user"})`;
+    case "completed":
+      return `troop: completed ${counts.integrated}/${counts.total}`;
+    case "failed":
+      return `troop: failed ${counts.integrated}/${counts.total}`;
+    case "aborted":
+      return "troop: aborted";
+  }
+}
+
 export function formatWidgetLines(
   snapshot: TroopStatusSnapshotLike | null,
+  nowMs = Date.now(),
 ): string[] {
   if (!snapshot) return [];
   const { run, tasks, blackboardCount, activeWorkers, mergeQueueDepth } =
@@ -346,6 +477,15 @@ export function formatWidgetLines(
 
   if (run.status === "paused") {
     lines.push(formatPauseReasonMessage(run.pauseReason, snapshot));
+    if (snapshot.lastDiagnostic && snapshot.lastDiagnostic.trim().length > 0) {
+      lines.push(`  diag: ${truncateSingleLine(snapshot.lastDiagnostic, 110)}`);
+      const inspectTarget =
+        tasks.find((t) => t.status === "failed" || t.status === "blocked")
+          ?.id ?? "<taskId>";
+      lines.push(
+        `  Run /troop inspect ${inspectTarget} or /troop logs for details`,
+      );
+    }
   } else if (run.status === "completed") {
     lines.push("completed — /troop diff or /troop apply");
   } else if (run.status === "running") {
@@ -361,6 +501,57 @@ export function formatWidgetLines(
       lines.push(
         `${pluralize(pendingProposals, "pending proposal")} — /troop proposals`,
       );
+    }
+
+    const liveLines: string[] = [];
+    const seenVerifying = new Set<string>();
+    const pushVerifying = (taskId: string) => {
+      if (seenVerifying.has(taskId)) return;
+      seenVerifying.add(taskId);
+      liveLines.push(`  ✓ verifying ${taskId}`);
+    };
+    if (snapshot.activeVerifyingTaskId) {
+      pushVerifying(snapshot.activeVerifyingTaskId);
+    }
+    for (const t of tasks) {
+      if (t.status === "verifying") {
+        pushVerifying(t.id);
+      }
+    }
+
+    const activities = snapshot.activeWorkerActivities;
+    if (activities) {
+      const seenWorkers = new Set<string>();
+      const pushActivity = (act: ActiveWorkerActivity) => {
+        if (seenWorkers.has(act.taskId)) return;
+        seenWorkers.add(act.taskId);
+        const elapsed = formatActivityElapsed(act.startedAt, nowMs);
+        const action = act.currentAction
+          ? truncateSingleLine(act.currentAction, 64)
+          : act.recentOutput
+            ? truncateSingleLine(act.recentOutput, 64)
+            : "working...";
+        const stalledTag = act.stalled ? " [stalled?]" : "";
+        liveLines.push(
+          `  ▶ ${act.taskId}${elapsed ? ` (${elapsed})` : ""} ${action}${stalledTag}`,
+        );
+      };
+      for (const t of tasks) {
+        if (t.status === "running" && activities[t.id]) {
+          pushActivity(activities[t.id]);
+        }
+      }
+      for (const act of Object.values(activities)) {
+        pushActivity(act);
+      }
+    }
+
+    if (liveLines.length <= MAX_WIDGET_LIVE_LINES) {
+      lines.push(...liveLines);
+    } else {
+      const shown = MAX_WIDGET_LIVE_LINES - 1;
+      lines.push(...liveLines.slice(0, shown));
+      lines.push(`  … (+${liveLines.length - shown} more active)`);
     }
   }
 
@@ -787,5 +978,292 @@ export function formatEffectiveConfig(effective: EffectiveConfigResult): string 
     "Commands: /troop configure  |  /troop configure set <key> <value> [--project]  |  /troop configure unset <key> [--project]  |  /troop configure reset [--project]",
   );
 
+  return lines.join("\n");
+}
+
+function formatAttemptDuration(startedAt: string, endedAt: string): string {
+  const startMs = Date.parse(startedAt);
+  const endMs = Date.parse(endedAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+    return "n/a";
+  }
+  return formatDurationMs(Math.max(0, endMs - startMs));
+}
+
+export function formatTaskInspection(
+  inspection: TaskInspection,
+  nowMs = Date.now(),
+): string {
+  const { runId, task, blackboard, proposals, activeActivity } = inspection;
+  const lines: string[] = [
+    `Task ${task.id} [${task.status}] — ${task.title}`,
+    `Run: ${runId}`,
+    `Description: ${task.description}`,
+    `Dependencies: ${task.dependsOn.length > 0 ? task.dependsOn.join(", ") : "(none)"}`,
+  ];
+
+  const metaFlags: string[] = [];
+  if (task.leaseHeld) metaFlags.push("leaseHeld");
+  if (task.skipPerMergeVerify) metaFlags.push("skipPerMergeVerify");
+  if (task.skipVerifier) metaFlags.push("skipVerifier");
+  if (task.activeContractVersion !== undefined) {
+    metaFlags.push(`activeContract=v${task.activeContractVersion}`);
+  }
+  if (task.integratedContractVersion !== undefined) {
+    metaFlags.push(`integratedContract=v${task.integratedContractVersion}`);
+  }
+  if (metaFlags.length > 0) {
+    lines.push(`Flags: ${metaFlags.join(", ")}`);
+  }
+
+  lines.push("", `Owned paths (${task.ownedPaths.length}):`);
+  if (task.ownedPaths.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const p of task.ownedPaths) {
+      lines.push(`  - ${p}`);
+    }
+  }
+
+  lines.push("", `Acceptance criteria (${task.acceptanceCriteria.length}):`);
+  if (task.acceptanceCriteria.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const c of task.acceptanceCriteria) {
+      lines.push(`  - ${c}`);
+    }
+  }
+
+  if (task.verifyCommands && task.verifyCommands.length > 0) {
+    lines.push("", `Verify commands (${task.verifyCommands.length}):`);
+    for (const cmd of task.verifyCommands) {
+      lines.push(`  - ${cmd}`);
+    }
+  }
+
+  if (activeActivity) {
+    const elapsed = formatActivityElapsed(activeActivity.startedAt, nowMs);
+    const idleMs = Date.parse(activeActivity.lastActivityAt);
+    const idleStr = Number.isFinite(idleMs)
+      ? formatDurationMs(Math.max(0, nowMs - idleMs))
+      : undefined;
+    lines.push(
+      "",
+      `Live worker activity (attempt #${activeActivity.attempt}${activeActivity.stalled ? " [stalled?]" : ""}):`,
+    );
+    lines.push(
+      `  Elapsed: ${elapsed ?? "n/a"}${idleStr ? ` | Quiet: ${idleStr}` : ""}`,
+    );
+    if (activeActivity.toolName) {
+      lines.push(`  Tool: ${activeActivity.toolName}`);
+    }
+    if (activeActivity.currentAction) {
+      lines.push(`  Action: ${activeActivity.currentAction}`);
+    }
+    if (activeActivity.recentOutput) {
+      lines.push(`  Recent output: ${activeActivity.recentOutput}`);
+    }
+  }
+
+  lines.push("", `Attempts (${task.attempts.length}):`);
+  if (task.attempts.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const att of task.attempts) {
+      const dur = formatAttemptDuration(att.startedAt, att.endedAt);
+      lines.push(
+        `  #${att.attempt} [${att.outcome}] (${dur}, contract v${att.contractVersion})`,
+      );
+      if (att.summary.trim().length > 0) {
+        for (const summaryLine of att.summary.split("\n")) {
+          lines.push(`    ${summaryLine}`);
+        }
+      }
+      if (att.verdict) {
+        if (att.verdict.blockers.length > 0) {
+          for (const b of att.verdict.blockers) {
+            const loc = b.line !== undefined ? `${b.path}:${b.line}` : b.path;
+            lines.push(
+              `    Blocker [${b.category}] ${loc}: ${b.description} (fix: ${b.requiredFix})`,
+            );
+          }
+        }
+        if (att.verdict.escalation) {
+          lines.push(
+            `    Escalation [${att.verdict.escalation.kind}]: ${att.verdict.escalation.summary}`,
+          );
+        }
+      }
+    }
+  }
+
+  lines.push("", `Blackboard entries (${blackboard.length}):`);
+  if (blackboard.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const entry of blackboard) {
+      const attPart =
+        entry.attempt !== undefined ? ` attempt #${entry.attempt}` : "";
+      lines.push(
+        `  - [${entry.kind}/${entry.status}]${attPart} (${entry.createdAt})`,
+      );
+      for (const bodyLine of entry.summary.split("\n")) {
+        lines.push(`    ${bodyLine}`);
+      }
+      if (entry.paths && entry.paths.length > 0) {
+        lines.push(`    Paths: ${entry.paths.join(", ")}`);
+      }
+    }
+  }
+
+  lines.push("", `Proposals (${proposals.length}):`);
+  if (proposals.length === 0) {
+    lines.push("  (none)");
+  } else {
+    for (const p of proposals) {
+      const admitted = p.admittedTaskId ? ` -> ${p.admittedTaskId}` : "";
+      lines.push(
+        `  - ${p.id} [${p.status}] ${p.title} (attempt #${p.proposedByAttempt}${admitted})`,
+      );
+      lines.push(`    Paths: ${p.ownedPaths.join(", ")}`);
+      lines.push(`    Rationale: ${p.rationale}`);
+      if (p.rejectionReason) {
+        lines.push(`    Reason: ${p.rejectionReason}`);
+      }
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function summarizeAuditEvent(ev: TroopEvent): {
+  taskId?: string;
+  summary: string;
+} {
+  switch (ev.type) {
+    case "run_created":
+      return {
+        summary: `goal="${truncateSingleLine(ev.goal, 80)}" base=${shortSha(ev.baseCommit)}`,
+      };
+    case "run_status_changed":
+      return {
+        summary: `${ev.from} -> ${ev.to}${ev.pauseReason ? ` (${ev.pauseReason})` : ""}${ev.reason ? `: ${truncateSingleLine(ev.reason, 100)}` : ""}`,
+      };
+    case "contract_frozen":
+      return {
+        summary: `v${ev.contractVersion} (${shortSha(ev.contractSha256)}), ${ev.taskCount} tasks`,
+      };
+    case "task_status_changed":
+      return {
+        taskId: ev.taskId,
+        summary: `${ev.from} -> ${ev.to}${ev.reason ? ` (${truncateSingleLine(ev.reason, 100)})` : ""}`,
+      };
+    case "task_added":
+      return {
+        taskId: ev.taskId,
+        summary: `"${truncateSingleLine(ev.title, 80)}"${ev.beforeTaskId ? ` (before ${ev.beforeTaskId})` : ""}`,
+      };
+    case "lease_acquired":
+      return {
+        taskId: ev.taskId,
+        summary: formatCompactOwnedPaths(ev.ownedPaths, 3),
+      };
+    case "lease_released":
+      return {
+        taskId: ev.taskId,
+        summary: ev.reason,
+      };
+    case "worker_spawned":
+      return {
+        taskId: ev.taskId,
+        summary: `attempt #${ev.attempt} (${ev.agent}, run=${ev.runnerRunId})`,
+      };
+    case "attempt_recorded":
+      return {
+        taskId: ev.taskId,
+        summary: `attempt #${ev.attempt} ${ev.outcome}: ${truncateSingleLine(ev.summary, 120)}`,
+      };
+    case "verify_command_finished":
+      return {
+        taskId: ev.taskId,
+        summary: `${ev.phase} exit=${ev.exitCode} (${formatDurationMs(ev.durationMs)}) \`${truncateSingleLine(ev.command, 80)}\``,
+      };
+    case "verifier_verdict":
+      return {
+        taskId: ev.taskId,
+        summary: `attempt #${ev.attempt} ${ev.verdict.pass ? "PASS" : `REJECT (${ev.verdict.blockers.length} blocker(s))`}${ev.verdict.escalation ? ` escalation=${ev.verdict.escalation.kind}` : ""}`,
+      };
+    case "integration_advanced":
+      return {
+        taskId: ev.taskId,
+        summary: `${shortSha(ev.previousSha)} -> ${shortSha(ev.newSha)}`,
+      };
+    case "blackboard_posted":
+      return {
+        taskId: ev.taskId,
+        summary: `${ev.kind} (${ev.status}, id=${ev.entryId})`,
+      };
+    case "blackboard_status_changed":
+      return {
+        taskId: ev.taskId,
+        summary: `attempt #${ev.attempt} ${ev.from} -> ${ev.to} (${ev.count})`,
+      };
+    case "budget_updated":
+      return {
+        summary: `${ev.role} +${formatUsd(ev.usage.costUsd)} (total ${formatBudgetCost(ev.totalBudget)}, spawns ${ev.totalBudget.spawnsUsed})`,
+      };
+    case "recovery_action":
+      return {
+        taskId: ev.taskId,
+        summary: `${ev.action}${ev.details ? `: ${truncateSingleLine(ev.details, 100)}` : ""}`,
+      };
+    case "stall_detected":
+      return {
+        taskId: ev.taskId,
+        summary: `${ev.role} quiet ${Math.max(1, Math.round(ev.idleMs / 1000))}s`,
+      };
+    case "proposal_created":
+      return {
+        taskId: ev.proposedByTaskId,
+        summary: `${ev.proposalId} "${truncateSingleLine(ev.title, 80)}"`,
+      };
+    case "proposal_resolved":
+      return {
+        summary: `${ev.proposalId} ${ev.status}${ev.admittedTaskId ? ` -> ${ev.admittedTaskId}` : ""}${ev.rejectionReason ? `: ${truncateSingleLine(ev.rejectionReason, 80)}` : ""}`,
+      };
+    case "contract_amended":
+      return {
+        summary: `v${ev.fromVersion} -> v${ev.toVersion}: ${truncateSingleLine(ev.summary, 100)}`,
+      };
+    case "worker_steered":
+      return {
+        taskId: ev.taskId,
+        summary: truncateSingleLine(ev.message, 100),
+      };
+    case "error":
+      return {
+        taskId: ev.taskId,
+        summary: `[${ev.scope}] ${truncateSingleLine(ev.message, 140)}`,
+      };
+  }
+}
+
+export function formatAuditLogs(
+  events: readonly TroopEvent[],
+  opts?: { runId?: string; limit?: number },
+): string {
+  if (events.length === 0) {
+    return `No audit events recorded${opts?.runId ? ` for run ${opts.runId}` : ""}.`;
+  }
+  const runSuffix = opts?.runId ? ` (${opts.runId})` : "";
+  const lines: string[] = [
+    `Recent audit logs${runSuffix} (${pluralize(events.length, "event")}):`,
+  ];
+  for (const ev of events) {
+    const timeStr = formatShortTime(ev.timestamp);
+    const { taskId, summary } = summarizeAuditEvent(ev);
+    const taskPart = taskId ? ` [${taskId}]` : "";
+    lines.push(`  ${timeStr} ${ev.type}${taskPart} — ${summary}`);
+  }
   return lines.join("\n");
 }

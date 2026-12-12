@@ -1886,4 +1886,235 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(alertsC.length, 0);
     await ctrlC.shutdown();
   });
+
+  it("8. observability: live worker activity throttling, verifying task snapshot, bash 2x stall grace + informative alert, inspectTask, getRecentAuditEvents, and resume --worktree-setup", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "Observability E2E" },
+      contractsMarkdown: "# Contracts v1\n- Write src/obs.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Build core module",
+          description: "Implement src/obs.ts",
+          dependsOn: [],
+          ownedPaths: ["src/obs.ts", "src/obs2.ts", "src/obs3.ts"],
+          acceptanceCriteria: ["src/obs.ts exists", "exports obs"],
+          verifyCommands: ["node -e 'process.exit(0)'"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    let workerHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
+    let workerCwd = "";
+    let verifierHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
+    const alerts: Array<{ message: string; level: string }> = [];
+    const snapshots: Array<ReturnType<TroopController["getSnapshot"]>> = [];
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          verifierHandle = handle;
+          return;
+        }
+        workerHandle = handle;
+        workerCwd = req.cwd;
+      },
+    });
+
+    const { controller } = await TroopController.startScout(
+      "Observability test",
+      {
+        repoRoot,
+        worktreeManager: wm,
+        runner,
+        config: { stallTimeoutMs: 120 },
+        onAlert: (message, level) => alerts.push({ message, level }),
+        onStateChange: (snap) => snapshots.push(snap),
+      },
+    );
+    controllersToClose.push(controller);
+    await controller.approveAndFreeze(draft);
+
+    await waitForCondition(() => Boolean(workerHandle));
+
+    // 1. Live worker activity tracking + throttling on rapid burst
+    const snapCountBeforeBurst = snapshots.length;
+    workerHandle!.emitProgress({
+      toolName: "bash",
+      currentAction: "bash: cargo build --release",
+      output: "Compiling crate...",
+    });
+    for (let i = 0; i < 10; i++) {
+      workerHandle!.emitProgress({ output: `Compiling step ${i}` });
+    }
+    const burstEmits = snapshots.length - snapCountBeforeBurst;
+    assert.ok(
+      burstEmits <= 2,
+      `expected throttled state changes during rapid burst, got ${burstEmits}`,
+    );
+
+    const liveSnap = controller.getSnapshot();
+    const act = liveSnap.activeWorkerActivities?.t1;
+    assert.ok(act);
+    assert.equal(act.taskId, "t1");
+    assert.equal(act.attempt, 1);
+    assert.equal(act.toolName, "bash");
+    assert.equal(act.currentAction, "bash: cargo build --release");
+    assert.equal(act.recentOutput, "Compiling step 9");
+    assert.equal(act.stalled, false);
+
+    // 2. bash tool gets 2x stall grace (120ms * 2 = 240ms): quiet for 160ms must NOT fire yet!
+    await new Promise((r) => setTimeout(r, 160));
+    assert.equal(
+      alerts.filter((a) => a.message.includes("Stall detected")).length,
+      0,
+      "bash tool should get 2x stallTimeoutMs grace before firing stall alert",
+    );
+
+    // Wait past 2x stallTimeoutMs -> must fire informative stall alert with elapsed time, last action, and /troop inspect
+    await waitForCondition(
+      () => alerts.some((a) => a.message.includes("Stall detected")),
+      1500,
+    );
+    const stallAlert = alerts.find((a) => a.message.includes("Stall detected"))!;
+    assert.equal(stallAlert.level, "warning");
+    assert.match(stallAlert.message, /running \d+s/);
+    assert.match(stallAlert.message, /last action: bash: cargo build --release/);
+    assert.match(stallAlert.message, /\/troop inspect t1/);
+    assert.equal(controller.getSnapshot().activeWorkerActivities?.t1?.stalled, true);
+
+    // Subsequent non-bash progress clears stalled flag & updates action
+    workerHandle!.emitProgress({
+      toolName: "edit",
+      currentAction: "edit src/obs.ts",
+    });
+    assert.equal(controller.getSnapshot().activeWorkerActivities?.t1?.stalled, false);
+    assert.equal(controller.getSnapshot().activeWorkerActivities?.t1?.toolName, "edit");
+    assert.equal(
+      controller.getSnapshot().activeWorkerActivities?.t1?.currentAction,
+      "edit src/obs.ts",
+    );
+
+    // Post a blackboard entry & proposal while running so inspectTask sees all of them + live activity
+    const binding = readWorkerBinding(workerCwd);
+    const bridge = getRunBridge(binding.runId)!;
+    const fullNote = `Untruncated discovery note ${"x".repeat(300)} END_NOTE`;
+    await bridge.postBlackboard(binding.token, {
+      kind: "discovery",
+      summary: fullNote,
+      paths: ["src/obs.ts"],
+    });
+
+    const liveInspect = controller.inspectTask("t1");
+    assert.equal(liveInspect.task.id, "t1");
+    assert.deepEqual(liveInspect.task.ownedPaths, [
+      "src/obs.ts",
+      "src/obs2.ts",
+      "src/obs3.ts",
+    ]);
+    assert.equal(liveInspect.blackboard.length, 1);
+    assert.equal(liveInspect.blackboard[0].summary, fullNote);
+    assert.equal(liveInspect.activeActivity?.currentAction, "edit src/obs.ts");
+    assert.throws(() => controller.inspectTask("does-not-exist"), /Unknown task/);
+
+    // 3. Complete worker -> enters verifying; snapshot exposes activeVerifyingTaskId & clears worker activity
+    writeRelFile(workerCwd, "src/obs.ts", "export const obs = 1;\n");
+    workerHandle!.complete({ output: "done" });
+
+    await waitForCondition(() => Boolean(verifierHandle));
+    const verifyingSnap = controller.getSnapshot();
+    assert.equal(verifyingSnap.activeVerifyingTaskId, "t1");
+    assert.equal(verifyingSnap.activeWorkerActivities?.t1, undefined);
+
+    verifierHandle!.complete({ structuredOutput: passVerdict("verified") });
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+    assert.equal(controller.getSnapshot().activeVerifyingTaskId, undefined);
+
+    // 4. getRecentAuditEvents returns clamped tail and survives malformed trailing line
+    const allLogs = controller.getRecentAuditEvents(200);
+    assert.ok(allLogs.length >= 5);
+    const last3 = controller.getRecentAuditEvents(3);
+    assert.equal(last3.length, 3);
+    assert.deepEqual(last3, allLogs.slice(-3));
+
+    writeFileSync(
+      controller.store.eventsPath,
+      `${JSON.stringify(allLogs[0])}\n{broken-json-line\n`,
+      { flag: "a" },
+    );
+    const resilientLogs = controller.getRecentAuditEvents(10);
+    assert.equal(resilientLogs[resilientLogs.length - 1]?.type, allLogs[0].type);
+    await controller.shutdown();
+
+    // 5. resume({ worktreeSetupCommand }) persists updated config and clears setup_required pause
+    const { repoRoot: repo2, cacheRoot: cache2 } = initTempGitRepo();
+    const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
+    const draft2: ScoutDraft = {
+      ...draft,
+      tasks: [
+        {
+          id: "t1",
+          title: "Write file",
+          description: "Write src/obs.ts",
+          dependsOn: [],
+          ownedPaths: ["src/obs.ts"],
+          acceptanceCriteria: ["src/obs.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+    };
+    const runner2 = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft2 });
+          return;
+        }
+        writeRelFile(req.cwd, "src/obs.ts", "export const ok = true;\n");
+        handle.complete({ output: "ok" });
+      },
+    });
+    const { controller: c2 } = await TroopController.startScout(
+      "Setup resume test",
+      {
+        repoRoot: repo2,
+        worktreeManager: wm2,
+        runner: runner2,
+      },
+    );
+    controllersToClose.push(c2);
+    await c2.approveAndFreeze(draft2);
+    await c2.pause({ stopActive: true, reason: "setup_required" });
+    await c2.waitUntilSettled();
+    assert.equal(c2.getSnapshot().run.pauseReason, "setup_required");
+
+    // Whitespace-only --worktree-setup is rejected
+    await assert.rejects(
+      () => c2.resume({ worktreeSetupCommand: "   " }),
+      /--worktree-setup must be a non-empty command/,
+    );
+
+    // Valid --worktree-setup updates persisted config and resumes cleanly to completion
+    const resumed = await c2.resume({
+      worktreeSetupCommand: "node -e 'process.exit(0)'",
+    });
+    assert.equal(resumed.config.worktreeSetupCommand, "node -e 'process.exit(0)'");
+    assert.equal(
+      c2.store.getRun()?.config.worktreeSetupCommand,
+      "node -e 'process.exit(0)'",
+    );
+    const done2 = await c2.waitUntilSettled();
+    assert.equal(done2.status, "completed");
+  });
 });

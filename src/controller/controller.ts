@@ -28,6 +28,7 @@ import type {
   RunnerAdapter,
   ScoutDraft,
   SwarmRun,
+  TaskInspection,
   TaskNode,
   TroopEvent,
   TroopStatusSnapshot,
@@ -81,6 +82,19 @@ import {
 } from "./worker-lifecycle.ts";
 
 const LAST_DIAGNOSTIC_FILENAME = "last-diagnostic.txt";
+const DEFAULT_AUDIT_LOGS_LIMIT = 20;
+const MAX_AUDIT_LOGS_LIMIT = 200;
+
+function formatElapsedDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return `${mins}m${String(secs).padStart(2, "0")}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h${String(remMins).padStart(2, "0")}m`;
+}
 
 export class TroopController {
   readonly runId: string;
@@ -149,8 +163,16 @@ export class TroopController {
           this.emitAlert(`Worker event error: ${msg}`, "error");
         });
       },
+      onActivityChange: () => {
+        this.emitStateChange();
+      },
       onStallDetected: (info) => {
         const idleSec = Math.max(1, Math.round(info.idleMs / 1000));
+        const elapsedStr = formatElapsedDuration(info.elapsedMs);
+        const detailParts = [`running ${elapsedStr}`];
+        if (info.currentAction) {
+          detailParts.push(`last action: ${info.currentAction}`);
+        }
         const targetDesc = info.taskId
           ? `${info.label} (${info.role}, task "${info.taskId}")`
           : `${info.label} (${info.role})`;
@@ -167,10 +189,12 @@ export class TroopController {
           info.isRpcDetached &&
           this.runner.supportsSteer &&
           info.taskId
-            ? `Use /troop steer ${info.taskId} "<message>", /troop pause --stop-active to cancel and retry, or /troop abort.`
-            : `Use /troop pause --stop-active to cancel and retry, or /troop abort.`;
+            ? `Use /troop inspect ${info.taskId}, /troop steer ${info.taskId} "<message>", /troop pause --stop-active to cancel and retry, or /troop abort.`
+            : info.taskId
+              ? `Use /troop inspect ${info.taskId}, /troop pause --stop-active to cancel and retry, or /troop abort.`
+              : `Use /troop pause --stop-active to cancel and retry, or /troop abort.`;
         this.emitAlert(
-          `Stall detected: ${targetDesc} has produced no progress for ${idleSec}s. ${steerHint}`,
+          `Stall detected: ${targetDesc} has been quiet for ${idleSec}s (${detailParts.join(", ")}). ${steerHint}`,
           "warning",
         );
       },
@@ -670,6 +694,13 @@ export class TroopController {
         }
         nextConfig.maxTotalSpawns = opts.maxTotalSpawns;
       }
+      if (opts?.worktreeSetupCommand !== undefined) {
+        const trimmedSetup = opts.worktreeSetupCommand.trim();
+        if (!trimmedSetup) {
+          throw new Error("--worktree-setup must be a non-empty command");
+        }
+        nextConfig.worktreeSetupCommand = trimmedSetup;
+      }
 
       if (
         run.pauseReason === "budget_exceeded" &&
@@ -706,7 +737,10 @@ export class TroopController {
         type: "run_status_changed",
         from: "paused",
         to: "running",
-        reason: "Resumed by operator",
+        reason:
+          opts?.worktreeSetupCommand !== undefined
+            ? "Resumed by operator (updated worktreeSetupCommand)"
+            : "Resumed by operator",
       });
       this.emitStateChange();
       return updated;
@@ -1248,6 +1282,11 @@ export class TroopController {
       run.status === "contract_review" && this.currentDraft
         ? this.currentDraft.tasks.length
         : undefined;
+    const activeWorkerActivities = this.sessions.getActiveWorkerActivities();
+    const activeVerifyingTaskId = tasks.find(
+      (t) => t.status === "verifying",
+    )?.id;
+    const lastDiagnostic = this.lastDiagnostic;
     return {
       run,
       tasks,
@@ -1258,7 +1297,53 @@ export class TroopController {
       pendingProposalsCount,
       pendingContractBlockersCount,
       ...(draftTaskCount !== undefined ? { draftTaskCount } : {}),
+      activeWorkerActivities,
+      ...(lastDiagnostic !== undefined ? { lastDiagnostic } : {}),
+      ...(activeVerifyingTaskId !== undefined
+        ? { activeVerifyingTaskId }
+        : {}),
     };
+  }
+
+  inspectTask(taskId: string): TaskInspection {
+    const run = this.requireRun();
+    const task = this.store.getTask(taskId);
+    if (!task) {
+      throw new Error(`Unknown task "${taskId}"`);
+    }
+    const blackboard = this.store
+      .readBlackboard({ includeProvisional: true })
+      .filter((entry) => entry.taskId === taskId);
+    const proposals = this.store.listProposals({ taskId });
+    const activeActivity = this.sessions.getActiveWorkerActivities()[taskId];
+    return {
+      runId: run.id,
+      task,
+      blackboard,
+      proposals,
+      ...(activeActivity ? { activeActivity } : {}),
+    };
+  }
+
+  getRecentAuditEvents(limit = DEFAULT_AUDIT_LOGS_LIMIT): TroopEvent[] {
+    this.requireRun();
+    const safeLimit =
+      typeof limit === "number" && Number.isFinite(limit)
+        ? Math.min(MAX_AUDIT_LOGS_LIMIT, Math.max(1, Math.floor(limit)))
+        : DEFAULT_AUDIT_LOGS_LIMIT;
+    if (!existsSync(this.store.eventsPath)) return [];
+    const raw = readFileSync(this.store.eventsPath, "utf8");
+    const events: TroopEvent[] = [];
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) continue;
+      try {
+        events.push(JSON.parse(trimmed) as TroopEvent);
+      } catch {
+        // Ignore truncated/corrupted audit lines so /troop logs stays resilient.
+      }
+    }
+    return events.slice(-safeLimit);
   }
 
   getLastDiagnostic(): string | undefined {

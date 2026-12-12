@@ -42,13 +42,16 @@ import {
 } from "../src/user-config.ts";
 import type {
   ApplyAmendmentResult,
+  BlackboardEntry,
   ContractAmendmentDraft,
   ProposalSpliceDiagnostics,
   ProposedTask,
   RunConfig,
   ScoutDraft,
   SwarmRun,
+  TaskInspection,
   TaskNode,
+  TroopEvent,
 } from "../src/types.ts";
 
 function makeRun(overrides?: Partial<SwarmRun>): SwarmRun {
@@ -1134,6 +1137,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       staleTasks?: TaskNode[];
       amendmentDraft?: ContractAmendmentDraft;
       steerError?: Error;
+      blackboard?: BlackboardEntry[];
+      auditEvents?: TroopEvent[];
     },
   ) {
     let snap = initialSnap;
@@ -1348,8 +1353,33 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       getSnapshot() {
         return snap;
       },
+      inspectTask(taskId): TaskInspection {
+        calls.push({ method: "inspectTask", args: [taskId] });
+        const task = snap.tasks.find((t) => t.id === taskId);
+        if (!task) {
+          throw new Error(`Unknown task "${taskId}"`);
+        }
+        const activeActivity = snap.activeWorkerActivities?.[taskId];
+        return {
+          runId: snap.run.id,
+          task,
+          blackboard: (fakeOpts?.blackboard ?? []).filter(
+            (e) => e.taskId === taskId,
+          ),
+          proposals: proposals
+            .map((d) => d.proposal)
+            .filter((p) => p.proposedByTaskId === taskId),
+          ...(activeActivity ? { activeActivity } : {}),
+        };
+      },
+      getRecentAuditEvents(limit = 20): TroopEvent[] {
+        calls.push({ method: "getRecentAuditEvents", args: [limit] });
+        const events = fakeOpts?.auditEvents ?? [];
+        const safeLimit = Math.min(200, Math.max(1, Math.floor(limit)));
+        return events.slice(-safeLimit);
+      },
       getLastDiagnostic() {
-        return undefined;
+        return snap.lastDiagnostic;
       },
       async shutdown() {
         calls.push({ method: "shutdown", args: [] });
@@ -3100,5 +3130,237 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     });
     await cmdsProp.get("troop")!.handler("proposals", ctxProp.ctx);
     assert.equal(propCalls.some((c) => c.method === "rejectProposal"), false);
+  });
+
+  it("wires footer status pill, milestone notifications, /troop inspect & /troop logs (active & terminal), and resume --worktree-setup", async () => {
+    delete process.env.PI_SUBAGENT_CHILD;
+    const { pi, events, commands } = makeFakePi();
+
+    const longBlocker = `Missing field in contract. ${"More detail. ".repeat(20)}FULL_BLOCKER_TEXT`;
+    const sampleAuditEvents: TroopEvent[] = [
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-12T10:00:00Z",
+        runId: "20261210-150000-abc123",
+        type: "run_created",
+        goal: "Refactor storage layer",
+        baseCommit: "1111111111111111",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-12T10:01:00Z",
+        runId: "20261210-150000-abc123",
+        type: "task_status_changed",
+        taskId: "t1",
+        from: "ready",
+        to: "running",
+      },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-12T10:02:00Z",
+        runId: "20261210-150000-abc123",
+        type: "error",
+        scope: "worktree_setup",
+        taskId: "t1",
+        message: "Setup required for sync-server",
+      },
+    ];
+
+    const initialSnap = makeSnapshot({
+      run: makeRun({ status: "running" }),
+      tasks: [
+        makeTask({ id: "t0", title: "Types", status: "integrated" }),
+        makeTask({ id: "t1", title: "Worker A", status: "running", leaseHeld: true }),
+        makeTask({ id: "t2", title: "Worker B", status: "queued_for_merge", leaseHeld: true }),
+      ],
+      activeWorkers: 1,
+    });
+
+    const { ctrl, calls } = makeFakeController(initialSnap, {
+      blackboard: [
+        {
+          id: "bb-1",
+          taskId: "t1",
+          attempt: 1,
+          status: "provisional",
+          kind: "contract_blocker",
+          summary: longBlocker,
+          createdAt: "2026-12-12T10:01:30Z",
+        },
+      ],
+      auditEvents: sampleAuditEvents,
+    });
+
+    let onStateChangeCb:
+      | ((snap: TroopStatusSnapshotLike) => void)
+      | undefined;
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async (opts) => {
+        onStateChangeCb = opts.onStateChange;
+        return ctrl;
+      },
+    })(pi);
+
+    const troopCmd = commands.get("troop")!;
+
+    // Tab completions include inspect & logs
+    const insComp = troopCmd.getArgumentCompletions?.("in") as Array<{ value: string }>;
+    assert.deepEqual(insComp.map((c) => c.value), ["inspect"]);
+    const logComp = troopCmd.getArgumentCompletions?.("lo") as Array<{ value: string }>;
+    assert.deepEqual(logComp.map((c) => c.value), ["logs"]);
+
+    // 1. session_start sets footer status pill and does NOT emit spurious milestone toasts
+    const c1 = makeFakeCtx();
+    await events.get("session_start")?.({ type: "session_start", reason: "startup" }, c1.ctx);
+    assert.ok(onStateChangeCb);
+    assert.equal(
+      c1.statuses[c1.statuses.length - 1]?.text,
+      "troop: running 1/3 (1 active)",
+    );
+    assert.equal(
+      c1.notifications.some((n) => /Integrated task|Verifying task/.test(n.message)),
+      false,
+    );
+
+    // 2. Milestone notifications fire on verifying and integrated transitions (deduped on repeat)
+    const verifyingSnap = makeSnapshot({
+      run: makeRun({ status: "running" }),
+      tasks: [
+        makeTask({ id: "t0", title: "Types", status: "integrated" }),
+        makeTask({ id: "t1", title: "Worker A", status: "running", leaseHeld: true }),
+        makeTask({ id: "t2", title: "Worker B", status: "verifying", leaseHeld: true }),
+      ],
+      activeWorkers: 1,
+      activeVerifyingTaskId: "t2",
+    });
+    onStateChangeCb(verifyingSnap);
+    onStateChangeCb(verifyingSnap); // repeat must not duplicate
+    const verifyNotifs = c1.notifications.filter((n) =>
+      /Verifying task "t2"/.test(n.message),
+    );
+    assert.equal(verifyNotifs.length, 1);
+    assert.equal(
+      c1.statuses[c1.statuses.length - 1]?.text,
+      "troop: running 1/3 (1 active, verifying t2)",
+    );
+
+    const integratedSnap = makeSnapshot({
+      run: makeRun({ status: "running" }),
+      tasks: [
+        makeTask({ id: "t0", title: "Types", status: "integrated" }),
+        makeTask({ id: "t1", title: "Worker A", status: "running", leaseHeld: true }),
+        makeTask({ id: "t2", title: "Worker B", status: "integrated", leaseHeld: false }),
+      ],
+      activeWorkers: 1,
+    });
+    onStateChangeCb(integratedSnap);
+    const integNotifs = c1.notifications.filter((n) =>
+      /Integrated task "t2" \(2\/3 done\)/.test(n.message),
+    );
+    assert.equal(integNotifs.length, 1);
+    assert.equal(
+      c1.statuses[c1.statuses.length - 1]?.text,
+      "troop: running 2/3 (1 active)",
+    );
+
+    // 3. /troop inspect & /troop logs commands
+    await troopCmd.handler("inspect t1", c1.ctx);
+    assert.ok(
+      c1.notifications.some(
+        (n) =>
+          n.type === "info" &&
+          /Task t1 \[running\]/.test(n.message) &&
+          n.message.includes("FULL_BLOCKER_TEXT"),
+      ),
+    );
+
+    await troopCmd.handler("logs 2", c1.ctx);
+    assert.deepEqual(
+      calls.find((c) => c.method === "getRecentAuditEvents")?.args,
+      [2],
+    );
+    assert.ok(
+      c1.notifications.some(
+        (n) =>
+          n.type === "info" &&
+          /Recent audit logs.*2 events/.test(n.message) &&
+          /worktree_setup/.test(n.message),
+      ),
+    );
+
+    // 4. /troop resume --worktree-setup forwards worktreeSetupCommand to controller
+    await troopCmd.handler(
+      'resume --worktree-setup "npm --prefix sync-server ci"',
+      c1.ctx,
+    );
+    const resumeCall = calls.find((c) => c.method === "resume");
+    assert.deepEqual(resumeCall?.args, [
+      {
+        maxBudgetUsd: undefined,
+        maxTotalSpawns: undefined,
+        worktreeSetupCommand: "npm --prefix sync-server ci",
+      },
+    ]);
+
+    // 5. Terminal runs support /troop inspect and /troop logs via openLatestRun
+    const { pi: piTerm, commands: cmdsTerm } = makeFakePi();
+    const { ctrl: termCtrl, calls: termCalls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "completed" }) }),
+      { auditEvents: sampleAuditEvents },
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => termCtrl,
+    })(piTerm);
+    const cTerm = makeFakeCtx();
+    await cmdsTerm.get("troop")!.handler("inspect t0", cTerm.ctx);
+    await cmdsTerm.get("troop")!.handler("logs", cTerm.ctx);
+    assert.deepEqual(
+      termCalls.map((c) => c.method),
+      ["inspectTask", "getRecentAuditEvents"],
+    );
+
+    // 6. session_start notifies on paused (setup_required)
+    const { pi: piSetup, events: evSetup } = makeFakePi();
+    const { ctrl: setupCtrl } = makeFakeController(
+      makeSnapshot({
+        run: makeRun({ status: "paused", pauseReason: "setup_required" }),
+      }),
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => setupCtrl,
+    })(piSetup);
+    const cSetup = makeFakeCtx();
+    await evSetup.get("session_start")?.(
+      { type: "session_start", reason: "startup" },
+      cSetup.ctx,
+    );
+    assert.ok(
+      cSetup.notifications.some(
+        (n) =>
+          n.type === "warning" &&
+          /paused \(setup_required\).*--worktree-setup/.test(n.message),
+      ),
+    );
+    assert.equal(
+      cSetup.statuses[cSetup.statuses.length - 1]?.text,
+      "troop: paused (setup_required)",
+    );
+
+    await events.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, c1.ctx);
+    assert.equal(c1.statuses[c1.statuses.length - 1]?.text, undefined);
   });
 });
