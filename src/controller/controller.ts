@@ -1122,6 +1122,12 @@ export class TroopController {
             manualCommand,
           };
         }
+      } else if (currentBranch) {
+        return {
+          ok: false,
+          error: `Cannot undo: run was applied on detached HEAD, but repository is now on branch "${currentBranch}".`,
+          manualCommand,
+        };
       }
 
       const headSha = await this.worktree.resolveRef("HEAD");
@@ -1317,6 +1323,8 @@ export class TroopController {
       | {
           kind: "restart_running";
           runnerRunId?: string;
+          expectedActiveRunId?: string;
+          expectedPendingSpawnRequestId?: string;
           currentAttempt: number;
           rollbackSha: string;
         }
@@ -1359,6 +1367,8 @@ export class TroopController {
         return {
           kind: "restart_running",
           runnerRunId,
+          expectedActiveRunId: task.activeRunId,
+          expectedPendingSpawnRequestId: task.pendingSpawnRequestId,
           currentAttempt,
           rollbackSha,
         };
@@ -1483,7 +1493,23 @@ export class TroopController {
       if (this.closed) return;
       const run = this.requireRun();
       const liveTask = this.store.getTask(taskId);
-      if (!liveTask || liveTask.status !== "running") return;
+      if (
+        !liveTask ||
+        liveTask.status !== "running" ||
+        liveTask.pendingSpawnRequestId !== plan.expectedPendingSpawnRequestId ||
+        liveTask.activeRunId !== plan.expectedActiveRunId
+      ) {
+        // Another concurrent steerTask already transitioned or respawned this task;
+        // our steering note is already persisted for the restarted worker.
+        this.appendAudit({
+          type: "worker_steered",
+          taskId,
+          ...(plan.runnerRunId ? { runnerRunId: plan.runnerRunId } : {}),
+          message: trimmed,
+          mode: "retry_with_note",
+        });
+        return;
+      }
 
       await this.worktree.rollbackWorkerWorktree(
         this.runId,

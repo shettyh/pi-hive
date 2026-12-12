@@ -535,6 +535,30 @@ describe("Smart landing apply('auto') & safe undo()", () => {
     assert.equal(stackedUndo.manualCommand, expectedRevert);
     assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), newerHead);
   });
+
+  it("refuses undo safely when run was applied on detached HEAD and user later checks out a named branch", async () => {
+    const repo = await createTempGitRepo();
+    await git(repo.root, ["checkout", "--detach", repo.baseCommit]);
+    const ctrl = await runSingleTaskToCompletion(repo);
+
+    const applyRes = await ctrl.apply("auto");
+    assert.equal(applyRes.ok, true);
+    assert.equal(applyRes.targetBranch, undefined);
+    const appliedSha = applyRes.appliedHeadSha!;
+    assert.equal(ctrl.store.getRun()!.targetBranch, undefined);
+
+    // User creates and checks out a named branch at the applied commit
+    await git(repo.root, ["checkout", "-b", "saved-detached-work"]);
+    const undoOnNamedBranch = await ctrl.undo();
+    assert.equal(undoOnNamedBranch.ok, false);
+    assert.match(undoOnNamedBranch.error ?? "", /detached HEAD.*saved-detached-work/i);
+    assert.equal(
+      undoOnNamedBranch.manualCommand,
+      `git revert ${repo.baseCommit}..${appliedSha}`,
+    );
+    // Named branch HEAD must remain untouched
+    assert.equal((await git(repo.root, ["rev-parse", "HEAD"])).trim(), appliedSha);
+  });
 });
 
 describe("Reliable steering (delegation fallback, live RPC, queued note, failed task) & retry hints", () => {
@@ -650,6 +674,98 @@ describe("Reliable steering (delegation fallback, live RPC, queued note, failed 
       () => controller.steerTask("t1", "too late"),
       /Cannot steer task "t1" in status "integrated"/,
     );
+  });
+
+  it("handles concurrent steerTask() calls in delegation mode without clobbering the newly respawned worker", async () => {
+    const repo = await createTempGitRepo();
+    const wm = await WorktreeManager.create(repo.root, {
+      cacheRoot: repo.cacheRoot,
+    });
+    const draft = makeSimpleDraft([
+      {
+        id: "t1",
+        title: "Build a",
+        description: "Implement src/a.ts",
+        dependsOn: [],
+        ownedPaths: ["src/a.ts"],
+        acceptanceCriteria: ["a done"],
+      },
+    ]);
+
+    const t1Handles: FakeRunHandle[] = [];
+    const t1Prompts: string[] = [];
+    let stopCallCount = 0;
+    let releaseSecondStop!: () => void;
+    const secondStopGate = new Promise<void>((resolve) => {
+      releaseSecondStop = resolve;
+    });
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        if (req.agent === "troop-worker") {
+          t1Handles.push(handle);
+          t1Prompts.push(req.task);
+          return;
+        }
+        if (req.agent === "troop-verifier") {
+          handle.complete({ structuredOutput: passVerdict() });
+        }
+      },
+    });
+
+    // Make the 2nd concurrent stop() stay in flight until worker #2 has already spawned & edited src/a.ts
+    const origStop = runner.stop.bind(runner);
+    runner.stop = async (runId: string) => {
+      stopCallCount++;
+      if (stopCallCount === 2) {
+        await secondStopGate;
+      }
+      return origStop(runId);
+    };
+
+    const { controller } = await TroopController.startScout("Concurrent steer", {
+      repoRoot: repo.root,
+      worktreeManager: wm,
+      runner,
+      config: { workerExecutionMode: "delegation" },
+    });
+    controllersToClose.push(controller);
+    await controller.approveAndFreeze(draft);
+    await waitForCondition(() => t1Handles.length === 1);
+
+    // Fire two concurrent steerTask calls against worker #1
+    const steer1Promise = controller.steerTask("t1", "First steering note");
+    const steer2Promise = controller.steerTask("t1", "Second steering note");
+
+    // Wait for steer #1 to finish and worker #2 to spawn
+    const res1 = await steer1Promise;
+    assert.equal(res1.mode, "retry_with_note");
+    await waitForCondition(() => t1Handles.length === 2);
+
+    // Worker #2 writes its file BEFORE steer #2's stop() unblocks
+    const worker2 = t1Handles[1];
+    const worker2File = path.join(worker2.request.cwd, "src/a.ts");
+    await fs.writeFile(worker2File, "export const a = 888;\n");
+
+    // Unblock steer #2 — it MUST NOT roll back worker #2's worktree or reset worker #2!
+    releaseSecondStop();
+    const res2 = await steer2Promise;
+    assert.equal(res2.mode, "retry_with_note");
+
+    // Worker #2 is still running, its file edit is intact, and it saw both steering notes!
+    assert.equal(t1Handles.length, 2);
+    assert.equal(controller.store.getTask("t1")!.status, "running");
+    assert.equal(await fs.readFile(worker2File, "utf8"), "export const a = 888;\n");
+    assert.match(t1Prompts[1], /First steering note/);
+    assert.match(t1Prompts[1], /Second steering note/);
+
+    worker2.complete({ output: "worker #2 finished cleanly" });
+    const settled = await controller.waitUntilSettled();
+    assert.equal(settled.status, "completed");
   });
 
   it("supports live rpc_detached steerTask and retryTask({ hint }) + steering failed tasks", async () => {
