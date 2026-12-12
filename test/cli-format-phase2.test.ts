@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  TROOP_ALL_SUBCOMMAND_SPECS,
   TROOP_SUBCOMMAND_SPECS,
   formatAmendmentApplied,
   formatAmendmentDraft,
@@ -420,15 +421,21 @@ describe("Phase 2 /troop proposals, /troop amend, and /troop steer parsers", () 
     }
   });
 
-  it("documents proposals, amend, steer, --proposal-policy, and --worker-mode in help text", () => {
-    const names = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
-    assert.ok(names.includes("review"));
-    assert.ok(names.includes("approve"));
-    assert.ok(names.includes("proposals"));
-    assert.ok(names.includes("amend"));
-    assert.ok(names.includes("steer"));
+  it("documents proposals, amend, steer, --proposal-policy, and --worker-mode in full help text", () => {
+    const primaryNames = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
+    assert.deepEqual(
+      [...primaryNames].sort(),
+      ["configure", "diff", "help", "status", "stop", "undo"],
+    );
 
-    const help = formatHelpText();
+    const allNames = TROOP_ALL_SUBCOMMAND_SPECS.map((s) => s.name);
+    assert.ok(allNames.includes("review"));
+    assert.ok(allNames.includes("approve"));
+    assert.ok(allNames.includes("proposals"));
+    assert.ok(allNames.includes("amend"));
+    assert.ok(allNames.includes("steer"));
+
+    const help = formatHelpText({ all: true });
     assert.match(help, /\/troop review/);
     assert.match(help, /\/troop approve/);
     assert.match(help, /\/troop proposals \[approve <proposalId>/);
@@ -860,11 +867,11 @@ describe("Observability CLI parsers & formatters (inspect, logs, resume --worktr
       "error",
     );
 
-    const names = TROOP_SUBCOMMAND_SPECS.map((s) => s.name);
-    assert.ok(names.includes("inspect"));
-    assert.ok(names.includes("logs"));
+    const allNames = TROOP_ALL_SUBCOMMAND_SPECS.map((s) => s.name);
+    assert.ok(allNames.includes("inspect"));
+    assert.ok(allNames.includes("logs"));
 
-    const help = formatHelpText();
+    const help = formatHelpText({ all: true });
     assert.match(help, /\/troop inspect <taskId>/);
     assert.match(help, /\/troop logs \[limit\]/);
     assert.match(help, /--worktree-setup "<cmd>"/);

@@ -1,4 +1,6 @@
 export {
+  TROOP_ALL_SUBCOMMAND_SPECS,
+  TROOP_LEGACY_SUBCOMMAND_SPECS,
   TROOP_SUBCOMMAND_SPECS,
   formatHelpText,
   parseTroopCommand,
@@ -13,6 +15,7 @@ export {
   serializeContractReviewForEditor,
 } from "./cli/editor-codec.ts";
 export {
+  extractTaskFailureReason,
   formatAmendmentApplied,
   formatAmendmentDraft,
   formatAuditLogs,

@@ -34,6 +34,84 @@ import type {
   DiffStatAndPatchResult,
 } from "../worktree.ts";
 
+export type ApplyIntegrationModeWithAuto = ApplyIntegrationMode | "auto";
+
+export interface ApplyIntegrationResultLike
+  extends Omit<ApplyIntegrationResult, "mode"> {
+  mode: ApplyIntegrationModeWithAuto;
+  strategyUsed?: ApplyIntegrationMode;
+  fallbackReason?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
+  targetBranch?: string;
+}
+
+export interface UndoIntegrationResultLike {
+  ok: boolean;
+  revertedFromSha?: string;
+  restoredHeadSha?: string;
+  branchName?: string;
+  error?: string;
+  manualCommand?: string;
+}
+
+export interface SteerTaskResultLike {
+  mode: "live" | "retry_with_note" | "queued_note";
+  taskId: string;
+  message: string;
+}
+
+export interface TroopCompletionSummaryTaskLike {
+  id: string;
+  title: string;
+  status: string;
+  ownedPaths?: string[];
+  attempts?: number;
+  lastOutcome?: string;
+  lastSummary?: string;
+}
+
+export interface TroopCompletionSummaryLike {
+  runId: string;
+  goal: string;
+  status: string;
+  pauseReason?: PauseReason;
+  durationMs?: number;
+  budget?: SwarmRun["budget"];
+  counts?: {
+    total: number;
+    integrated: number;
+    active?: number;
+    queued?: number;
+    failed: number;
+    blocked: number;
+    skipped: number;
+  };
+  tasks?: TroopCompletionSummaryTaskLike[];
+  blackboardHighlights?: Array<{
+    kind: string;
+    taskId?: string;
+    summary: string;
+  }>;
+  diffStat?: string;
+  contractsExcerpt?: string;
+  targetBranch?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
+}
+
+export interface TroopLandingState {
+  runId: string;
+  status: "applied" | "fallback_branch" | "failed" | "skipped" | "undone";
+  strategyUsed?: ApplyIntegrationMode;
+  targetBranch?: string;
+  branchName?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
+  fallbackReason?: string;
+  error?: string;
+}
+
 export interface TroopControllerLike {
   getDraft?(): ScoutDraft | undefined;
   rescout(feedback: string): Promise<ScoutDraft>;
@@ -48,7 +126,7 @@ export interface TroopControllerLike {
     maxTotalSpawns?: number;
     worktreeSetupCommand?: string;
   }): Promise<unknown>;
-  retryTask(taskId: string): Promise<unknown>;
+  retryTask(taskId: string, opts?: { hint?: string }): Promise<unknown>;
   skipTask(
     taskId: string,
     opts?: { unblockDependents?: boolean },
@@ -71,12 +149,17 @@ export interface TroopControllerLike {
     draft: ContractAmendmentDraft,
     opts?: ApplyAmendmentOptions,
   ): Promise<ApplyAmendmentResult>;
-  steerTask(taskId: string, message: string): Promise<void>;
+  steerTask(
+    taskId: string,
+    message: string,
+  ): Promise<SteerTaskResultLike | void>;
   diff(taskId?: string): Promise<DiffStatAndPatchResult>;
   apply(
-    mode: ApplyIntegrationMode,
+    mode: ApplyIntegrationModeWithAuto,
     branchName?: string,
-  ): Promise<ApplyIntegrationResult>;
+  ): Promise<ApplyIntegrationResultLike>;
+  undo?(): Promise<UndoIntegrationResultLike>;
+  getCompletionSummary?(): Promise<TroopCompletionSummaryLike>;
   failRun(reason?: string): Promise<unknown>;
   abort(): Promise<unknown>;
   clean(opts?: { deleteBranches?: boolean }): Promise<void>;
@@ -122,6 +205,10 @@ export interface ExtensionFlowHooks {
     snapshot: TroopStatusSnapshotLike | null,
   ): void;
   clearController(ctx: ExtensionCommandContext): void;
+  onRunSettled?(
+    ctx: ExtensionCommandContext,
+    ctrl: TroopControllerLike,
+  ): Promise<void>;
 }
 
 export function formatError(err: unknown): string {
