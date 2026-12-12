@@ -35,7 +35,7 @@ export type TaskStatus =
 export type TroopRole = "troop-scout" | "troop-worker" | "troop-verifier";
 
 export interface ToolBudget {
-  soft: number;
+  soft?: number;
   hard: number;
 }
 
@@ -62,9 +62,10 @@ export interface RunConfig {
   maxRetriesPerTask: number;
   maxInterruptionsPerTask: number;
   maxVerifierRetries: number;
-  scoutToolBudget: ToolBudget;
-  verifierToolBudget: ToolBudget;
-  maxTotalSpawns: number;
+  scoutToolBudget?: ToolBudget;
+  verifierToolBudget?: ToolBudget;
+  maxTotalSpawns?: number;
+  subagentTimeoutMs?: number;
   stallTimeoutMs: number;
   maxBudgetUsd?: number;
   perMergeVerifyCommands: string[];
@@ -421,6 +422,7 @@ export interface SpawnRequest {
   label?: string;
   model?: string;
   thinking?: string;
+  timeoutMs?: number;
   outputSchema?: Record<string, unknown>;
   toolBudget?: { soft?: number; hard: number; block?: string[] | "*" };
   troopBinding?: TroopExtensionBinding;

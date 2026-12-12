@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.0](https://github.com/shettyh/pi-troop/compare/v0.5.2...v0.6.0) (2026-12-12)
+
+
+### Features
+
+* default tool budgets, maxTotalSpawns, and subagentTimeoutMs to unlimited with unified clearable cap overrides ([a0e4bac](https://github.com/shettyh/pi-troop/commit/a0e4bacbfb07a1b53405b4762bca26d046873cb1))
+* make maxTotalSpawns unlimited by default and unify clearable cap overrides ([9780eaa](https://github.com/shettyh/pi-troop/commit/9780eaa939719c298eb1c6f296adf0c58def7458))
+* make scoutToolBudget and verifierToolBudget configurable with unlimited default ([991a2e0](https://github.com/shettyh/pi-troop/commit/991a2e06ac0d4dfb66110dad16acc00424882261))
+* make subagent timeout unlimited by default and configurable via subagentTimeoutMs ([9ce1073](https://github.com/shettyh/pi-troop/commit/9ce1073958df12ca03d9748874a921019265b445))
+
 ## [0.5.2](https://github.com/shettyh/pi-troop/compare/v0.5.1...v0.5.2) (2026-12-12)
 
 

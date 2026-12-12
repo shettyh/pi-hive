@@ -14,7 +14,11 @@ import {
   writeWorkerBinding,
   type BridgeHandler,
 } from "../src/bridge.ts";
-import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
+import {
+  DEFAULT_PROTECTED_PATHS,
+  MAX_SUBAGENT_TIMEOUT_MS,
+  resolveRunConfig,
+} from "../src/config.ts";
 import {
   TROOP_SCOUT_SYSTEM_PROMPT,
   TROOP_VERIFIER_SYSTEM_PROMPT,
@@ -1208,6 +1212,7 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
       assert.equal(r.definition.allowNestedSubagents, false);
       assert.equal(r.definition.defaultContext, "fresh");
       assert.equal(r.definition.defaultAcceptance, false);
+      assert.equal(r.definition.defaultTimeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
     }
 
     res.dispose();
@@ -1456,5 +1461,116 @@ describe("PiSubagentsAdapter, registerTroopRuntimeRoles & FleetRunsPublisher", (
     assert.equal(globalFleet.runs.size, 0);
     adapter.dispose();
     assert.equal(await adapter.isAvailable(), false);
+  });
+
+  it("omits toolBudget from SubagentDelegationRequest when undefined and preserves hard-only or soft+hard budgets", () => {
+    const unlimitedPayload = buildDelegationRequest({
+      ownerRunId: "run-99",
+      nodeId: "initial:scout:1",
+      requestId: "req-unlim",
+      agent: "troop-scout",
+      task: "Scout repo",
+      cwd: "/tmp/scout-wt",
+      context: "fresh",
+      outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
+    });
+    assert.equal("toolBudget" in unlimitedPayload, false);
+
+    const hardOnlyPayload = buildDelegationRequest({
+      ownerRunId: "run-99",
+      nodeId: "initial:scout:2",
+      requestId: "req-hard",
+      agent: "troop-scout",
+      task: "Scout repo",
+      cwd: "/tmp/scout-wt",
+      context: "fresh",
+      outputSchema: SCOUT_DRAFT_JSON_SCHEMA,
+      toolBudget: { hard: 30, block: ["read", "grep", "find", "ls"] },
+    });
+    assert.deepEqual(hardOnlyPayload.toolBudget, {
+      hard: 30,
+      block: ["read", "grep", "find", "ls"],
+    });
+    assert.equal("soft" in hardOnlyPayload.toolBudget!, false);
+  });
+
+  it("explicitly sends MAX_SUBAGENT_TIMEOUT_MS by default on delegation spawns and honors req.timeoutMs overrides", async () => {
+    const baseReq: SpawnRequest = {
+      ownerRunId: "run-timeout",
+      nodeId: "t1:work:1",
+      requestId: "req-timeout-1",
+      agent: "troop-worker",
+      task: "Long running task",
+      cwd: "/tmp/wt-timeout",
+      context: "fresh",
+    };
+
+    // Pure builder: defaults to MAX_SUBAGENT_TIMEOUT_MS (never omitted -> never hits 30m default)
+    const defaultPayload = buildDelegationRequest(baseReq);
+    assert.equal(defaultPayload.timeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+    assert.equal(defaultPayload.timeoutMs, 2_147_483_647);
+
+    // req.timeoutMs takes precedence over opts.timeoutMs
+    const overridePayload = buildDelegationRequest(
+      { ...baseReq, timeoutMs: 45_000 },
+      { timeoutMs: 60_000 },
+    );
+    assert.equal(overridePayload.timeoutMs, 45_000);
+
+    // Boundary values 1 and MAX_SUBAGENT_TIMEOUT_MS accepted
+    assert.equal(buildDelegationRequest({ ...baseReq, timeoutMs: 1 }).timeoutMs, 1);
+    assert.equal(
+      buildDelegationRequest({ ...baseReq, timeoutMs: MAX_SUBAGENT_TIMEOUT_MS })
+        .timeoutMs,
+      MAX_SUBAGENT_TIMEOUT_MS,
+    );
+
+    // Invalid req.timeoutMs falls back safely to valid opts.timeoutMs or MAX_SUBAGENT_TIMEOUT_MS
+    for (const bad of [0, -1, 1.5, Number.NaN, MAX_SUBAGENT_TIMEOUT_MS + 1]) {
+      assert.equal(
+        buildDelegationRequest({ ...baseReq, timeoutMs: bad }, { timeoutMs: 90_000 })
+          .timeoutMs,
+        90_000,
+      );
+      assert.equal(
+        buildDelegationRequest({ ...baseReq, timeoutMs: bad }).timeoutMs,
+        MAX_SUBAGENT_TIMEOUT_MS,
+      );
+    }
+    assert.equal(
+      buildDelegationRequest(baseReq, { timeoutMs: MAX_SUBAGENT_TIMEOUT_MS + 1 })
+        .timeoutMs,
+      MAX_SUBAGENT_TIMEOUT_MS,
+    );
+
+    // Adapter instantiated without defaultTimeoutMs emits MAX_SUBAGENT_TIMEOUT_MS for all 3 roles
+    const { bus, emitted } = makeMockEventBus();
+    const adapter = new PiSubagentsAdapter({ events: bus });
+    try {
+      await adapter.spawn({ ...baseReq, requestId: "r-scout", agent: "troop-scout" });
+      await adapter.spawn({ ...baseReq, requestId: "r-worker", agent: "troop-worker" });
+      await adapter.spawn({
+        ...baseReq,
+        requestId: "r-verifier",
+        agent: "troop-verifier",
+      });
+      await adapter.spawn({
+        ...baseReq,
+        requestId: "r-custom",
+        agent: "troop-worker",
+        timeoutMs: 180_000,
+      });
+
+      const payloads = emitted
+        .filter((e) => e.channel === SUBAGENT_DELEGATION_REQUEST_EVENT)
+        .map((e) => e.data as Record<string, unknown>);
+      assert.equal(payloads.length, 4);
+      assert.equal(payloads[0]!.timeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+      assert.equal(payloads[1]!.timeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+      assert.equal(payloads[2]!.timeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+      assert.equal(payloads[3]!.timeoutMs, 180_000);
+    } finally {
+      adapter.dispose();
+    }
   });
 });

@@ -17,8 +17,8 @@ import {
 } from "../user-config.ts";
 import {
   dispatchRunnerEvent,
-  isValidTimeoutMs,
   normalizeToolBudget,
+  resolveEffectiveSubagentTimeoutMs,
   stripRpcSpawnPrefix,
   type PiLike,
 } from "./common.ts";
@@ -188,9 +188,10 @@ export function buildDelegationRequest(
   if (typeof req.thinking === "string" && isValidThinkingLevel(req.thinking)) {
     payload.thinking = req.thinking.trim().toLowerCase() as ThinkingLevelValue;
   }
-  if (isValidTimeoutMs(opts?.timeoutMs)) {
-    payload.timeoutMs = opts.timeoutMs;
-  }
+  payload.timeoutMs = resolveEffectiveSubagentTimeoutMs(
+    req.timeoutMs,
+    opts?.timeoutMs,
+  );
   if (req.toolBudget !== undefined) {
     payload.toolBudget = normalizeToolBudget(req.toolBudget, 0);
   }

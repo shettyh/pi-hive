@@ -58,7 +58,7 @@ For architecture and UX design details, see [RFC-0001](https://github.com/shetty
 
 | Command | Description |
 | --- | --- |
-| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--max-budget <usd>`, `--concurrency <n>`, `--yes`) |
+| `/troop "<goal>"` | Start a swarm (`--plan`, `--no-apply`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--yes`) |
 | `/troop` | Open the contextual TUI hub for the active run (or show compact help when idle) |
 | `/troop status` | Show current run progress, task states with inline failure reasons, and budget |
 | `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |

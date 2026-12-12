@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
 import {
   classifyBlocksTargets,
@@ -170,6 +171,95 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       }
     } finally {
       store1.close();
+    }
+  });
+
+  it("preserves legacy persisted scoutToolBudget/verifierToolBudget and handles omitted/null budgets in SQLite runs", () => {
+    const repo = makeTempRepo();
+    const storeLegacy = new TroopStore(repo, "legacy-budgets");
+    try {
+      storeLegacy.createRun({
+        goal: "Legacy run",
+        baseCommit: "abc123",
+        status: "completed",
+      });
+    } finally {
+      storeLegacy.close();
+    }
+
+    // Simulate a pre-existing DB row that persisted explicit tool budgets
+    const dbPath = path.join(getRunDir(repo, "legacy-budgets"), "state.sqlite");
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      const row = rawDb
+        .prepare("SELECT config_json FROM runs WHERE id = ?")
+        .get("legacy-budgets") as { config_json: string };
+      const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
+      // New runs omit optional caps by default
+      assert.equal("scoutToolBudget" in parsed, false);
+      assert.equal("verifierToolBudget" in parsed, false);
+      assert.equal("maxTotalSpawns" in parsed, false);
+      assert.equal("maxBudgetUsd" in parsed, false);
+      assert.equal("subagentTimeoutMs" in parsed, false);
+
+      parsed.scoutToolBudget = { soft: 25, hard: 40 };
+      parsed.verifierToolBudget = { soft: 12, hard: 20 };
+      parsed.maxTotalSpawns = 32;
+      parsed.maxBudgetUsd = 5.5;
+      parsed.subagentTimeoutMs = 900_000;
+      rawDb
+        .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
+        .run(JSON.stringify(parsed), "legacy-budgets");
+    } finally {
+      rawDb.close();
+    }
+
+    const reopened = new TroopStore(repo, "legacy-budgets");
+    try {
+      const run = reopened.getRun()!;
+      assert.deepEqual(run.config.scoutToolBudget, { soft: 25, hard: 40 });
+      assert.deepEqual(run.config.verifierToolBudget, { soft: 12, hard: 20 });
+      assert.equal(run.config.maxTotalSpawns, 32);
+      assert.equal(run.config.maxBudgetUsd, 5.5);
+      assert.equal(run.config.subagentTimeoutMs, 900_000);
+    } finally {
+      reopened.close();
+    }
+
+    // Also verify null/omitted caps in persisted config_json resolve cleanly to unlimited
+    const rawDb2 = new DatabaseSync(dbPath);
+    try {
+      const row = rawDb2
+        .prepare("SELECT config_json FROM runs WHERE id = ?")
+        .get("legacy-budgets") as { config_json: string };
+      const parsed = JSON.parse(row.config_json) as Record<string, unknown>;
+      parsed.scoutToolBudget = null;
+      delete parsed.verifierToolBudget;
+      parsed.maxTotalSpawns = null;
+      parsed.maxBudgetUsd = null;
+      parsed.subagentTimeoutMs = null;
+      rawDb2
+        .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
+        .run(JSON.stringify(parsed), "legacy-budgets");
+    } finally {
+      rawDb2.close();
+    }
+
+    const reopened2 = new TroopStore(repo, "legacy-budgets");
+    try {
+      const run = reopened2.getRun()!;
+      assert.equal(run.config.scoutToolBudget, undefined);
+      assert.equal(run.config.verifierToolBudget, undefined);
+      assert.equal(run.config.maxTotalSpawns, undefined);
+      assert.equal(run.config.maxBudgetUsd, undefined);
+      assert.equal(run.config.subagentTimeoutMs, undefined);
+      assert.equal("scoutToolBudget" in run.config, false);
+      assert.equal("verifierToolBudget" in run.config, false);
+      assert.equal("maxTotalSpawns" in run.config, false);
+      assert.equal("maxBudgetUsd" in run.config, false);
+      assert.equal("subagentTimeoutMs" in run.config, false);
+    } finally {
+      reopened2.close();
     }
   });
 

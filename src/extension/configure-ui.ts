@@ -7,7 +7,8 @@ import {
   formatUntrustedProjectCommandsDetails,
   type TroopCommand,
 } from "../cli-format.ts";
-import type { RunConfig } from "../types.ts";
+import { formatToolBudget } from "../config.ts";
+import type { RunConfig, ToolBudget } from "../types.ts";
 import {
   CONFIG_FIELD_SPECS,
   VALID_THINKING_LEVELS,
@@ -108,8 +109,16 @@ function formatScopeValueSummary(
 ): string {
   const val = getPersistedConfigValue(cfg, key);
   if (val === undefined) return "unset";
+  if (val === null) return "unlimited";
   if (Array.isArray(val)) {
     return val.length > 0 ? val.join(", ") : "(empty)";
+  }
+  if (
+    (key === "scoutToolBudget" || key === "verifierToolBudget") &&
+    typeof val === "object" &&
+    "hard" in val
+  ) {
+    return formatToolBudget(val as ToolBudget);
   }
   return String(val);
 }
@@ -118,11 +127,18 @@ const FIELD_HINTS: Record<PersistedFieldKey, string> = {
   workerExecutionMode: "worker execution backend",
   proposalPolicy: "worker task proposal admission policy",
   maxConcurrency: "positive integer max parallel workers",
-  maxBudgetUsd: "positive USD cap (or none)",
-  maxTotalSpawns: "positive integer max total spawns per run",
+  maxBudgetUsd: "positive USD cap, or none/unlimited",
+  scoutToolBudget:
+    "scout read/search tool call cap: <soft>/<hard>, <hard>, or none/unlimited",
+  verifierToolBudget:
+    "verifier read/search tool call cap: <soft>/<hard>, <hard>, or none/unlimited",
+  maxTotalSpawns: "positive integer max total spawns per run, or none/unlimited",
   requireFreshVerifier: "require fresh-context verifier before merge",
   autoApply: "auto-apply completed swarm changes to current branch",
-  stallTimeoutMs: "positive integer milliseconds before stall detection",
+  subagentTimeoutMs:
+    "hard per-subagent timeout in ms (1..2147483647), or none/unlimited",
+  stallTimeoutMs:
+    "positive integer milliseconds before advisory stall alert (never kills)",
   maxProposedTasksPerRun: "non-negative integer max worker proposals per run",
   maxProposalDepth: "non-negative integer max proposal nesting depth",
   worktreeNodeModulesMode: "how worktrees provision node_modules",
@@ -356,9 +372,16 @@ async function runConfigureWizard(
       const curVal = getPersistedConfigValue(cfg, spec.key);
       const prefill = Array.isArray(curVal)
         ? curVal.join(spec.kind === "stringList" ? `${spec.delimiter} ` : ", ")
-        : curVal !== undefined
-          ? String(curVal)
-          : "";
+        : curVal === null
+          ? "unlimited"
+          : spec.kind === "toolBudget" &&
+              curVal &&
+              typeof curVal === "object" &&
+              "hard" in curVal
+            ? formatToolBudget(curVal as ToolBudget)
+            : curVal !== undefined
+              ? String(curVal)
+              : "";
       const raw = await ctx.ui.input(
         `${spec.key} (${hint}; leave blank to unset)`,
         prefill,

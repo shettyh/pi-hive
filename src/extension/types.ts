@@ -125,8 +125,8 @@ export interface TroopControllerLike {
   waitUntilSettled(): Promise<SwarmRun>;
   pause(opts?: { stopActive?: boolean; reason?: PauseReason }): Promise<unknown>;
   resume(opts?: {
-    maxBudgetUsd?: number;
-    maxTotalSpawns?: number;
+    maxBudgetUsd?: number | null;
+    maxTotalSpawns?: number | null;
     worktreeSetupCommand?: string;
   }): Promise<unknown>;
   retryTask(taskId: string, opts?: { hint?: string }): Promise<unknown>;

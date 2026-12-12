@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
+import { isPlainObject } from "./io.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
+  ToolBudget,
   TroopRole,
   WorkerExecutionMode,
   WorktreeNodeModulesMode,
@@ -31,6 +33,9 @@ export const VALID_NODE_MODULES_MODES = Object.freeze([
   "symlink",
 ] as const satisfies readonly WorktreeNodeModulesMode[]);
 
+/** Maximum timeoutMs accepted by both pi-subagents delegation and RPC spawn paths (INT32_MAX, ~24.85 days). */
+export const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
+
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
   ".pi/**",
   ".git/**",
@@ -48,9 +53,6 @@ export const DEFAULT_RUN_CONFIG: Readonly<RunConfig> = Object.freeze({
   maxRetriesPerTask: 2,
   maxInterruptionsPerTask: 3,
   maxVerifierRetries: 1,
-  scoutToolBudget: Object.freeze({ soft: 25, hard: 40 }),
-  verifierToolBudget: Object.freeze({ soft: 12, hard: 20 }),
-  maxTotalSpawns: 32,
   stallTimeoutMs: 300_000,
   perMergeVerifyCommands: Object.freeze([]) as unknown as string[],
   finalVerifyCommands: Object.freeze([]) as unknown as string[],
@@ -94,6 +96,52 @@ export function generateRunId(): string {
 
 export function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function validateToolBudget(
+  value: unknown,
+  field: string,
+  prefix = "",
+): ToolBudget {
+  if (!isPlainObject(value)) {
+    throw new Error(
+      `${prefix}Invalid "${field}": expected an object with positive integer "hard" and optional "soft"`,
+    );
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "soft" && key !== "hard") {
+      throw new Error(
+        `${prefix}Unknown field "${key}" in "${field}" (expected "soft" or "hard")`,
+      );
+    }
+  }
+  const hard = value.hard;
+  if (typeof hard !== "number" || !Number.isSafeInteger(hard) || hard < 1) {
+    throw new Error(
+      `${prefix}Invalid "${field}.hard": expected a positive integer`,
+    );
+  }
+  if (value.soft !== undefined) {
+    const soft = value.soft;
+    if (typeof soft !== "number" || !Number.isSafeInteger(soft) || soft < 1) {
+      throw new Error(
+        `${prefix}Invalid "${field}.soft": expected a positive integer`,
+      );
+    }
+    if (soft > hard) {
+      throw new Error(
+        `${prefix}Invalid "${field}": "soft" (${soft}) must be <= "hard" (${hard})`,
+      );
+    }
+    return { soft, hard };
+  }
+  return { hard };
+}
+
+export function formatToolBudget(budget: ToolBudget): string {
+  return budget.soft !== undefined
+    ? `${budget.soft}/${budget.hard}`
+    : String(budget.hard);
 }
 
 function cloneRoleModels(
@@ -169,22 +217,6 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       DEFAULT_RUN_CONFIG.maxInterruptionsPerTask,
     maxVerifierRetries:
       partial?.maxVerifierRetries ?? DEFAULT_RUN_CONFIG.maxVerifierRetries,
-    scoutToolBudget: {
-      soft:
-        partial?.scoutToolBudget?.soft ?? DEFAULT_RUN_CONFIG.scoutToolBudget.soft,
-      hard:
-        partial?.scoutToolBudget?.hard ?? DEFAULT_RUN_CONFIG.scoutToolBudget.hard,
-    },
-    verifierToolBudget: {
-      soft:
-        partial?.verifierToolBudget?.soft ??
-        DEFAULT_RUN_CONFIG.verifierToolBudget.soft,
-      hard:
-        partial?.verifierToolBudget?.hard ??
-        DEFAULT_RUN_CONFIG.verifierToolBudget.hard,
-    },
-    maxTotalSpawns:
-      partial?.maxTotalSpawns ?? DEFAULT_RUN_CONFIG.maxTotalSpawns,
     stallTimeoutMs:
       partial?.stallTimeoutMs ?? DEFAULT_RUN_CONFIG.stallTimeoutMs,
     perMergeVerifyCommands: [
@@ -212,7 +244,68 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
     workerExecutionMode,
   };
 
-  if (partial?.maxBudgetUsd !== undefined) {
+  if (
+    partial?.scoutToolBudget !== undefined &&
+    partial.scoutToolBudget !== null
+  ) {
+    config.scoutToolBudget = validateToolBudget(
+      partial.scoutToolBudget,
+      "scoutToolBudget",
+    );
+  }
+  if (
+    partial?.verifierToolBudget !== undefined &&
+    partial.verifierToolBudget !== null
+  ) {
+    config.verifierToolBudget = validateToolBudget(
+      partial.verifierToolBudget,
+      "verifierToolBudget",
+    );
+  }
+  if (
+    partial?.maxTotalSpawns !== undefined &&
+    partial.maxTotalSpawns !== null
+  ) {
+    if (
+      typeof partial.maxTotalSpawns !== "number" ||
+      !Number.isSafeInteger(partial.maxTotalSpawns) ||
+      partial.maxTotalSpawns < 1
+    ) {
+      throw new Error(
+        `Invalid maxTotalSpawns "${String(partial.maxTotalSpawns)}": expected a positive integer`,
+      );
+    }
+    config.maxTotalSpawns = partial.maxTotalSpawns;
+  }
+  if (
+    partial?.subagentTimeoutMs !== undefined &&
+    partial.subagentTimeoutMs !== null
+  ) {
+    if (
+      typeof partial.subagentTimeoutMs !== "number" ||
+      !Number.isSafeInteger(partial.subagentTimeoutMs) ||
+      partial.subagentTimeoutMs < 1 ||
+      partial.subagentTimeoutMs > MAX_SUBAGENT_TIMEOUT_MS
+    ) {
+      throw new Error(
+        `Invalid subagentTimeoutMs "${String(partial.subagentTimeoutMs)}": expected an integer between 1 and ${MAX_SUBAGENT_TIMEOUT_MS}`,
+      );
+    }
+    config.subagentTimeoutMs = partial.subagentTimeoutMs;
+  }
+  if (
+    partial?.maxBudgetUsd !== undefined &&
+    partial.maxBudgetUsd !== null
+  ) {
+    if (
+      typeof partial.maxBudgetUsd !== "number" ||
+      !Number.isFinite(partial.maxBudgetUsd) ||
+      partial.maxBudgetUsd <= 0
+    ) {
+      throw new Error(
+        `Invalid maxBudgetUsd "${String(partial.maxBudgetUsd)}": expected a positive number`,
+      );
+    }
     config.maxBudgetUsd = partial.maxBudgetUsd;
   }
   if (partial?.worktreeSetupCommand !== undefined) {

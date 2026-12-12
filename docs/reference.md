@@ -24,7 +24,7 @@ This document covers the live conversational workflow, primary `/troop` commands
 
 | Command | Description |
 | --- | --- |
-| `/troop "<goal>" [flags]` | Default 1-command run: scouts the repo, freezes contracts, runs workers in parallel, verifies, and auto-applies cleanly. Primary flags: `--plan`, `--no-apply`, `--max-budget <usd>`, `--concurrency <n>`, `--yes` |
+| `/troop "<goal>" [flags]` | Default 1-command run: scouts the repo, freezes contracts, runs workers in parallel, verifies, and auto-applies cleanly. Primary flags: `--plan`, `--no-apply`, `--max-budget <usd\|none>`, `--concurrency <n>`, `--yes` |
 | `/troop` | Bare contextual TUI hub (`ctx.ui.select`) when a run exists in interactive Pi (Status, Diff, Apply/Undo, Pause/Resume, Stop, Configure, Help); prints compact primary help when idle or headless |
 | `/troop status` | Show current run progress, task states (with inline 1-line failure reasons for failed/blocked tasks), and budget usage |
 | `/troop diff [taskId]` | Inspect the integration branch diff or a single task's diff |
@@ -110,7 +110,7 @@ Primary flags (accepted on `/troop "<goal>"`, as well as hidden aliases `run` an
 | --- | --- |
 | `--plan` | Gate on interactive contract & task review before execution (still auto-applies cleanly on completion unless `--no-apply` is set) |
 | `--no-apply` / `--apply` | Disable or enable automatic smart landing onto your current branch |
-| `--max-budget <usd>` | Maximum estimated spend in USD before pausing |
+| `--max-budget <usd\|none>` | Optional maximum estimated spend in USD before pausing (default: unlimited) |
 | `--concurrency <n>` | Maximum parallel workers |
 | `--yes`, `-y` | Skip interactive confirmation prompts (for headless/scripted runs) |
 
@@ -118,7 +118,10 @@ Advanced & per-role override flags:
 
 | Flag | Description |
 | --- | --- |
-| `--max-spawns <n>` | Maximum total subagent spawns per run |
+| `--max-spawns <n\|none>` | Optional maximum total subagent spawns per run (default: unlimited) |
+| `--subagent-timeout <ms\|none>` | Optional hard per-subagent timeout in ms (`1..2147483647`; default: unlimited) |
+| `--scout-tool-budget <soft/hard\|hard\|none>` | Optional read/search tool-call cap for `troop-scout` (default: unlimited) |
+| `--verifier-tool-budget <soft/hard\|hard\|none>` | Optional read/search tool-call cap for `troop-verifier` (default: unlimited) |
 | `--no-verifier` | Skip fresh-context verifier review before merging |
 | `--proposal-policy <human_gate\|auto_admit>` | Require manual approval or auto-admit worker task proposals |
 | `--worker-mode <delegation\|rpc_detached>` | Explicit worker execution mode (`rpc_detached` is auto-preferred when `pi-subagents` advertises `suppressNotify`; `delegation` supports steering via graceful cancel-with-note + retry) |
@@ -149,7 +152,7 @@ All legacy subcommands continue working for existing scripts and muscle memory, 
 | `/troop inspect <taskId>` | `/troop status` or ask Pi (`troop_inspect`) |
 | `/troop logs [limit]` | Ask Pi (`troop_inspect`) |
 | `/troop apply [auto\|ff\|merge\|cherry-pick\|branch] [name]` | Automatic smart landing on completion; bare `/troop` hub or `troop_control` |
-| `/troop pause [--stop-active]`, `/troop resume [--max-budget <usd>] [--max-spawns <n>]` | Ask Pi (`troop_control`) or bare `/troop` hub |
+| `/troop pause [--stop-active]`, `/troop resume [--max-budget <usd\|none>] [--max-spawns <n\|none>]` | Ask Pi (`troop_control`) or bare `/troop` hub |
 | `/troop steer <taskId> <message...>` | Type naturally in Pi chat (`troop_steer`) |
 | `/troop retry <taskId>`, `/troop skip <taskId> [--unblock-dependents]` | Type naturally in Pi chat (`troop_steer` / `troop_control`) |
 | `/troop proposals [approve\|reject ...]`, `/troop amend [--manual] [feedback...]`, `/troop diagnose` | Ask Pi (`troop_control` / `troop_inspect`) or bare `/troop` |
@@ -178,8 +181,12 @@ Manage settings with `/troop configure`:
 ### Configurable Keys
 
 - **Models & Thinking:** `scout.model`, `scout.thinking`, `worker.model`, `worker.thinking`, `verifier.model`, `verifier.thinking`
-- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
+- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `scoutToolBudget`, `verifierToolBudget`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `subagentTimeoutMs`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
 - **Worktree & Verification:** `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
+
+`maxBudgetUsd`, `maxTotalSpawns`, `subagentTimeoutMs`, `scoutToolBudget`, and `verifierToolBudget` all default to **unlimited** (no cap enforced unless configured). Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `maxTotalSpawns` with a positive integer (e.g. `32`), `subagentTimeoutMs` with a hard per-subagent timeout in milliseconds (`1..2147483647`; when unlimited, `pi-troop` explicitly sends `2147483647` ms so `pi-subagents` never applies its 30-minute default timeout), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). All five caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
+
+`stallTimeoutMs` (default `300000` ms) is strictly an **advisory inactivity alert** (notification + audit log) and never kills, stops, or fails a subagent.
 
 ### Project Command Trust
 

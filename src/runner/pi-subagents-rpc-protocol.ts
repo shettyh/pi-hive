@@ -7,8 +7,8 @@ import type {
 import { isValidThinkingLevel } from "../user-config.ts";
 import {
   isTerminalRunnerState,
-  isValidTimeoutMs,
   normalizeToolBudget,
+  resolveEffectiveSubagentTimeoutMs,
   type PiEventBus,
   type PiLike,
 } from "./common.ts";
@@ -181,7 +181,10 @@ export function buildRpcSpawnParams(
 
   const formattedModel = formatRpcModelWithThinking(req.model, req.thinking);
   if (formattedModel !== undefined) params.model = formattedModel;
-  if (isValidTimeoutMs(opts?.timeoutMs)) params.timeoutMs = opts.timeoutMs;
+  params.timeoutMs = resolveEffectiveSubagentTimeoutMs(
+    req.timeoutMs,
+    opts?.timeoutMs,
+  );
   if (req.toolBudget !== undefined) {
     params.toolBudget = normalizeToolBudget(req.toolBudget, 1);
   }

@@ -189,7 +189,7 @@ export function buildWakeupContent(
     `Run: ${summary.runId}`,
     `Goal: ${summary.goal}`,
     `Status: ${statusLine}${dur ? ` | Duration: ${dur}` : ""} | Tasks: ${counts.integrated}/${counts.total} integrated, ${counts.failed} failed, ${counts.blocked} blocked, ${counts.skipped} skipped`,
-    `Budget: ${formatUsd(budget.estimatedCostUsd)}${snapshot.run.config.maxBudgetUsd ? ` / ${formatUsd(snapshot.run.config.maxBudgetUsd)}` : ""} | Spawns: ${budget.spawnsUsed}/${snapshot.run.config.maxTotalSpawns}`,
+    `Budget: ${formatUsd(budget.estimatedCostUsd)}${snapshot.run.config.maxBudgetUsd !== undefined ? ` / ${formatUsd(snapshot.run.config.maxBudgetUsd)}` : ""} | Spawns: ${budget.spawnsUsed}${snapshot.run.config.maxTotalSpawns !== undefined ? `/${snapshot.run.config.maxTotalSpawns}` : ""}`,
   ];
 
   if (landing) {

@@ -106,7 +106,7 @@ export function buildTroopOrchestratorContext(
     `Goal: ${run.goal}`,
     `Status: ${statusStr} | Contract: v${run.contractVersion} | Workers: ${run.config.workerExecutionMode} | Active workers: ${snapshot.activeWorkers}`,
     `Progress: ${integrated}/${tasks.length} integrated${failed > 0 ? `, ${failed} failed` : ""}`,
-    `Budget: ${formatUsd(run.budget.estimatedCostUsd)}${run.config.maxBudgetUsd ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Spawns: ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
+    `Budget: ${formatUsd(run.budget.estimatedCostUsd)}${run.config.maxBudgetUsd !== undefined ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Spawns: ${run.budget.spawnsUsed}${run.config.maxTotalSpawns !== undefined ? `/${run.config.maxTotalSpawns}` : ""}`,
   ];
 
   if (run.status === "paused") {

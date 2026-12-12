@@ -16,10 +16,10 @@ import type {
 } from "../types.ts";
 import type { RunVerifyCommandsResult } from "../worktree.ts";
 import {
-  READ_SEARCH_BLOCK_TOOLS,
   getVerifyResetConfig,
   nextAttemptNumber,
   nowIso,
+  toDelegationToolBudget,
   type ActiveWorkerMeta,
   type ControllerHost,
 } from "./types.ts";
@@ -842,6 +842,9 @@ async function runFreshVerifierStep(
     });
 
     const roleModel = preCheck.run!.config.roleModels?.["troop-verifier"];
+    const verifierToolBudget = toDelegationToolBudget(
+      preCheck.run!.config.verifierToolBudget,
+    );
     const event = await host.sessions.runDelegation({
       ownerRunId: host.runId,
       nodeId: `${task.id}:verify:${attemptNum}:${retry}`,
@@ -853,12 +856,13 @@ async function runFreshVerifierStep(
       label: `troop verify ${task.id} #${attemptNum}${retry > 0 ? ` (retry ${retry})` : ""}`,
       model: roleModel?.model,
       thinking: roleModel?.thinking,
+      ...(preCheck.run!.config.subagentTimeoutMs !== undefined
+        ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
+        : {}),
       outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
-      toolBudget: {
-        soft: preCheck.run!.config.verifierToolBudget.soft,
-        hard: preCheck.run!.config.verifierToolBudget.hard,
-        block: READ_SEARCH_BLOCK_TOOLS,
-      },
+      ...(verifierToolBudget !== undefined
+        ? { toolBudget: verifierToolBudget }
+        : {}),
     });
 
     if (event.usage) {
