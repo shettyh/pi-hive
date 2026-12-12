@@ -2409,6 +2409,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     const spawned2: string[] = [];
     let holdT1!: () => void;
     let t1Started!: () => void;
+    let t1HasStarted = false;
     const t1StartedP = new Promise<void>((r) => {
       t1Started = r;
     });
@@ -2425,6 +2426,7 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         const binding = readWorkerBinding(req.cwd);
         spawned2.push(binding.taskId);
         if (binding.taskId === "t1") {
+          t1HasStarted = true;
           t1Started();
           void t1ReleaseP.then(() => {
             writeRelFile(req.cwd, "sync-server/src/a.ts", "export const a = 3;\n");
@@ -2456,7 +2458,9 @@ describe("TroopController end-to-end & fault-injection suite", () => {
         repoRoot,
         runner: runner2,
         worktreeManager: wm,
-        config: { maxConcurrency: 2 },
+        // Use symlink mode so t1 (no manifest trap) provisions on both macOS APFS and Linux ext4 (no CoW),
+        // while t2 (owns sync-server/package-lock.json) still hits hasManifestTrap -> setup_required.
+        config: { maxConcurrency: 2, worktreeNodeModulesMode: "symlink" },
         onAlert: (message, level) => {
           alerts2.push({ message, level });
         },
@@ -2465,7 +2469,16 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     controllersToClose.push(c2);
 
     await c2.approveAndFreeze(scouted2);
-    await t1StartedP;
+    await Promise.race([
+      t1StartedP,
+      c2.waitUntilSettled().then((run) => {
+        if (!t1HasStarted) {
+          throw new Error(
+            `Expected t1 to start before run settled (status=${run.status}, pauseReason=${run.pauseReason ?? "none"})`,
+          );
+        }
+      }),
+    ]);
     await c2.pause({ reason: "user" });
     holdT1();
     const pausedUser = await c2.waitUntilSettled();

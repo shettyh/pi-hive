@@ -1246,6 +1246,8 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       );
       if (process.platform === "darwin") {
         assert.equal(cowRes.strategy, "cow_clone");
+      }
+      if (cowRes.strategy === "cow_clone") {
         assert.ok(cowRes.syntheticPaths.includes("sync-server/node_modules"));
         await fs.writeFile(
           path.join(wt, "sync-server/node_modules/ws/index.js"),
@@ -1258,7 +1260,32 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
           ),
           "module.exports = 'orig';\n",
         );
+      } else {
+        // Non-CoW filesystems (e.g., Linux ext4) block cleanly with actionable guidance
+        assert.equal(cowRes.strategy, "blocked");
+        assert.match(cowRes.error ?? "", /Copy-on-Write clone unavailable/);
       }
+
+      // Unconditionally verify sub-package discovery + provisioning via symlink mode across all OSes/filesystems
+      await wm.rollbackWorkerWorktree("r-subpkg", "t1", repo.baseCommit);
+      const symRes = await wm.provisionWorktreeDeps(
+        wt,
+        { worktreeNodeModulesMode: "symlink" },
+        { taskOwnedPaths: ["sync-server/src/**", "android/*"] },
+      );
+      assert.equal(symRes.strategy, "symlink");
+      assert.ok(symRes.syntheticPaths.includes("sync-server/node_modules"));
+      assert.equal(
+        (await fs.lstat(path.join(wt, "sync-server/node_modules"))).isSymbolicLink(),
+        true,
+      );
+      assert.equal(
+        await fs.readFile(
+          path.join(wt, "sync-server/node_modules/ws/index.js"),
+          "utf8",
+        ),
+        "module.exports = 'orig';\n",
+      );
 
       // 2. Task owning sync-server/** owns tracked sync-server/package.json -> blocked in pre-flight & runtime
       const blockedPreFlight = await wm.checkDependencyProvisioningPreFlight(

@@ -129,6 +129,7 @@ describe("Cross-feature integration: dep-traps + observability", () => {
     const alerts: Array<{ message: string; level: string }> = [];
     let holdT1!: () => void;
     let t1Started!: () => void;
+    let t1HasStarted = false;
     const t1StartedP = new Promise<void>((r) => {
       t1Started = r;
     });
@@ -144,6 +145,7 @@ describe("Cross-feature integration: dep-traps + observability", () => {
         }
         const binding = readWorkerBinding(req.cwd);
         if (binding.taskId === "t1") {
+          t1HasStarted = true;
           t1Started();
           void t1ReleaseP.then(() => {
             writeRelFile(req.cwd, "sync-server/src/a.ts", "export const a = 2;\n");
@@ -170,14 +172,25 @@ describe("Cross-feature integration: dep-traps + observability", () => {
         repoRoot,
         runner,
         worktreeManager: wm,
-        config: { maxConcurrency: 2 },
+        // Use symlink mode so t1 (no manifest trap) provisions on both macOS APFS and Linux ext4 (no CoW),
+        // while t2 (owns sync-server/package-lock.json) still hits hasManifestTrap -> setup_required.
+        config: { maxConcurrency: 2, worktreeNodeModulesMode: "symlink" },
         onAlert: (message, level) => alerts.push({ message, level }),
       },
     );
     controllersToClose.push(controller);
 
     await controller.approveAndFreeze(scouted);
-    await t1StartedP;
+    await Promise.race([
+      t1StartedP,
+      controller.waitUntilSettled().then((run) => {
+        if (!t1HasStarted) {
+          throw new Error(
+            `Expected t1 to start before run settled (status=${run.status}, pauseReason=${run.pauseReason ?? "none"})`,
+          );
+        }
+      }),
+    ]);
     await controller.pause({ reason: "user" });
     holdT1();
     const pausedUser = await controller.waitUntilSettled();
