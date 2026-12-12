@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_PROTECTED_PATHS, resolveRunConfig } from "../src/config.ts";
+import { buildCleanGitEnv } from "../src/io.ts";
 import {
   WorktreeManager,
   applyIntegration,
@@ -1284,6 +1285,73 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
       );
 
       await wm.cleanupRunWorktrees("r-apply", true);
+    } finally {
+      await repo.cleanup();
+    }
+  });
+
+  it("advanceCleanWorkerWorktree returns actual worker headSha when worker has unmerged commits and integration has not moved", async () => {
+    const repo = await createTempRepo();
+    try {
+      const wm = await WorktreeManager.create(repo.root, {
+        cacheRoot: repo.cacheRoot,
+      });
+      await wm.initIntegrationBranch("r-adv", repo.baseCommit);
+
+      const wt = await wm.ensureWorkerWorktree("r-adv", "t1", repo.baseCommit);
+      await fs.writeFile(path.join(wt, "src/a.ts"), "export const a = 42;\n");
+      await git(wt, ["add", "src/a.ts"]);
+      await git(wt, ["commit", "-m", "worker commit"]);
+      const workerHead = (await git(wt, ["rev-parse", "HEAD"])).trim();
+      assert.notEqual(workerHead, repo.baseCommit);
+
+      const res = await wm.advanceCleanWorkerWorktree(
+        "r-adv",
+        "t1",
+        repo.baseCommit,
+        repo.baseCommit,
+      );
+      assert.equal(res.advanced, false);
+      assert.equal(res.headSha, workerHead);
+
+      // deleteSyntheticPaths normalizes relative paths consistently with recordSyntheticPaths
+      wm.recordSyntheticPaths(wt, ["node_modules"]);
+      assert.deepEqual(wm.getSyntheticPaths(wt), ["node_modules"]);
+      wm.deleteSyntheticPaths(wt, ["./node_modules/"]);
+      assert.deepEqual(wm.getSyntheticPaths(wt), []);
+
+      // buildCleanGitEnv strips extended git override variables
+      const cleaned = buildCleanGitEnv({
+        PATH: "/usr/bin",
+        GIT_DIR: "/x",
+        GIT_WORK_TREE: "/x",
+        GIT_INDEX_FILE: "/x",
+        GIT_COMMON_DIR: "/x",
+        GIT_OBJECT_DIRECTORY: "/x",
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: "/x",
+        GIT_PREFIX: "sub/",
+        GIT_SUPER_PREFIX: "super/",
+        GIT_NAMESPACE: "ns",
+        GIT_QUARANTINE_PATH: "/q",
+      });
+      assert.equal(cleaned.PATH, "/usr/bin");
+      assert.equal(cleaned.GIT_TERMINAL_PROMPT, "0");
+      for (const k of [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_SUPER_PREFIX",
+        "GIT_NAMESPACE",
+        "GIT_QUARANTINE_PATH",
+      ]) {
+        assert.equal(k in cleaned, false, `Expected ${k} to be stripped`);
+      }
+
+      await wm.cleanupRunWorktrees("r-adv", true);
     } finally {
       await repo.cleanup();
     }

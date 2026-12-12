@@ -489,7 +489,7 @@ function parsePlanOrRun(
       );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.workerExecutionMode = parsed.value;
-    } else if (flag in ROLE_MODEL_FLAGS) {
+    } else if (Object.hasOwn(ROLE_MODEL_FLAGS, flag)) {
       const res = applyRoleModelFlag(
         configOverrides,
         ROLE_MODEL_FLAGS[flag],
@@ -497,7 +497,7 @@ function parsePlanOrRun(
         readInlineOrNext(),
       );
       if (!res.ok) return { kind: "error", message: res.error };
-    } else if (flag in ROLE_THINKING_FLAGS) {
+    } else if (Object.hasOwn(ROLE_THINKING_FLAGS, flag)) {
       const res = applyRoleThinkingFlag(
         configOverrides,
         ROLE_THINKING_FLAGS[flag],

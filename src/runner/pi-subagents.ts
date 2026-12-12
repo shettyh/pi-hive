@@ -340,7 +340,15 @@ export class PiSubagentsAdapter implements RunnerAdapter {
       currentAction: `Queued ${req.agent}`,
     });
 
-    this.pi.events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, payload);
+    try {
+      this.pi.events.emit(SUBAGENT_DELEGATION_REQUEST_EVENT, payload);
+    } catch (err) {
+      if (!entry.terminal) {
+        this.runsByRequestId.delete(req.requestId);
+        this.fleetPublisher?.unregister(entry.runId);
+      }
+      throw err;
+    }
     return { runId: entry.runId };
   }
 

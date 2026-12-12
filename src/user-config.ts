@@ -726,11 +726,16 @@ export function mergeConfigOverrides(
 ): Partial<RunConfig> {
   const merged: Partial<RunConfig> = { ...base };
 
-  for (const spec of CONFIG_FIELD_SPECS) {
-    if (spec.kind !== "stringList" || spec.additiveProtectedPaths) continue;
-    const val = base[spec.key as keyof RunConfig];
-    if (Array.isArray(val)) {
-      (merged as Record<string, unknown>)[spec.key] = [...val];
+  for (const [k, v] of Object.entries(base) as Array<
+    [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
+  >) {
+    if (k === "roleModels" || k === "protectedPaths" || v === undefined) {
+      continue;
+    }
+    if (Array.isArray(v)) {
+      (merged as Record<string, unknown>)[k] = [...v];
+    } else if (isPlainObject(v)) {
+      (merged as Record<string, unknown>)[k] = { ...v };
     }
   }
   if (base.protectedPaths !== undefined) {
@@ -1025,7 +1030,7 @@ function parseStringListValue(
   opts?: { dedupe?: boolean },
 ): string[] {
   const trimmed = raw.trim();
-  if (trimmed.startsWith("[")) {
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
@@ -1150,8 +1155,9 @@ export function setPersistedConfigKey(
     case "string": {
       const trimmed = rawValue.trim();
       if (!trimmed) {
+        const label = spec.shellCommand ? "command" : "string";
         throw new Error(
-          `Invalid "${spec.key}": expected a non-empty command (use unset to clear)`,
+          `Invalid "${spec.key}": expected a non-empty ${label} (use unset to clear)`,
         );
       }
       target[spec.key] = trimmed;

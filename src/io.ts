@@ -21,6 +21,12 @@ export function buildCleanGitEnv(
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
   delete env.GIT_COMMON_DIR;
+  delete env.GIT_OBJECT_DIRECTORY;
+  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  delete env.GIT_PREFIX;
+  delete env.GIT_SUPER_PREFIX;
+  delete env.GIT_NAMESPACE;
+  delete env.GIT_QUARANTINE_PATH;
   return env;
 }
 

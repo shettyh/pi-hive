@@ -118,6 +118,7 @@ export class PiSubagentsRpcClient {
   >();
 
   private readonly listeners = new Set<(event: RunnerEvent) => void>();
+  private readonly activeCallCancels = new Set<() => void>();
   private readyUnsub?: () => void;
   private eventUnsubs: Array<() => void> = [];
   private jobsChangedTimer?: ReturnType<typeof setTimeout>;
@@ -150,6 +151,10 @@ export class PiSubagentsRpcClient {
     return this.runsByRunId.size > 0 || this.pendingByRequestId.size > 0;
   }
 
+  hasRun(runIdOrAlias: string): boolean {
+    return this.resolveTrackedRun(runIdOrAlias) !== undefined;
+  }
+
   onEvent(handler: (event: RunnerEvent) => void): () => void {
     this.listeners.add(handler);
     return () => {
@@ -164,6 +169,9 @@ export class PiSubagentsRpcClient {
     const data = await this.call<SubagentRpcPingData>("ping", undefined, {
       timeoutMs,
     });
+    if (this.disposed) {
+      return data;
+    }
     this.applyPingData(data);
     return data;
   }
@@ -200,6 +208,7 @@ export class PiSubagentsRpcClient {
       let timer: ReturnType<typeof setTimeout> | undefined;
 
       const cleanup = (): void => {
+        this.activeCallCancels.delete(cancelOnDispose);
         if (timer !== undefined) {
           clearTimeout(timer);
           timer = undefined;
@@ -213,6 +222,20 @@ export class PiSubagentsRpcClient {
           unsub = undefined;
         }
       };
+
+      const cancelOnDispose = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new SubagentRpcCallError(
+            method,
+            "disposed",
+            `PiSubagentsRpcClient disposed while "${method}" was in flight`,
+          ),
+        );
+      };
+      this.activeCallCancels.add(cancelOnDispose);
 
       unsub = this.pi.events.on(replyChannel, (raw) => {
         if (settled) return;
@@ -495,6 +518,11 @@ export class PiSubagentsRpcClient {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+
+    for (const cancel of [...this.activeCallCancels]) {
+      cancel();
+    }
+    this.activeCallCancels.clear();
 
     if (this.jobsChangedTimer !== undefined) {
       clearTimeout(this.jobsChangedTimer);

@@ -224,7 +224,8 @@ export class WorktreeManager {
     const set = this.syntheticPathsByWorktree.get(canonicalKey(worktreePath));
     if (!set) return;
     for (const p of paths) {
-      set.delete(p);
+      const norm = normalizePosixRelPath(p);
+      if (norm) set.delete(norm);
     }
   }
 
@@ -487,13 +488,7 @@ export class WorktreeManager {
       resolvedBase === resolvedIntegration ||
       !(await this.isAncestor(resolvedBase, resolvedIntegration))
     ) {
-      return {
-        advanced: false,
-        headSha:
-          resolvedBase && resolvedBase === resolvedIntegration
-            ? resolvedIntegration
-            : headSha,
-      };
+      return { advanced: false, headSha };
     }
 
     await this.rollbackWorkerWorktree(runId, taskId, resolvedIntegration);

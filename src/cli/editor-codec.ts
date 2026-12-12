@@ -36,29 +36,68 @@ function extractMarkedSections<K extends string>(
   | { kind: "none" }
   | { kind: "ok"; sections: Partial<Record<K, string>> }
   | { kind: "error"; error: string } {
-  const located = specs.map((spec) => ({
-    spec,
-    start: text.indexOf(spec.startMarker),
-    end: text.indexOf(spec.endMarker),
-  }));
+  const rawLines = text.split("\n");
+  const normalizedLines = rawLines.map((line) =>
+    line.endsWith("\r") ? line.slice(0, -1) : line,
+  );
 
-  if (located.every((l) => l.start === -1 && l.end === -1)) {
+  const located = specs.map((spec) => {
+    const starts: number[] = [];
+    const ends: number[] = [];
+    for (let i = 0; i < normalizedLines.length; i++) {
+      const line = normalizedLines[i];
+      if (line === spec.startMarker) starts.push(i);
+      if (line === spec.endMarker) ends.push(i);
+    }
+    return { spec, starts, ends };
+  });
+
+  if (located.every((l) => l.starts.length === 0 && l.ends.length === 0)) {
     return { kind: "none" };
   }
 
-  const sections: Partial<Record<K, string>> = {};
-  for (const { spec, start, end } of located) {
-    if (spec.optional && start === -1 && end === -1) {
+  const spans: Array<{
+    spec: MarkedSectionSpec<K>;
+    startLine: number;
+    endLine: number;
+  }> = [];
+
+  for (const { spec, starts, ends } of located) {
+    if (spec.optional && starts.length === 0 && ends.length === 0) {
       continue;
     }
-    if (start === -1 || end === -1 || end < start) {
+    if (starts.length > 1 || ends.length > 1) {
+      return {
+        kind: "error",
+        error: `Duplicate ${spec.startMarker} / ${spec.endMarker} markers`,
+      };
+    }
+    if (starts.length !== 1 || ends.length !== 1 || ends[0]! <= starts[0]!) {
       return {
         kind: "error",
         error: `Missing or malformed ${spec.startMarker} / ${spec.endMarker} markers`,
       };
     }
-    sections[spec.key] = text
-      .slice(start + spec.startMarker.length, end)
+    spans.push({ spec, startLine: starts[0]!, endLine: ends[0]! });
+  }
+
+  const orderedSpans = [...spans].sort((a, b) => a.startLine - b.startLine);
+  for (let i = 1; i < orderedSpans.length; i++) {
+    const prev = orderedSpans[i - 1]!;
+    const curr = orderedSpans[i]!;
+    if (curr.startLine <= prev.endLine) {
+      return {
+        kind: "error",
+        error: `Overlapping ${prev.spec.startMarker} and ${curr.spec.startMarker} sections`,
+      };
+    }
+  }
+
+  const sections: Partial<Record<K, string>> = {};
+  for (const { spec, startLine, endLine } of spans) {
+    sections[spec.key] = rawLines
+      .slice(startLine + 1, endLine)
+      .join("\n")
       .trim();
   }
   return { kind: "ok", sections };

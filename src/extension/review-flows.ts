@@ -45,16 +45,22 @@ async function maybeAutoApplyCompletedRun(
   ctrl: TroopControllerLike,
   finalSnap: TroopStatusSnapshot,
   shouldAutoApply: boolean,
+  hooks: ExtensionFlowHooks,
 ): Promise<void> {
   if (!shouldAutoApply || finalSnap.run.status !== "completed") {
     return;
   }
   const applyRes = await ctrl.apply("ff");
   if (applyRes.ok) {
+    let cleaned = false;
     try {
       await ctrl.clean({ deleteBranches: true });
+      cleaned = true;
     } catch {
       // Best-effort cleanup after a successful apply.
+    }
+    if (cleaned) {
+      hooks.refreshWidget(ctx, null);
     }
     const baseShort = finalSnap.run.baseCommit.slice(0, 8);
     const headShort = (
@@ -85,7 +91,7 @@ async function waitAndReportCompletion(
     formatStatusReport(finalSnap),
     finalSnap.run.status === "completed" ? "info" : "warning",
   );
-  await maybeAutoApplyCompletedRun(ctx, ctrl, finalSnap, autoApply);
+  await maybeAutoApplyCompletedRun(ctx, ctrl, finalSnap, autoApply, hooks);
 }
 
 export async function runContractReviewGate(
@@ -130,6 +136,13 @@ export async function runContractReviewGate(
         "Override & proceed to contract review",
       ],
     );
+    if (recChoice === undefined) {
+      ctx.ui.notify(
+        "Left run in contract_review. Run /troop review, /troop approve, or /troop abort when ready.",
+        "info",
+      );
+      return;
+    }
     if (recChoice !== "Override & proceed to contract review") {
       await ctrl.abort();
       hooks.clearController(ctx);
@@ -206,9 +219,17 @@ export async function runContractReviewGate(
       continue;
     }
 
-    await ctrl.abort();
-    hooks.clearController(ctx);
-    ctx.ui.notify("Swarm aborted from contract review.", "info");
+    if (choice === "Abort") {
+      await ctrl.abort();
+      hooks.clearController(ctx);
+      ctx.ui.notify("Swarm aborted from contract review.", "info");
+      return;
+    }
+
+    ctx.ui.notify(
+      "Left run in contract_review. Run /troop review, /troop approve, or /troop abort when ready.",
+      "info",
+    );
     return;
   }
 }
@@ -325,6 +346,7 @@ export async function runProposalsInteractiveLoop(
       `Rejection reason for ${p.id} (optional)`,
       "Reason for rejecting proposal",
     );
+    if (reason === undefined) continue;
     try {
       await rejectProposalAndNotify(
         ctx,

@@ -228,7 +228,7 @@ export async function reconcileRunOnOpen(host: ControllerHost): Promise<void> {
           attemptBaseSha: attemptBase,
           contractVersion,
         },
-        task.activeRunId,
+        activeRunId,
         "Worker interrupted by controller restart or /reload",
         "recovery",
       );

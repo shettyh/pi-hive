@@ -140,12 +140,30 @@ export class UnixSocketBridgeClient {
   private readonly defaultRequestTimeoutMs: number;
   private readonly defaultMaxFrameBytes: number;
 
+  private static readonly sharedDefault = new UnixSocketBridgeClient();
+
   constructor(options?: UnixSocketBridgeClientOptions) {
     this.defaultRetryDelaysMs =
       options?.retryDelaysMs ?? DEFAULT_IPC_RETRY_DELAYS_MS;
     this.defaultRequestTimeoutMs =
       options?.requestTimeoutMs ?? DEFAULT_IPC_REQUEST_TIMEOUT_MS;
     this.defaultMaxFrameBytes = options?.maxFrameBytes ?? MAX_IPC_FRAME_BYTES;
+  }
+
+  static call<T = unknown>(
+    socketPath: string,
+    token: string,
+    method: BridgeIpcMethod,
+    params: Record<string, unknown>,
+    opts?: BridgeIpcCallOptions,
+  ): Promise<T> {
+    return UnixSocketBridgeClient.sharedDefault.call<T>(
+      socketPath,
+      token,
+      method,
+      params,
+      opts,
+    );
   }
 
   async call<T = unknown>(
@@ -320,6 +338,7 @@ export class UnixSocketBridgeClient {
         if (timeoutTimer) clearTimeout(timeoutTimer);
         signal?.removeEventListener("abort", onAbort);
         socket.removeAllListeners();
+        socket.on("error", () => {});
         if (!socket.destroyed) socket.destroy();
       };
 

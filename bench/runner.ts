@@ -40,7 +40,9 @@ const GIT_MAX_BUFFER = 32 * 1024 * 1024;
 const CMD_MAX_OUTPUT_BYTES = 128 * 1024;
 
 function buildCleanGitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const env = buildBaseCleanGitEnv(extra);
+  const env = buildBaseCleanGitEnv(
+    extra ? { ...process.env, ...extra } : process.env,
+  );
   for (const key of Object.keys(env)) {
     if (key.startsWith("NODE_TEST_")) {
       delete env[key];

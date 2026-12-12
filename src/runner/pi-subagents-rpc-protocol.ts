@@ -140,13 +140,14 @@ export function formatRpcModelWithThinking(
   const trimmedModel = typeof model === "string" ? model.trim() : "";
   if (!trimmedModel) return undefined;
 
-  const trimmedThinking = typeof thinking === "string" ? thinking.trim() : "";
+  const normalizedThinking =
+    typeof thinking === "string" ? thinking.trim().toLowerCase() : "";
   if (
-    trimmedThinking &&
-    isValidThinkingLevel(trimmedThinking) &&
+    normalizedThinking &&
+    isValidThinkingLevel(normalizedThinking) &&
     !MODEL_THINKING_SUFFIX_RE.test(trimmedModel)
   ) {
-    return `${trimmedModel}:${trimmedThinking}`;
+    return `${trimmedModel}:${normalizedThinking}`;
   }
 
   return trimmedModel;

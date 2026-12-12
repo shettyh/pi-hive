@@ -6,7 +6,7 @@ import type { RunConfig } from "../types.ts";
 import {
   attemptRef,
   commitWithHygiene,
-  findMatchingSyntheticPath,
+  findAllMatchingSyntheticPaths,
   gitExec,
   integrationRef,
   isWithinDirectory,
@@ -65,13 +65,15 @@ async function getDirtyPathsExcludingSynthetic(
     const isUntracked =
       entry.indexStatus === "?" && entry.worktreeStatus === "?";
     if (isUntracked) {
-      const matched = findMatchingSyntheticPath(
+      const matched = findAllMatchingSyntheticPaths(
         entry.path,
         syntheticSet,
         host.caseInsensitive,
       );
-      if (matched !== null) {
-        untrackedSyntheticSet.add(matched);
+      if (matched.length > 0) {
+        for (const sp of matched) {
+          untrackedSyntheticSet.add(sp);
+        }
         continue;
       }
     }

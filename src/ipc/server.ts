@@ -170,9 +170,26 @@ export class UnixSocketBridgeServer {
     socket: net.Socket,
     lineBuf: Buffer,
   ): Promise<void> {
-    const response = await this.dispatchRawFrame(lineBuf.toString("utf8"));
-    if (!socket.destroyed && socket.writable) {
-      socket.write(`${JSON.stringify(response)}\n`);
+    try {
+      const response = await this.dispatchRawFrame(lineBuf.toString("utf8"));
+      if (!socket.destroyed && socket.writable) {
+        let serialized: string;
+        try {
+          serialized = `${JSON.stringify(response)}\n`;
+        } catch (serErr) {
+          const fallback = makeIpcErrorResponse(
+            response.id,
+            "handler_error",
+            `Failed to serialize IPC response: ${serErr instanceof Error ? serErr.message : String(serErr)}`,
+          );
+          serialized = `${JSON.stringify(fallback)}\n`;
+        }
+        socket.write(serialized);
+      }
+    } catch {
+      if (!socket.destroyed) {
+        socket.destroy();
+      }
     }
   }
 

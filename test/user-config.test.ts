@@ -516,4 +516,28 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     // Validate round-trip
     assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
   });
+
+  it("deep-clones plain-object base fields in mergeConfigOverrides and parses shell/glob lists starting with '['", () => {
+    const base = {
+      scoutToolBudget: { soft: 10, hard: 20 },
+      verifierToolBudget: { soft: 5, hard: 12 },
+    };
+    const merged = mergeConfigOverrides(base);
+    merged.scoutToolBudget!.soft = 999;
+    merged.verifierToolBudget!.hard = 888;
+    assert.equal(base.scoutToolBudget.soft, 10);
+    assert.equal(base.verifierToolBudget.hard, 12);
+
+    const cfgCmd = setPersistedConfigKey(
+      {},
+      "perMergeVerifyCommands",
+      "[ -f package.json ] && npm test",
+    );
+    assert.deepEqual(cfgCmd.perMergeVerifyCommands, [
+      "[ -f package.json ] && npm test",
+    ]);
+
+    const cfgGlob = setPersistedConfigKey({}, "protectedPaths", "[a-z]*.ts, secrets/**");
+    assert.deepEqual(cfgGlob.protectedPaths, ["[a-z]*.ts", "secrets/**"]);
+  });
 });

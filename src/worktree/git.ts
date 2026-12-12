@@ -316,23 +316,35 @@ export function isWithinDirectory(
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-export function findMatchingSyntheticPath(
+export function findAllMatchingSyntheticPaths(
   filePath: string,
   syntheticPaths: ReadonlySet<string>,
   caseInsensitive: boolean,
-): string | null {
+): string[] {
   const normFile = caseInsensitive
     ? normalizePosixRelPath(filePath).toLowerCase()
     : normalizePosixRelPath(filePath);
+  const matches: string[] = [];
   for (const sp of syntheticPaths) {
     const rawNorm = normalizePosixRelPath(sp);
     if (!rawNorm) continue;
     const normSp = caseInsensitive ? rawNorm.toLowerCase() : rawNorm;
     if (normFile === normSp || normFile.startsWith(`${normSp}/`)) {
-      return rawNorm;
+      matches.push(rawNorm);
     }
   }
-  return null;
+  return matches;
+}
+
+export function findMatchingSyntheticPath(
+  filePath: string,
+  syntheticPaths: ReadonlySet<string>,
+  caseInsensitive: boolean,
+): string | null {
+  return (
+    findAllMatchingSyntheticPaths(filePath, syntheticPaths, caseInsensitive)[0] ??
+    null
+  );
 }
 
 export function matchesSyntheticPath(

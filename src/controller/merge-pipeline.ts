@@ -196,16 +196,31 @@ async function executeVerifyCommands(
   | { kind: "aborted" }
   | { kind: "ran"; result: RunVerifyCommandsResult }
 > {
-  const prov = await host.worktree.provisionWorktreeDeps(
-    args.verifyWt,
-    args.run.config,
-    {
-      baseCommit: args.run.baseCommit,
-      targetSha: args.targetSha,
-      taskOwnedPaths: args.taskOwnedPaths,
-      signal: args.signal,
-    },
-  );
+  if (host.isClosed() || args.signal.aborted) {
+    return { kind: "aborted" };
+  }
+
+  let prov;
+  try {
+    prov = await host.worktree.provisionWorktreeDeps(
+      args.verifyWt,
+      args.run.config,
+      {
+        baseCommit: args.run.baseCommit,
+        targetSha: args.targetSha,
+        taskOwnedPaths: args.taskOwnedPaths,
+        signal: args.signal,
+      },
+    );
+  } catch (err) {
+    if (host.isClosed() || args.signal.aborted) {
+      return { kind: "aborted" };
+    }
+    throw err;
+  }
+  if (host.isClosed() || args.signal.aborted) {
+    return { kind: "aborted" };
+  }
   if (prov.strategy === "blocked") {
     return {
       kind: "blocked",
@@ -641,11 +656,51 @@ export async function runMergeLane(
   }
 
   // ---- Step 5: Atomic CAS Integration ----
-  await host.withLock(async () => {
+  const step5Disposition = await host.withLock<
+    "proceed" | "aborted" | "skip"
+  >(async () => {
+    if (host.isClosed()) {
+      return "skip";
+    }
+    const liveRun = host.requireRun();
     const live = host.store.getTask(task.id);
-    if (!live || live.status !== "verifying") return;
+    if (!live || live.status !== "verifying") {
+      return "skip";
+    }
+    if (verifySignal.aborted || isRunTerminal(liveRun.status)) {
+      return "aborted";
+    }
     host.store.updateTask(task.id, { candidateCommitSha });
+    return "proceed";
   });
+
+  if (step5Disposition !== "proceed") {
+    if (!host.isClosed()) {
+      await resetVerifyClean();
+    }
+    if (step5Disposition === "aborted") {
+      await host.withLock(async () => {
+        if (host.isClosed()) return;
+        const liveRun = host.requireRun();
+        const live = host.store.getTask(task.id);
+        if (!live || live.status !== "verifying") return;
+        if (isRunTerminal(liveRun.status)) return;
+        host.store.updateTask(task.id, {
+          status: "queued_for_merge",
+          candidateCommitSha: null,
+        });
+        host.appendAudit({
+          type: "task_status_changed",
+          taskId: task.id,
+          from: "verifying",
+          to: "queued_for_merge",
+          reason: "Step 5 integration aborted before CAS",
+        });
+        host.emitStateChange();
+      });
+    }
+    return;
+  }
 
   const cas = await host.worktree.advanceIntegrationRefCas(
     host.runId,
@@ -914,12 +969,43 @@ export async function runFinalVerification(
     pinned?.finalVerifyCommands ?? run.config.finalVerifyCommands;
   const verifyConfig = getVerifyResetConfig(run, pinned);
 
+  const resetVerifyClean = async () => {
+    if (host.isClosed()) return;
+    try {
+      await host.worktree.resetVerifyWorktree(
+        host.runId,
+        expectedSha,
+        verifyConfig,
+        { baseCommit: run.baseCommit },
+      );
+    } catch {
+      // Best-effort cleanup of <verifyWt> when aborted or closing.
+    }
+  };
+
+  const pauseFinalVerificationOnAbort = async () => {
+    await resetVerifyClean();
+    await host.withLock(async () => {
+      if (host.isClosed()) return;
+      const live = host.requireRun();
+      if (live.status !== "verifying_final") return;
+      const reason = host.getPendingDrainPauseReason() ?? "user";
+      host.setPendingDrainPauseReason(null);
+      host.transitionToPausedLocked(reason);
+    });
+  };
+
   const verifyWt = await host.worktree.resetVerifyWorktree(
     host.runId,
     expectedSha,
     verifyConfig,
     { baseCommit: run.baseCommit },
   );
+
+  if (host.isClosed() || verifySignal.aborted) {
+    await pauseFinalVerificationOnAbort();
+    return;
+  }
 
   if (finalCmds.length > 0) {
     const execRes = await executeVerifyCommands(host, {
@@ -939,6 +1025,7 @@ export async function runFinalVerification(
       return;
     }
     if (execRes.kind === "aborted") {
+      await pauseFinalVerificationOnAbort();
       return;
     }
 
@@ -957,8 +1044,15 @@ export async function runFinalVerification(
   }
 
   await host.withLock(async () => {
+    if (host.isClosed()) return;
     const live = host.requireRun();
     if (live.status !== "verifying_final") return;
+    if (verifySignal.aborted) {
+      const reason = host.getPendingDrainPauseReason() ?? "user";
+      host.setPendingDrainPauseReason(null);
+      host.transitionToPausedLocked(reason);
+      return;
+    }
     await host.completeRunLocked();
   });
 }

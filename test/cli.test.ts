@@ -2965,4 +2965,140 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       );
     }
   });
+
+  it("adversarial regressions: prototype-chain CLI goal words, standalone editor markers, Escape in TUI prompts, and auto-apply widget clear", async () => {
+    // 1. Prototype-chain goal words are not hijacked as role model/thinking flags
+    const ctorCmd = parseTroopCommand("plan Fix constructor");
+    assert.equal(ctorCmd.kind, "plan");
+    if (ctorCmd.kind === "plan") {
+      assert.equal(ctorCmd.goal, "Fix constructor");
+      assert.deepEqual(ctorCmd.configOverrides, {});
+    }
+    const toStringCmd = parseTroopCommand("plan Add toString method to User");
+    assert.equal(toStringCmd.kind, "plan");
+    if (toStringCmd.kind === "plan") {
+      assert.equal(toStringCmd.goal, "Add toString method to User");
+      assert.deepEqual(toStringCmd.configOverrides, {});
+    }
+    const hasOwnCmd = parseTroopCommand("run hasOwnProperty check");
+    assert.equal(hasOwnCmd.kind, "run");
+    if (hasOwnCmd.kind === "run") {
+      assert.equal(hasOwnCmd.goal, "hasOwnProperty check");
+      assert.deepEqual(hasOwnCmd.configOverrides, {});
+    }
+
+    // 2. Editor codec: inline marker mention does NOT truncate; duplicate & overlapping markers fail cleanly
+    const baseDraft = makeDraft({
+      contractsMarkdown:
+        "# Contracts\nDo not confuse inline `<!-- pi-troop:contracts:end -->` mentions.\nAfter mention.",
+    });
+    const serialized = serializeContractReviewForEditor(baseDraft);
+    const parsedInline = parseContractReviewFromEditor(serialized, baseDraft);
+    assert.equal(parsedInline.ok, true);
+    if (parsedInline.ok) {
+      assert.equal(parsedInline.draft.contractsMarkdown, baseDraft.contractsMarkdown);
+    }
+    const dupEnd = serialized.replace(
+      "After mention.",
+      "After mention.\n<!-- pi-troop:contracts:end -->",
+    );
+    const parsedDup = parseContractReviewFromEditor(dupEnd, baseDraft);
+    assert.equal(parsedDup.ok, false);
+    if (!parsedDup.ok) {
+      assert.match(parsedDup.error, /Duplicate/);
+    }
+    const overlapping = [
+      "<!-- pi-troop:contracts:start -->",
+      "# Contracts",
+      "<!-- pi-troop:tasks:json:start -->",
+      "<!-- pi-troop:contracts:end -->",
+      "[]",
+      "<!-- pi-troop:tasks:json:end -->",
+    ].join("\n");
+    const parsedOverlap = parseContractReviewFromEditor(overlapping, baseDraft);
+    assert.equal(parsedOverlap.ok, false);
+    if (!parsedOverlap.ok) {
+      assert.match(parsedOverlap.error, /Overlapping/);
+    }
+
+    // 3. Pressing Escape (undefined) in contract_review does NOT abort the scouted run
+    delete process.env.PI_SUBAGENT_CHILD;
+    const { pi, commands } = makeFakePi();
+    const { ctrl, calls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    const notRecDraft = makeDraft({
+      swarmRecommendation: { recommended: false, rationale: "Small" },
+    });
+    let currentDraft = notRecDraft;
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      startScout: async () => ({ controller: ctrl, draft: currentDraft }),
+    })(pi);
+    const troopCmd = commands.get("troop")!;
+
+    // Escape on non-recommended prompt
+    const ctxEsc1 = makeFakeCtx({ selects: [undefined] });
+    await troopCmd.handler("plan Small task", ctxEsc1.ctx);
+    assert.equal(calls.some((c) => c.method === "abort"), false);
+    assert.ok(ctxEsc1.notifications.some((n) => /Left run in contract_review/.test(n.message)));
+
+    // Escape on main Contract Review prompt
+    currentDraft = makeDraft();
+    const ctxEsc2 = makeFakeCtx({ selects: [undefined] });
+    await troopCmd.handler("plan Normal task", ctxEsc2.ctx);
+    assert.equal(calls.some((c) => c.method === "abort"), false);
+    assert.ok(ctxEsc2.notifications.some((n) => /Left run in contract_review/.test(n.message)));
+
+    // 4. Successful auto-apply + clean clears the stale completed widget
+    const ctxApply = makeFakeCtx({ selects: ["Approve & start swarm"] });
+    await troopCmd.handler("run Auto-apply widget clear", ctxApply.ctx);
+    assert.equal(ctxApply.widgets[ctxApply.widgets.length - 1]?.content, undefined);
+
+    // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection
+    const { pi: piProp, commands: cmdsProp } = makeFakePi();
+    const { ctrl: propCtrl, calls: propCalls } = makeFakeController(
+      makeSnapshot({ run: makeRun({ status: "paused", pauseReason: "proposal_review" }) }),
+      {
+        proposals: [
+          {
+            proposal: {
+              id: "prop-1",
+              proposedByTaskId: "t1",
+              proposedByAttempt: 1,
+              title: "Follow-up",
+              description: "Fix edge case",
+              dependsOn: ["t1"],
+              blocks: [],
+              ownedPaths: ["src/b.ts"],
+              acceptanceCriteria: ["works"],
+              rationale: "needed",
+              status: "pending",
+              createdAt: "2026-12-12T00:00:00.000Z",
+            },
+            spliceableBlocks: [],
+            nonSpliceableBlocks: [],
+            missingBlocks: [],
+          },
+        ],
+      },
+    );
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => propCtrl,
+    })(piProp);
+    const ctxProp = makeFakeCtx({
+      selects: ["Reject prop-1: Follow-up", "Done"],
+      inputs: [undefined],
+    });
+    await cmdsProp.get("troop")!.handler("proposals", ctxProp.ctx);
+    assert.equal(propCalls.some((c) => c.method === "rejectProposal"), false);
+  });
 });
