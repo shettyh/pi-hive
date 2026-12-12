@@ -993,16 +993,21 @@ describe("Observability CLI parsers & formatters (inspect, logs, resume --worktr
     assert.ok(manyWidget.some((l) => /\[stalled\?\]/.test(l)));
     assert.ok(manyWidget.some((l) => /\(\+2 more active\)/.test(l)));
 
-    // Paused (setup_required) with lastDiagnostic surfaces Diagnostic line in status & widget
+    // Paused (setup_required) with long (~290 char) lastDiagnostic preserves recovery command in status & logs, truncates in widget
+    const longSetupDiag =
+      'Dependency isolation trap: task "t1" owns manifest "sync-server/package-lock.json" while existing repo node_modules requires isolated setup; configure worktreeSetupCommand via /troop resume --worktree-setup "npm --prefix sync-server ci" or /troop configure set worktreeSetupCommand "npm --prefix sync-server ci" --project.';
     const setupPausedSnap = makeSnapshot({
       run: makeRun({ status: "paused", pauseReason: "setup_required" }),
       tasks: [makeTask({ id: "t1", status: "failed" })],
       activeWorkers: 0,
-      lastDiagnostic:
-        "Dependency isolation trap: sync-server/package-lock.json requires worktreeSetupCommand",
+      lastDiagnostic: longSetupDiag,
     });
     const setupStatus = formatStatusReport(setupPausedSnap, nowMs);
     assert.match(setupStatus, /Diagnostic: Dependency isolation trap/);
+    assert.match(
+      setupStatus,
+      /Diagnostic:.*\/troop resume --worktree-setup "npm --prefix sync-server ci"/,
+    );
     assert.match(setupStatus, /\/troop resume --worktree-setup "<cmd>"/);
 
     const setupWidget = formatWidgetLines(setupPausedSnap, nowMs);
@@ -1197,15 +1202,31 @@ describe("Observability CLI parsers & formatters (inspect, logs, resume --worktr
         type: "error",
         scope: "worktree_setup",
         taskId: "t2",
-        message: "Missing node_modules setup command",
+        message:
+          'Dependency isolation trap for sync-server/package-lock.json while repo node_modules exists; recover by running /troop resume --worktree-setup "npm --prefix sync-server ci"',
       },
+      {
+        schemaVersion: 1,
+        timestamp: "2026-12-11T19:05:00.000Z",
+        runId: "r1",
+        type: "future_custom_event",
+        taskId: "t2",
+        summary: "Forward-compatible event payload",
+      } as unknown as TroopEvent,
     ];
     const logsOut = formatAuditLogs(sampleEvents, { runId: "r1" });
-    assert.match(logsOut, /Recent audit logs \(r1\) \(5 events\):/);
+    assert.match(logsOut, /Recent audit logs \(r1\) \(6 events\):/);
     assert.match(logsOut, /19:00:05 run_created — goal="Add sync server"/);
     assert.match(logsOut, /19:01:12 task_status_changed \[t1\] — running -> verifying/);
     assert.match(logsOut, /19:02:00 verify_command_finished \[t1\] — per_merge exit=0 \(4s\) `npm test`/);
     assert.match(logsOut, /19:03:00 stall_detected \[t2\] — troop-worker quiet 300s/);
-    assert.match(logsOut, /19:04:00 error \[t2\] — \[worktree_setup\] Missing node_modules setup command/);
+    assert.match(
+      logsOut,
+      /19:04:00 error \[t2\] — \[worktree_setup\].*\/troop resume --worktree-setup "npm --prefix sync-server ci"/,
+    );
+    assert.match(
+      logsOut,
+      /19:05:00 future_custom_event \[t2\] — Forward-compatible event payload/,
+    );
   });
 });

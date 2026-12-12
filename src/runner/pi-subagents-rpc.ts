@@ -822,8 +822,6 @@ export class PiSubagentsRpcClient {
       } else {
         currentAction = toolName;
       }
-    } else {
-      currentAction = sanitizeSingleLine(`child:${statusLabel}${reason}`, 120);
     }
 
     const recentOutput = firstNonEmptyString(raw.recentOutput, raw.output);
@@ -831,8 +829,8 @@ export class PiSubagentsRpcClient {
       type: "progress",
       runId: entry.runId ?? runId,
       output: recentOutput ?? `child:${statusLabel}${reason}`,
-      currentAction,
     };
+    if (currentAction !== undefined) ev.currentAction = currentAction;
     if (toolName) ev.toolName = toolName;
     if (entry.requestId) ev.requestId = entry.requestId;
     if (entry.nodeId) ev.nodeId = entry.nodeId;

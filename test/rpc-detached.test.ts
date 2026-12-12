@@ -1381,8 +1381,9 @@ describe("FakeRunnerAdapter detached reload helpers", () => {
       (e) => e.runId === rpcRunId && e.type === "progress",
     );
     assert.equal(rpcProgress.length, 3);
-    assert.equal(rpcProgress[0]?.currentAction, "child:started");
+    assert.equal(rpcProgress[0]?.currentAction, undefined);
     assert.equal(rpcProgress[0]?.toolName, undefined);
+    assert.equal(rpcProgress[0]?.output, "child:started");
 
     assert.equal(rpcProgress[1]?.toolName, "bash");
     assert.equal(

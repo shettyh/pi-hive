@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_PROTECTED_PATHS,
@@ -722,6 +722,7 @@ export class TroopController {
 
       this.pendingDrainPauseReason = null;
       this.verifyAbortController = new AbortController();
+      this.clearLastDiagnostic();
 
       const updated = this.store.updateRun({
         status: "running",
@@ -1338,7 +1339,18 @@ export class TroopController {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
       try {
-        events.push(JSON.parse(trimmed) as TroopEvent);
+        const parsed: unknown = JSON.parse(trimmed);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          typeof (parsed as Record<string, unknown>).type === "string" &&
+          (parsed as Record<string, unknown>).type !== "" &&
+          typeof (parsed as Record<string, unknown>).timestamp === "string" &&
+          (parsed as Record<string, unknown>).timestamp !== ""
+        ) {
+          events.push(parsed as TroopEvent);
+        }
       } catch {
         // Ignore truncated/corrupted audit lines so /troop logs stays resilient.
       }
@@ -1553,6 +1565,16 @@ export class TroopController {
     this.lastDiagnostic = diagnostic;
     const diagPath = path.join(this.store.runDir, LAST_DIAGNOSTIC_FILENAME);
     writeFileAtomic(diagPath, diagnostic);
+  }
+
+  private clearLastDiagnostic(): void {
+    this.lastDiagnostic = undefined;
+    const diagPath = path.join(this.store.runDir, LAST_DIAGNOSTIC_FILENAME);
+    try {
+      rmSync(diagPath, { force: true });
+    } catch {
+      // Best-effort cleanup of persisted diagnostic file.
+    }
   }
 
   private loadPersistedDiagnostic(): string | undefined {

@@ -1958,6 +1958,8 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     for (let i = 0; i < 10; i++) {
       workerHandle!.emitProgress({ output: `Compiling step ${i}` });
     }
+    // Generic RPC childStatus heartbeat (output only, no toolName/currentAction) MUST preserve bash toolName & currentAction!
+    workerHandle!.emitProgress({ output: "child:running" });
     const burstEmits = snapshots.length - snapCountBeforeBurst;
     assert.ok(
       burstEmits <= 2,
@@ -1971,7 +1973,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(act.attempt, 1);
     assert.equal(act.toolName, "bash");
     assert.equal(act.currentAction, "bash: cargo build --release");
-    assert.equal(act.recentOutput, "Compiling step 9");
+    assert.equal(act.recentOutput, "child:running");
     assert.equal(act.stalled, false);
 
     // 2. bash tool gets 2x stall grace (120ms * 2 = 240ms): quiet for 160ms must NOT fire yet!
@@ -2042,7 +2044,7 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     assert.equal(done.status, "completed");
     assert.equal(controller.getSnapshot().activeVerifyingTaskId, undefined);
 
-    // 4. getRecentAuditEvents returns clamped tail and survives malformed trailing line
+    // 4. getRecentAuditEvents returns clamped tail and ignores malformed/non-object JSONL lines
     const allLogs = controller.getRecentAuditEvents(200);
     assert.ok(allLogs.length >= 5);
     const last3 = controller.getRecentAuditEvents(3);
@@ -2051,14 +2053,30 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
 
     writeFileSync(
       controller.store.eventsPath,
-      `${JSON.stringify(allLogs[0])}\n{broken-json-line\n`,
+      [
+        JSON.stringify(allLogs[0]),
+        "{broken-json-line",
+        "null",
+        "{}",
+        "[]",
+        JSON.stringify({ type: "only_type_no_ts" }),
+        JSON.stringify({
+          schemaVersion: 1,
+          timestamp: "2026-12-12T00:00:00Z",
+          runId: controller.runId,
+          type: "future_event_type",
+          summary: "ok",
+        }),
+        "",
+      ].join("\n"),
       { flag: "a" },
     );
     const resilientLogs = controller.getRecentAuditEvents(10);
-    assert.equal(resilientLogs[resilientLogs.length - 1]?.type, allLogs[0].type);
+    assert.equal(resilientLogs[resilientLogs.length - 1]?.type, "future_event_type");
+    assert.equal(resilientLogs[resilientLogs.length - 2]?.type, allLogs[0].type);
     await controller.shutdown();
 
-    // 5. resume({ worktreeSetupCommand }) persists updated config and clears setup_required pause
+    // 5. resume({ worktreeSetupCommand }) persists updated config, clears stale lastDiagnostic, and clears setup_required pause
     const { repoRoot: repo2, cacheRoot: cache2 } = initTempGitRepo();
     const wm2 = await WorktreeManager.create(repo2, { cacheRoot: cache2 });
     const draft2: ScoutDraft = {
@@ -2075,14 +2093,16 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
         },
       ],
     };
+    let c2WorkerHandle: ReturnType<FakeRunnerAdapter["getHandle"]> | undefined;
+    let c2WorkerCwd = "";
     const runner2 = new FakeRunnerAdapter({
       onSpawn: (req, handle) => {
         if (req.agent === "troop-scout") {
           handle.complete({ structuredOutput: draft2 });
           return;
         }
-        writeRelFile(req.cwd, "src/obs.ts", "export const ok = true;\n");
-        handle.complete({ output: "ok" });
+        c2WorkerHandle = handle;
+        c2WorkerCwd = req.cwd;
       },
     });
     const { controller: c2 } = await TroopController.startScout(
@@ -2095,26 +2115,64 @@ describe("TroopController Phase 2 E2E (Proposals, Amendments, rpc_detached)", ()
     );
     controllersToClose.push(c2);
     await c2.approveAndFreeze(draft2);
+    await waitForCondition(() => Boolean(c2WorkerHandle));
     await c2.pause({ stopActive: true, reason: "setup_required" });
     await c2.waitUntilSettled();
     assert.equal(c2.getSnapshot().run.pauseReason, "setup_required");
 
-    // Whitespace-only --worktree-setup is rejected
-    await assert.rejects(
-      () => c2.resume({ worktreeSetupCommand: "   " }),
-      /--worktree-setup must be a non-empty command/,
+    // Seed a persisted diagnostic file and reload so lastDiagnostic is populated before resume
+    const diagFilePath = path.join(c2.store.runDir, "last-diagnostic.txt");
+    writeFileSync(diagFilePath, "Stale setup_required diagnostic", "utf8");
+    const c2RunId = c2.runId;
+    await c2.shutdown();
+
+    c2WorkerHandle = undefined;
+    const c2Reopened = await TroopController.openRun(c2RunId, {
+      repoRoot: repo2,
+      worktreeManager: wm2,
+      runner: runner2,
+    });
+    controllersToClose.push(c2Reopened);
+    assert.equal(
+      c2Reopened.getSnapshot().lastDiagnostic,
+      "Stale setup_required diagnostic",
     );
 
-    // Valid --worktree-setup updates persisted config and resumes cleanly to completion
-    const resumed = await c2.resume({
+    // Whitespace-only --worktree-setup is rejected and preserves diagnostic
+    await assert.rejects(
+      () => c2Reopened.resume({ worktreeSetupCommand: "   " }),
+      /--worktree-setup must be a non-empty command/,
+    );
+    assert.equal(
+      c2Reopened.getSnapshot().lastDiagnostic,
+      "Stale setup_required diagnostic",
+    );
+
+    // Valid --worktree-setup updates persisted config, clears stale diagnostic & file, and resumes cleanly
+    const resumed = await c2Reopened.resume({
       worktreeSetupCommand: "node -e 'process.exit(0)'",
     });
     assert.equal(resumed.config.worktreeSetupCommand, "node -e 'process.exit(0)'");
     assert.equal(
-      c2.store.getRun()?.config.worktreeSetupCommand,
+      c2Reopened.store.getRun()?.config.worktreeSetupCommand,
       "node -e 'process.exit(0)'",
     );
-    const done2 = await c2.waitUntilSettled();
+    assert.equal(c2Reopened.getSnapshot().lastDiagnostic, undefined);
+    assert.equal(existsSync(diagFilePath), false);
+
+    // Subsequent manual pause must NOT show stale diagnostic
+    await waitForCondition(() => Boolean(c2WorkerHandle));
+    await c2Reopened.pause({ stopActive: true, reason: "user" });
+    await c2Reopened.waitUntilSettled();
+    assert.equal(c2Reopened.getSnapshot().lastDiagnostic, undefined);
+
+    // Resume again and complete cleanly
+    c2WorkerHandle = undefined;
+    await c2Reopened.resume();
+    await waitForCondition(() => Boolean(c2WorkerHandle));
+    writeRelFile(c2WorkerCwd, "src/obs.ts", "export const ok = true;\n");
+    c2WorkerHandle!.complete({ output: "ok" });
+    const done2 = await c2Reopened.waitUntilSettled();
     assert.equal(done2.status, "completed");
   });
 });

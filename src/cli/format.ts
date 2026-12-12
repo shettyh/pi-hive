@@ -60,7 +60,10 @@ function truncateSingleLine(raw: string, maxLen: number): string {
   return `${slice.trimEnd()}…`;
 }
 
-function formatShortTime(iso: string): string {
+function formatShortTime(iso: unknown): string {
+  if (typeof iso !== "string" || iso.trim().length === 0) {
+    return "??:??:??";
+  }
   const m = /T(\d{2}:\d{2}:\d{2})/.exec(iso);
   if (m) return m[1];
   const parsed = Date.parse(iso);
@@ -321,7 +324,7 @@ export function formatStatusReport(
     lines.push(`Pause: ${formatPauseReasonMessage(run.pauseReason, snapshot)}`);
     if (snapshot.lastDiagnostic && snapshot.lastDiagnostic.trim().length > 0) {
       lines.push(
-        `Diagnostic: ${truncateSingleLine(snapshot.lastDiagnostic, 160)}`,
+        `Diagnostic: ${truncateSingleLine(snapshot.lastDiagnostic, 400)}`,
       );
     }
   }
@@ -1243,8 +1246,27 @@ function summarizeAuditEvent(ev: TroopEvent): {
     case "error":
       return {
         taskId: ev.taskId,
-        summary: `[${ev.scope}] ${truncateSingleLine(ev.message, 140)}`,
+        summary: `[${ev.scope}] ${truncateSingleLine(ev.message, 320)}`,
       };
+    default: {
+      const unknownEv = ev as Record<string, unknown>;
+      const taskId =
+        typeof unknownEv.taskId === "string" && unknownEv.taskId.length > 0
+          ? unknownEv.taskId
+          : undefined;
+      const detail =
+        typeof unknownEv.message === "string"
+          ? unknownEv.message
+          : typeof unknownEv.summary === "string"
+            ? unknownEv.summary
+            : typeof unknownEv.reason === "string"
+              ? unknownEv.reason
+              : undefined;
+      return {
+        ...(taskId ? { taskId } : {}),
+        summary: detail ? truncateSingleLine(detail, 200) : "(unrecognized event)",
+      };
+    }
   }
 }
 
