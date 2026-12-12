@@ -210,6 +210,24 @@ function mapDelegationUsage(
   return usage;
 }
 
+function sanitizeSingleLine(raw: string, maxLen = 120): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function formatToolActionSummary(
+  toolName: string | undefined,
+  toolArgs: string | undefined,
+): string | undefined {
+  if (!toolName) return undefined;
+  const cleanArgs =
+    typeof toolArgs === "string" ? sanitizeSingleLine(toolArgs, 100) : "";
+  if (!cleanArgs) return sanitizeSingleLine(toolName, 120);
+  const sep = toolName.toLowerCase() === "bash" ? ": " : " ";
+  return sanitizeSingleLine(`${toolName}${sep}${cleanArgs}`, 120);
+}
+
 function formatDelegationFailure(
   status: string,
   error: string | undefined,
@@ -473,11 +491,11 @@ export class PiSubagentsAdapter implements RunnerAdapter {
     const usage = mapDelegationUsage(ev.usage);
     if (usage) entry.usage = usage;
 
-    const actionText = ev.currentTool
-      ? ev.currentToolArgs
-        ? `${ev.currentTool} ${ev.currentToolArgs}`
-        : ev.currentTool
-      : undefined;
+    const toolName =
+      typeof ev.currentTool === "string" && ev.currentTool.trim().length > 0
+        ? sanitizeSingleLine(ev.currentTool, 48)
+        : undefined;
+    const actionText = formatToolActionSummary(toolName, ev.currentToolArgs);
     const output = ev.recentOutput ?? actionText;
 
     this.fleetPublisher?.update(entry.runId, {
@@ -493,6 +511,8 @@ export class PiSubagentsAdapter implements RunnerAdapter {
       nodeId: entry.nodeId,
     };
     if (output !== undefined) runnerEvent.output = output;
+    if (actionText !== undefined) runnerEvent.currentAction = actionText;
+    if (toolName !== undefined) runnerEvent.toolName = toolName;
     if (usage !== undefined) runnerEvent.usage = usage;
     dispatchRunnerEvent(this.listeners, runnerEvent);
   }

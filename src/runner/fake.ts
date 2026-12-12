@@ -21,6 +21,8 @@ export interface FakeRunCompletion {
 export interface FakeRunProgress {
   output?: string;
   usage?: RunUsage;
+  currentAction?: string;
+  toolName?: string;
 }
 
 export interface FakeRunHandle {
@@ -350,6 +352,12 @@ export class FakeRunnerAdapter implements RunnerAdapter {
     };
     if (update.output !== undefined) {
       event.output = update.output;
+    }
+    if (update.currentAction !== undefined) {
+      event.currentAction = update.currentAction;
+    }
+    if (update.toolName !== undefined) {
+      event.toolName = update.toolName;
     }
     if (update.usage) {
       event.usage = { ...update.usage };

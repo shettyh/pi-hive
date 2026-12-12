@@ -22,6 +22,7 @@ import {
   FleetRunsPublisher,
   PiSubagentsAdapter,
   SUBAGENT_DELEGATION_REQUEST_EVENT,
+  SUBAGENT_DELEGATION_UPDATE_EVENT,
   type PiEventBus,
 } from "../src/runner/pi-subagents.ts";
 import type { RunnerEvent, SpawnRequest } from "../src/types.ts";
@@ -1296,5 +1297,123 @@ describe("FakeRunnerAdapter detached reload helpers", () => {
     assert.equal(fleet.unregister("req-sync-throw"), false);
     adapter.dispose();
     fleet.dispose();
+  });
+
+  it("emits sanitized currentAction and toolName on delegation updates, RPC childStatus events, and FakeRunnerAdapter progress", async () => {
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+    server.emitReady();
+
+    const adapter = new PiSubagentsAdapter({ events: bus });
+    const events: RunnerEvent[] = [];
+    adapter.onEvent((e) => events.push(e));
+
+    // 1. Delegation mode handleUpdate sanitizes multiline bash & edit tool summaries
+    await adapter.spawn({
+      ownerRunId: "run-obs",
+      nodeId: "t1:work:1",
+      requestId: "req-del-1",
+      agent: "troop-worker",
+      task: "Run tests",
+      cwd: "/tmp/wt",
+      context: "fresh",
+      workerExecutionMode: "delegation",
+    });
+
+    bus.emit(SUBAGENT_DELEGATION_UPDATE_EVENT, {
+      requestId: "req-del-1",
+      currentTool: "bash",
+      currentToolArgs: "cargo check\n  --workspace   --all-targets",
+      recentOutput: "Checking core v0.1.0",
+    });
+    bus.emit(SUBAGENT_DELEGATION_UPDATE_EVENT, {
+      requestId: "req-del-1",
+      currentTool: "edit",
+      currentToolArgs: "src/foo.ts",
+    });
+    bus.emit(SUBAGENT_DELEGATION_UPDATE_EVENT, {
+      requestId: "req-del-1",
+      recentOutput: "plain streaming output",
+    });
+
+    assert.equal(events[0]?.type, "progress");
+    assert.equal(events[0]?.toolName, "bash");
+    assert.equal(
+      events[0]?.currentAction,
+      "bash: cargo check --workspace --all-targets",
+    );
+    assert.equal(events[0]?.output, "Checking core v0.1.0");
+
+    assert.equal(events[1]?.type, "progress");
+    assert.equal(events[1]?.toolName, "edit");
+    assert.equal(events[1]?.currentAction, "edit src/foo.ts");
+
+    assert.equal(events[2]?.type, "progress");
+    assert.equal(events[2]?.toolName, undefined);
+    assert.equal(events[2]?.currentAction, undefined);
+    assert.equal(events[2]?.output, "plain streaming output");
+
+    // 2. RPC childStatus includes sanitized currentAction and optional toolName
+    const { runId: rpcRunId } = await adapter.spawn(
+      makeWorkerSpawnReq({ requestId: "req-rpc-obs" }),
+    );
+    server.emitChildStatus(rpcRunId, "started");
+    bus.emit(DEFAULT_SUBAGENT_RPC_EVENTS.childStatus, {
+      type: "subagent.child-status",
+      version: 1,
+      runId: rpcRunId,
+      status: "running",
+      currentTool: "bash",
+      currentToolArgs: "npm --prefix sync-server\n  test",
+      recentOutput: "ok 12 tests",
+      ts: Date.now(),
+    });
+    bus.emit(DEFAULT_SUBAGENT_RPC_EVENTS.childStatus, {
+      type: "subagent.child-status",
+      version: 1,
+      runId: rpcRunId,
+      status: "running",
+      currentAction: "inspecting\n  diff   output",
+      ts: Date.now(),
+    });
+
+    const rpcProgress = events.filter(
+      (e) => e.runId === rpcRunId && e.type === "progress",
+    );
+    assert.equal(rpcProgress.length, 3);
+    assert.equal(rpcProgress[0]?.currentAction, undefined);
+    assert.equal(rpcProgress[0]?.toolName, undefined);
+    assert.equal(rpcProgress[0]?.output, "child:started");
+
+    assert.equal(rpcProgress[1]?.toolName, "bash");
+    assert.equal(
+      rpcProgress[1]?.currentAction,
+      "bash: npm --prefix sync-server test",
+    );
+    assert.equal(rpcProgress[1]?.output, "ok 12 tests");
+
+    assert.equal(rpcProgress[2]?.currentAction, "inspecting diff output");
+    assert.equal(rpcProgress[2]?.toolName, undefined);
+
+    // 3. FakeRunnerAdapter forwards currentAction and toolName
+    const fake = new FakeRunnerAdapter();
+    const fakeEvents: RunnerEvent[] = [];
+    fake.onEvent((e) => fakeEvents.push(e));
+    const { runId: fakeRunId } = await fake.spawn(
+      makeWorkerSpawnReq({ requestId: "req-fake-obs" }),
+    );
+    fake.emitProgress(fakeRunId, {
+      output: "Building crate",
+      currentAction: "bash: cargo build --release",
+      toolName: "bash",
+    });
+    const fakeProg = fakeEvents.find((e) => e.type === "progress");
+    assert.ok(fakeProg);
+    assert.equal(fakeProg.toolName, "bash");
+    assert.equal(fakeProg.currentAction, "bash: cargo build --release");
+    assert.equal(fakeProg.output, "Building crate");
+
+    adapter.dispose();
+    server.dispose();
   });
 });
