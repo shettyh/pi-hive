@@ -55,6 +55,35 @@ async function waitAndReportCompletion(
   );
 }
 
+/**
+ * In interactive Pi sessions (`ctx.hasUI === true`), return immediately so Pi's
+ * main input loop stays alive for plain-English chat, `troop_steer`, and `/troop stop`.
+ * The controller's `onStateChange` listener (plus a detached fallback watcher for
+ * mocks without `onStateChange`) handles completion, auto-apply, and wakeup.
+ * In headless mode (`!ctx.hasUI`), block synchronously until the run settles.
+ */
+async function handleRunExecutionAfterApprove(
+  ctx: ExtensionCommandContext,
+  ctrl: TroopControllerLike,
+  hooks: ExtensionFlowHooks,
+): Promise<void> {
+  if (!ctx.hasUI) {
+    await waitAndReportCompletion(ctx, ctrl, hooks);
+    return;
+  }
+  const startedSnap = ctrl.getSnapshot();
+  ctx.ui.notify(
+    `Swarm ${startedSnap.run.id} started — live milestones will stream into chat and changes will auto-apply on completion.`,
+    "info",
+  );
+  void ctrl
+    .waitUntilSettled()
+    .then(() => hooks.onRunSettled?.(ctx, ctrl))
+    .catch(() => {
+      // Best-effort detached fallback; controller state/error listeners report live errors.
+    });
+}
+
 export async function runContractReviewGate(
   ctx: ExtensionCommandContext,
   ctrl: TroopControllerLike,
@@ -77,7 +106,7 @@ export async function runContractReviewGate(
       return;
     }
     hooks.syncAndRefresh(ctx, ctrl.getSnapshot());
-    await waitAndReportCompletion(ctx, ctrl, hooks);
+    await handleRunExecutionAfterApprove(ctx, ctrl, hooks);
     return;
   }
 
@@ -133,11 +162,7 @@ export async function runContractReviewGate(
       const startedSnap = ctrl.getSnapshot();
       hooks.syncAndRefresh(ctx, startedSnap);
       if (opts.mode === "run") {
-        ctx.ui.notify(
-          `Swarm ${startedSnap.run.id} started — running to completion...`,
-          "info",
-        );
-        await waitAndReportCompletion(ctx, ctrl, hooks);
+        await handleRunExecutionAfterApprove(ctx, ctrl, hooks);
       } else {
         ctx.ui.notify(
           `Swarm ${startedSnap.run.id} approved and running. Milestones will stream into chat and changes will auto-apply on completion.`,

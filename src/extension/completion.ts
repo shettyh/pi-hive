@@ -9,6 +9,7 @@ import {
   type TroopStatusSnapshotLike,
 } from "../cli-format.ts";
 import type { PauseReason, RunStatus, TaskStatus } from "../types.ts";
+import type { ApplyIntegrationStrategy } from "../worktree.ts";
 import {
   emitTroopMilestone,
   emitTroopWakeup,
@@ -97,7 +98,7 @@ export async function applyAutoWithFallback(
 
 export function resolveAppliedStrategy(
   res: ApplyIntegrationResultLike,
-): "ff" | "merge" | "cherry-pick" | "branch" {
+): ApplyIntegrationStrategy {
   if (res.strategyUsed) return res.strategyUsed;
   if (res.mode === "auto") return "ff";
   return res.mode;
@@ -230,14 +231,16 @@ export function buildWakeupContent(
     for (const t of tasks.slice(0, 16)) {
       const snapTask = snapshot.tasks.find((st) => st.id === t.id);
       const failureCause =
-        snapTask && (snapTask.status === "failed" || snapTask.status === "blocked")
+        t.error?.trim() ||
+        (snapTask &&
+        (snapTask.status === "failed" || snapTask.status === "blocked")
           ? extractTaskFailureReason(snapTask, snapshot.tasks)
-          : undefined;
+          : undefined);
       const paths =
         t.ownedPaths && t.ownedPaths.length > 0
           ? ` (${t.ownedPaths.slice(0, 3).join(", ")}${t.ownedPaths.length > 3 ? ", …" : ""})`
           : "";
-      const cause = failureCause ? ` — ${failureCause}` : "";
+      const cause = failureCause ? ` — ${failureCause.slice(0, 160)}` : "";
       lines.push(`- ${t.id} [${t.status}] ${t.title}${paths}${cause}`);
     }
     if (tasks.length > 16) {
@@ -253,10 +256,19 @@ export function buildWakeupContent(
     summary.blackboardHighlights &&
     summary.blackboardHighlights.length > 0
   ) {
-    lines.push("", "Blackboard highlights:");
+    const formattedHighlights: string[] = [];
     for (const h of summary.blackboardHighlights.slice(0, 6)) {
-      const src = h.taskId ? `[${h.taskId}/${h.kind}]` : `[${h.kind}]`;
-      lines.push(`- ${src} ${h.summary.slice(0, 200)}`);
+      const taskId = h.authorTaskId ?? h.taskId;
+      const category = h.category ?? h.kind ?? "note";
+      const src = taskId ? `[${taskId}/${category}]` : `[${category}]`;
+      const titlePrefix = h.title?.trim() ? `${h.title.trim()}: ` : "";
+      const rawBody = h.body ?? h.summary ?? "";
+      const text = `${titlePrefix}${rawBody}`.trim();
+      if (!text) continue;
+      formattedHighlights.push(`- ${src} ${text.slice(0, 200)}`);
+    }
+    if (formattedHighlights.length > 0) {
+      lines.push("", "Blackboard highlights:", ...formattedHighlights);
     }
   }
 
@@ -408,6 +420,23 @@ export class TroopLifecycleCoordinator {
       (snapshot.run.status === "completed" || snapshot.run.status === "failed")
     ) {
       this.handledTerminal.add(`${snapshot.run.id}:${snapshot.run.status}`);
+    }
+
+    // Hydrate persisted landing state from SQLite across /reload or reopened runs
+    if (snapshot.run.appliedHeadSha) {
+      this.lastLanding = {
+        runId: snapshot.run.id,
+        status: "applied",
+        ...(snapshot.run.targetBranch
+          ? { targetBranch: snapshot.run.targetBranch }
+          : {}),
+        ...(snapshot.run.preApplyHeadSha
+          ? { preApplyHeadSha: snapshot.run.preApplyHeadSha }
+          : {}),
+        appliedHeadSha: snapshot.run.appliedHeadSha,
+      };
+    } else if (this.lastLanding && this.lastLanding.runId !== snapshot.run.id) {
+      this.lastLanding = null;
     }
   }
 
@@ -602,7 +631,12 @@ export class TroopLifecycleCoordinator {
       }
 
       if (isHumanCheckpointPause(snapshot.run.pauseReason) && ctrl) {
-        void this.emitPauseWakeup(ctrl, snapshot, ctx);
+        void this.emitPauseWakeup(ctrl, snapshot, ctx).catch((err) => {
+          ctx?.ui.notify(
+            `pi-troop pause wakeup failed: ${formatError(err)}`,
+            "warning",
+          );
+        });
       }
     }
 
@@ -619,7 +653,12 @@ export class TroopLifecycleCoordinator {
       ctrl &&
       (snapshot.run.status === "completed" || snapshot.run.status === "failed")
     ) {
-      void this.handleTerminal(ctrl, snapshot, ctx);
+      void this.handleTerminal(ctrl, snapshot, ctx).catch((err) => {
+        ctx?.ui.notify(
+          `pi-troop completion handling failed: ${formatError(err)}`,
+          "warning",
+        );
+      });
     }
   }
 
@@ -629,20 +668,27 @@ export class TroopLifecycleCoordinator {
     ctx: ExtensionContext | null,
   ): Promise<void> {
     if (!ctx || !ctx.hasUI) return;
-    const summary = await safeGetCompletionSummary(ctrl, snapshot);
-    const counts = countTasks(snapshot);
-    const details: TroopWakeupDetails = {
-      runId: snapshot.run.id,
-      goal: snapshot.run.goal,
-      status: snapshot.run.status,
-      pauseReason: snapshot.run.pauseReason,
-      integratedCount: counts.integrated,
-      totalTasks: counts.total,
-      failedCount: counts.failed,
-      summary,
-    };
-    const content = buildWakeupContent(snapshot, summary);
-    emitTroopWakeup(this.host.pi, ctx, content, details);
+    try {
+      const summary = await safeGetCompletionSummary(ctrl, snapshot);
+      const counts = countTasks(snapshot);
+      const details: TroopWakeupDetails = {
+        runId: snapshot.run.id,
+        goal: snapshot.run.goal,
+        status: snapshot.run.status,
+        pauseReason: snapshot.run.pauseReason,
+        integratedCount: counts.integrated,
+        totalTasks: counts.total,
+        failedCount: counts.failed,
+        summary,
+      };
+      const content = buildWakeupContent(snapshot, summary);
+      emitTroopWakeup(this.host.pi, ctx, content, details);
+    } catch (err) {
+      ctx.ui.notify(
+        `pi-troop pause wakeup failed: ${formatError(err)}`,
+        "warning",
+      );
+    }
   }
 
   /**
@@ -685,6 +731,23 @@ export class TroopLifecycleCoordinator {
   }
 
   private async runTerminalFlow(
+    ctrl: TroopControllerLike,
+    snapshot: TroopStatusSnapshotLike,
+    ctx: ExtensionContext | null,
+    opts?: { autoApplyOverride?: boolean },
+  ): Promise<TroopLandingState | undefined> {
+    try {
+      return await this.runTerminalFlowInner(ctrl, snapshot, ctx, opts);
+    } catch (err) {
+      ctx?.ui.notify(
+        `pi-troop completion handling failed: ${formatError(err)}`,
+        "warning",
+      );
+      return undefined;
+    }
+  }
+
+  private async runTerminalFlowInner(
     ctrl: TroopControllerLike,
     snapshot: TroopStatusSnapshotLike,
     ctx: ExtensionContext | null,

@@ -794,7 +794,10 @@ export function createPiTroopExtension(
         options.push("Pause");
       }
       if (snap.run.status === "completed") {
-        if (landing?.runId === snap.run.id && landing.status === "applied") {
+        const isApplied =
+          (landing?.runId === snap.run.id && landing.status === "applied") ||
+          Boolean(snap.run.appliedHeadSha);
+        if (isApplied) {
           options.push("Undo");
         } else {
           options.push("Apply");

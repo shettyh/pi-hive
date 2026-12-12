@@ -31,20 +31,13 @@ import type { UserConfigOptions } from "../user-config.ts";
 import type {
   ApplyIntegrationMode,
   ApplyIntegrationResult,
+  ApplyIntegrationStrategy,
   DiffStatAndPatchResult,
 } from "../worktree.ts";
 
-export type ApplyIntegrationModeWithAuto = ApplyIntegrationMode | "auto";
+export type ApplyIntegrationModeWithAuto = ApplyIntegrationMode;
 
-export interface ApplyIntegrationResultLike
-  extends Omit<ApplyIntegrationResult, "mode"> {
-  mode: ApplyIntegrationModeWithAuto;
-  strategyUsed?: ApplyIntegrationMode;
-  fallbackReason?: string;
-  preApplyHeadSha?: string;
-  appliedHeadSha?: string;
-  targetBranch?: string;
-}
+export type ApplyIntegrationResultLike = ApplyIntegrationResult;
 
 export interface UndoIntegrationResultLike {
   ok: boolean;
@@ -66,9 +59,23 @@ export interface TroopCompletionSummaryTaskLike {
   title: string;
   status: string;
   ownedPaths?: string[];
+  summary?: string;
+  error?: string;
+  commitSha?: string;
   attempts?: number;
   lastOutcome?: string;
   lastSummary?: string;
+}
+
+export interface TroopCompletionSummaryHighlightLike {
+  id?: string;
+  category?: string;
+  title?: string;
+  body?: string;
+  authorTaskId?: string;
+  kind?: string;
+  taskId?: string;
+  summary?: string;
 }
 
 export interface TroopCompletionSummaryLike {
@@ -88,11 +95,7 @@ export interface TroopCompletionSummaryLike {
     skipped: number;
   };
   tasks?: TroopCompletionSummaryTaskLike[];
-  blackboardHighlights?: Array<{
-    kind: string;
-    taskId?: string;
-    summary: string;
-  }>;
+  blackboardHighlights?: TroopCompletionSummaryHighlightLike[];
   diffStat?: string;
   contractsExcerpt?: string;
   targetBranch?: string;
@@ -103,7 +106,7 @@ export interface TroopCompletionSummaryLike {
 export interface TroopLandingState {
   runId: string;
   status: "applied" | "fallback_branch" | "failed" | "skipped" | "undone";
-  strategyUsed?: ApplyIntegrationMode;
+  strategyUsed?: ApplyIntegrationStrategy;
   targetBranch?: string;
   branchName?: string;
   preApplyHeadSha?: string;
