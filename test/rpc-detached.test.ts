@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
+import { MAX_SUBAGENT_TIMEOUT_MS } from "../src/config.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import {
   DEFAULT_PROCESS_TERMINAL_GRACE_MS,
@@ -497,6 +498,31 @@ describe("pi-subagents RPC pure helpers", () => {
     });
   });
 
+  it("explicitly sets MAX_SUBAGENT_TIMEOUT_MS by default in buildRpcSpawnParams and honors req.timeoutMs overrides", () => {
+    const defaultParams = buildRpcSpawnParams(makeWorkerSpawnReq());
+    assert.equal(defaultParams.timeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+    assert.equal(defaultParams.timeoutMs, 2_147_483_647);
+
+    const reqOverride = buildRpcSpawnParams(
+      makeWorkerSpawnReq({ timeoutMs: 300_000 }),
+      { timeoutMs: 120_000 },
+    );
+    assert.equal(reqOverride.timeoutMs, 300_000);
+
+    for (const bad of [0, -5, 2.5, Number.NaN, MAX_SUBAGENT_TIMEOUT_MS + 1]) {
+      assert.equal(
+        buildRpcSpawnParams(makeWorkerSpawnReq({ timeoutMs: bad }), {
+          timeoutMs: 90_000,
+        }).timeoutMs,
+        90_000,
+      );
+      assert.equal(
+        buildRpcSpawnParams(makeWorkerSpawnReq({ timeoutMs: bad })).timeoutMs,
+        MAX_SUBAGENT_TIMEOUT_MS,
+      );
+    }
+  });
+
   it("uses 4000ms default processTerminalGraceMs and prefers terminal details/text state over stale non-terminal asyncSnapshot", () => {
     assert.equal(DEFAULT_PROCESS_TERMINAL_GRACE_MS, 4_000);
     assert.equal(mapRpcStatusState("complete"), "completed");
@@ -732,6 +758,35 @@ describe("PiSubagentsAdapter hybrid delegation + rpc_detached execution", () => 
     fleet.dispose();
     adapter.dispose();
     server.dispose();
+  });
+
+  it("emits MAX_SUBAGENT_TIMEOUT_MS by default on rpc_detached spawns and forwards req.timeoutMs when configured", async () => {
+    const { bus } = makeMockEventBus();
+    const server = new MockPiSubagentsRpcServer(bus);
+    server.emitReady();
+
+    // Production instantiation: no defaultTimeoutMs provided
+    const adapter = new PiSubagentsAdapter(
+      { events: bus },
+      { workerExecutionMode: "rpc_detached" },
+    );
+    try {
+      await adapter.spawn(makeWorkerSpawnReq({ requestId: "req-rpc-default" }));
+      await adapter.spawn(
+        makeWorkerSpawnReq({
+          requestId: "req-rpc-custom",
+          timeoutMs: 600_000,
+        }),
+      );
+
+      const spawns = server.requests.filter((r) => r.method === "spawn");
+      assert.equal(spawns.length, 2);
+      assert.equal(spawns[0]!.params?.timeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+      assert.equal(spawns[1]!.params?.timeoutMs, 600_000);
+    } finally {
+      adapter.dispose();
+      server.dispose();
+    }
   });
 
   it("supports live steer on detached workers, rejects steer on delegation runs, and separates stop receipt from terminal event", async () => {

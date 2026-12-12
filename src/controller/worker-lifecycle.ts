@@ -30,7 +30,10 @@ import {
 } from "./types.ts";
 
 export function checkCeilingsLocked(run: SwarmRun): PauseReason | null {
-  if (run.budget.spawnsUsed >= run.config.maxTotalSpawns) {
+  if (
+    run.config.maxTotalSpawns !== undefined &&
+    run.budget.spawnsUsed >= run.config.maxTotalSpawns
+  ) {
     return "spawn_ceiling";
   }
   if (
@@ -686,6 +689,9 @@ async function dispatchSingleWorkerLocked(
     label,
     model: roleModel?.model,
     thinking: roleModel?.thinking,
+    ...(run.config.subagentTimeoutMs !== undefined
+      ? { timeoutMs: run.config.subagentTimeoutMs }
+      : {}),
     troopBinding: workerBinding,
     workerExecutionMode: run.config.workerExecutionMode,
   };

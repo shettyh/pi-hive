@@ -8,9 +8,11 @@ import type {
   RunStatus,
   RunnerAdapter,
   ScoutDraft,
+  SpawnRequest,
   SwarmRun,
   TaskInspection,
   TaskNode,
+  ToolBudget,
   TroopEvent,
   TroopStatusSnapshot,
 } from "../types.ts";
@@ -58,8 +60,8 @@ export interface PauseOptions {
 }
 
 export interface ResumeOptions {
-  maxBudgetUsd?: number;
-  maxTotalSpawns?: number;
+  maxBudgetUsd?: number | null;
+  maxTotalSpawns?: number | null;
   worktreeSetupCommand?: string;
 }
 
@@ -151,6 +153,20 @@ export interface ControllerHost {
 }
 
 export const READ_SEARCH_BLOCK_TOOLS = ["read", "grep", "find", "ls"];
+
+export function toDelegationToolBudget(
+  budget: ToolBudget | undefined,
+): SpawnRequest["toolBudget"] | undefined {
+  if (!budget) return undefined;
+  const out: NonNullable<SpawnRequest["toolBudget"]> = {
+    hard: budget.hard,
+    block: [...READ_SEARCH_BLOCK_TOOLS],
+  };
+  if (budget.soft !== undefined) {
+    out.soft = budget.soft;
+  }
+  return out;
+}
 
 export function nowIso(): string {
   return new Date().toISOString();

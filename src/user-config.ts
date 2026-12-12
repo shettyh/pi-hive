@@ -4,18 +4,21 @@ import path from "node:path";
 import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
+  MAX_SUBAGENT_TIMEOUT_MS,
   VALID_NODE_MODULES_MODES,
   VALID_PROPOSAL_POLICIES,
   VALID_ROLES,
   VALID_WORKER_MODES,
   resolveRunConfig,
   sha256,
+  validateToolBudget,
 } from "./config.ts";
 import { isPlainObject, writeFileAtomic } from "./io.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
   RunConfig,
+  ToolBudget,
   TroopRole,
   WorkerExecutionMode,
   WorktreeNodeModulesMode,
@@ -55,6 +58,8 @@ export type ConfigFieldSpec =
       kind: "int";
       section: ConfigSection;
       min: 0 | 1;
+      max?: number;
+      clearableWithNone?: boolean;
       shellCommand?: false;
     }
   | {
@@ -62,6 +67,12 @@ export type ConfigFieldSpec =
       kind: "positiveNumber";
       section: ConfigSection;
       clearableWithNone?: boolean;
+      shellCommand?: false;
+    }
+  | {
+      key: PersistedFieldKey;
+      kind: "toolBudget";
+      section: ConfigSection;
       shellCommand?: false;
     }
   | {
@@ -106,9 +117,33 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
     section: "execution",
     clearableWithNone: true,
   },
-  { key: "maxTotalSpawns", kind: "int", section: "execution", min: 1 },
+  {
+    key: "scoutToolBudget",
+    kind: "toolBudget",
+    section: "execution",
+  },
+  {
+    key: "verifierToolBudget",
+    kind: "toolBudget",
+    section: "execution",
+  },
+  {
+    key: "maxTotalSpawns",
+    kind: "int",
+    section: "execution",
+    min: 1,
+    clearableWithNone: true,
+  },
   { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
   { key: "autoApply", kind: "boolean", section: "execution" },
+  {
+    key: "subagentTimeoutMs",
+    kind: "int",
+    section: "execution",
+    min: 1,
+    max: MAX_SUBAGENT_TIMEOUT_MS,
+    clearableWithNone: true,
+  },
   { key: "stallTimeoutMs", kind: "int", section: "execution", min: 1 },
   { key: "maxProposedTasksPerRun", kind: "int", section: "execution", min: 0 },
   { key: "maxProposalDepth", kind: "int", section: "execution", min: 0 },
@@ -178,9 +213,12 @@ export const CONFIGURABLE_KEYS = Object.freeze([
   "proposalPolicy",
   "maxConcurrency",
   "maxBudgetUsd",
+  "scoutToolBudget",
+  "verifierToolBudget",
   "maxTotalSpawns",
   "requireFreshVerifier",
   "autoApply",
+  "subagentTimeoutMs",
   "stallTimeoutMs",
   "maxProposedTasksPerRun",
   "maxProposalDepth",
@@ -208,10 +246,13 @@ export interface PersistedTroopConfig {
   workerExecutionMode?: WorkerExecutionMode;
   proposalPolicy?: ProposalPolicy;
   maxConcurrency?: number;
-  maxBudgetUsd?: number;
-  maxTotalSpawns?: number;
+  maxBudgetUsd?: number | null;
+  scoutToolBudget?: ToolBudget | null;
+  verifierToolBudget?: ToolBudget | null;
+  maxTotalSpawns?: number | null;
   requireFreshVerifier?: boolean;
   autoApply?: boolean;
+  subagentTimeoutMs?: number | null;
   stallTimeoutMs?: number;
   maxProposedTasksPerRun?: number;
   maxProposalDepth?: number;
@@ -318,6 +359,12 @@ function mergeAdditiveProtectedPaths(
   return dedupeStrings(combined);
 }
 
+function cloneFieldValue(val: unknown): unknown {
+  if (Array.isArray(val)) return [...val];
+  if (isPlainObject(val)) return { ...val };
+  return val;
+}
+
 function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   const out: PersistedTroopConfig = {};
   if (cfg.roleModels) {
@@ -339,9 +386,7 @@ function clonePersistedConfig(cfg: PersistedTroopConfig): PersistedTroopConfig {
   for (const spec of CONFIG_FIELD_SPECS) {
     const val = cfg[spec.key];
     if (val === undefined) continue;
-    (out as Record<string, unknown>)[spec.key] = Array.isArray(val)
-      ? [...val]
-      : val;
+    (out as Record<string, unknown>)[spec.key] = cloneFieldValue(val);
   }
 
   if (cfg.trustedProjectCommands !== undefined) {
@@ -390,22 +435,39 @@ function validateFieldValue(
       }
       return value;
     case "int":
+      if (spec.clearableWithNone && value === null) {
+        return null;
+      }
       if (
         typeof value !== "number" ||
         !Number.isSafeInteger(value) ||
-        value < spec.min
+        value < spec.min ||
+        (spec.max !== undefined && value > spec.max)
       ) {
+        if (spec.max !== undefined) {
+          throw new Error(
+            `${prefix}Invalid "${spec.key}": expected an integer between ${spec.min} and ${spec.max}`,
+          );
+        }
         const label = spec.min === 1 ? "positive integer" : "non-negative integer";
         throw new Error(`${prefix}Invalid "${spec.key}": expected a ${label}`);
       }
       return value;
     case "positiveNumber":
+      if (spec.clearableWithNone && value === null) {
+        return null;
+      }
       if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
         throw new Error(
           `${prefix}Invalid "${spec.key}": expected a positive number`,
         );
       }
       return value;
+    case "toolBudget":
+      if (value === null) {
+        return null;
+      }
+      return validateToolBudget(value, spec.key, prefix);
     case "boolean":
       if (typeof value !== "boolean") {
         throw new Error(`${prefix}Invalid "${spec.key}": expected a boolean`);
@@ -720,6 +782,14 @@ function deepMergeRoleModels(
   return Object.keys(merged).length > 0 ? merged : undefined;
 }
 
+const CLEARABLE_CAP_KEYS = new Set<keyof RunConfig>([
+  "scoutToolBudget",
+  "verifierToolBudget",
+  "maxTotalSpawns",
+  "maxBudgetUsd",
+  "subagentTimeoutMs",
+]);
+
 export function mergeConfigOverrides(
   base: Partial<RunConfig>,
   cliOverrides?: Partial<RunConfig>,
@@ -729,7 +799,11 @@ export function mergeConfigOverrides(
   for (const [k, v] of Object.entries(base) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths" || v === undefined) {
+    if (k === "roleModels" || k === "protectedPaths") {
+      continue;
+    }
+    if (v === undefined || v === null) {
+      delete (merged as Record<string, unknown>)[k];
       continue;
     }
     if (Array.isArray(v)) {
@@ -755,7 +829,13 @@ export function mergeConfigOverrides(
   for (const [k, v] of Object.entries(cliOverrides) as Array<
     [keyof RunConfig, RunConfig[keyof RunConfig] | undefined]
   >) {
-    if (k === "roleModels" || k === "protectedPaths" || v === undefined) {
+    if (k === "roleModels" || k === "protectedPaths") {
+      continue;
+    }
+    if (v === undefined || v === null) {
+      if (CLEARABLE_CAP_KEYS.has(k)) {
+        delete (merged as Record<string, unknown>)[k];
+      }
       continue;
     }
     if (Array.isArray(v)) {
@@ -844,9 +924,11 @@ export function loadEffectiveConfig(
     for (const key of keys) {
       const val = src[key];
       if (val === undefined) continue;
-      (overrides as Record<string, unknown>)[key] = Array.isArray(val)
-        ? [...val]
-        : val;
+      if (val === null) {
+        delete (overrides as Record<string, unknown>)[key];
+      } else {
+        (overrides as Record<string, unknown>)[key] = cloneFieldValue(val);
+      }
       sources[key as ConfigurableKey] = sourceLabel;
     }
   };
@@ -991,17 +1073,26 @@ function parseBooleanValue(raw: string, key: string): boolean {
   );
 }
 
-function parseIntValue(raw: string, key: string, min: number): number {
+function parseIntValue(
+  raw: string,
+  key: string,
+  min: number,
+  max?: number,
+): number {
   const trimmed = raw.trim();
+  const rangeMsg =
+    max !== undefined
+      ? `an integer between ${min} and ${max}`
+      : `an integer >= ${min}`;
   if (!/^\d+$/.test(trimmed)) {
     throw new Error(
-      `Invalid integer value "${raw}" for "${key}". Expected an integer >= ${min}`,
+      `Invalid integer value "${raw}" for "${key}". Expected ${rangeMsg}`,
     );
   }
   const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n < min) {
+  if (!Number.isSafeInteger(n) || n < min || (max !== undefined && n > max)) {
     throw new Error(
-      `Invalid integer value "${raw}" for "${key}". Expected an integer >= ${min}`,
+      `Invalid integer value "${raw}" for "${key}". Expected ${rangeMsg}`,
     );
   }
   return n;
@@ -1021,6 +1112,51 @@ function parsePositiveNumberValue(raw: string, key: string): number {
     );
   }
   return n;
+}
+
+export function parseToolBudgetValue(
+  raw: string,
+  key: string,
+): ToolBudget | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(
+      `Invalid tool budget "${raw}" for "${key}". Expected <hard>, <soft>/<hard> (positive integers with soft <= hard), or none/unlimited`,
+    );
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "unlimited") {
+    return null;
+  }
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON object for "${key}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return validateToolBudget(parsed, key);
+  }
+  if (trimmed.includes("/")) {
+    const match = /^(\d+)\s*\/\s*(\d+)$/.exec(trimmed);
+    if (!match) {
+      throw new Error(
+        `Invalid tool budget "${raw}" for "${key}". Expected <soft>/<hard> (positive integers with soft <= hard), <hard>, or none/unlimited`,
+      );
+    }
+    return validateToolBudget(
+      { soft: Number(match[1]), hard: Number(match[2]) },
+      key,
+    );
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return validateToolBudget({ hard: Number(trimmed) }, key);
+  }
+  throw new Error(
+    `Invalid tool budget "${raw}" for "${key}". Expected <hard>, <soft>/<hard> (positive integers with soft <= hard), or none/unlimited`,
+  );
 }
 
 function parseStringListValue(
@@ -1137,18 +1273,33 @@ export function setPersistedConfigKey(
       target[spec.key] = val;
       break;
     }
-    case "int":
-      target[spec.key] = parseIntValue(rawValue, validKey, spec.min);
+    case "int": {
+      const lower = rawValue.trim().toLowerCase();
+      if (
+        spec.clearableWithNone &&
+        (lower === "none" || lower === "unlimited")
+      ) {
+        target[spec.key] = null;
+      } else {
+        target[spec.key] = parseIntValue(rawValue, validKey, spec.min, spec.max);
+      }
       break;
+    }
     case "positiveNumber": {
       const lower = rawValue.trim().toLowerCase();
-      if (spec.clearableWithNone && (lower === "none" || lower === "unlimited")) {
-        delete target[spec.key];
+      if (
+        spec.clearableWithNone &&
+        (lower === "none" || lower === "unlimited")
+      ) {
+        target[spec.key] = null;
       } else {
         target[spec.key] = parsePositiveNumberValue(rawValue, validKey);
       }
       break;
     }
+    case "toolBudget":
+      target[spec.key] = parseToolBudgetValue(rawValue, validKey);
+      break;
     case "boolean":
       target[spec.key] = parseBooleanValue(rawValue, validKey);
       break;

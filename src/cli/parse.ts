@@ -1,4 +1,8 @@
-import { VALID_PROPOSAL_POLICIES, VALID_WORKER_MODES } from "../config.ts";
+import {
+  MAX_SUBAGENT_TIMEOUT_MS,
+  VALID_PROPOSAL_POLICIES,
+  VALID_WORKER_MODES,
+} from "../config.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
@@ -10,6 +14,7 @@ import {
   VALID_THINKING_LEVELS,
   isValidThinkingLevel,
   parseModelThinkingSpec,
+  parseToolBudgetValue,
 } from "../user-config.ts";
 import type { ApplyIntegrationMode } from "../worktree.ts";
 
@@ -20,7 +25,7 @@ export interface SubcommandSpec {
 }
 
 const PLAN_RUN_COMMON_FLAGS =
-  "[--concurrency <n>] [--max-budget <usd>] [--max-spawns <n>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
+  "[--concurrency <n>] [--max-budget <usd|none>] [--max-spawns <n|none>] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
 
 export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
@@ -84,9 +89,9 @@ export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
     name: "resume",
     usage:
-      '/troop resume [--max-budget <usd>] [--max-spawns <n>] [--worktree-setup "<cmd>"]',
+      '/troop resume [--max-budget <usd|none>] [--max-spawns <n|none>] [--worktree-setup "<cmd>"]',
     description:
-      "Resume a paused swarm run (optionally raising caps or setting worktree setup command)",
+      "Resume a paused swarm run (optionally raising/clearing caps or setting worktree setup command)",
   },
   {
     name: "retry",
@@ -193,8 +198,8 @@ export type TroopCommand =
   | { kind: "pause"; stopActive: boolean }
   | {
       kind: "resume";
-      maxBudgetUsd?: number;
-      maxTotalSpawns?: number;
+      maxBudgetUsd?: number | null;
+      maxTotalSpawns?: number | null;
       worktreeSetupCommand?: string;
     }
   | { kind: "retry"; taskId: string }
@@ -322,16 +327,63 @@ function parsePositiveInt(
   return { ok: true, value: n };
 }
 
-function parsePositiveNumber(
+function parseClearablePositiveInt(
   raw: string | undefined,
   flag: string,
-): ParseResult<number> {
+  max?: number,
+): ParseResult<number | null> {
+  const errMsg =
+    max !== undefined
+      ? `${flag} requires an integer between 1 and ${max} or none/unlimited`
+      : `${flag} requires a positive integer or none/unlimited`;
   if (raw === undefined || raw.trim().length === 0) {
-    return { ok: false, error: `${flag} requires a positive number` };
+    return {
+      ok: false,
+      error: errMsg,
+    };
   }
-  const n = Number(raw);
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "unlimited") {
+    return { ok: true, value: null };
+  }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: errMsg,
+    };
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < 1 || (max !== undefined && n > max)) {
+    return {
+      ok: false,
+      error: errMsg,
+    };
+  }
+  return { ok: true, value: n };
+}
+
+function parseClearablePositiveNumber(
+  raw: string | undefined,
+  flag: string,
+): ParseResult<number | null> {
+  if (raw === undefined || raw.trim().length === 0) {
+    return {
+      ok: false,
+      error: `${flag} requires a positive number or none/unlimited`,
+    };
+  }
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "none" || lower === "unlimited") {
+    return { ok: true, value: null };
+  }
+  const n = Number(trimmed);
   if (!Number.isFinite(n) || n <= 0) {
-    return { ok: false, error: `${flag} requires a positive number` };
+    return {
+      ok: false,
+      error: `${flag} requires a positive number or none/unlimited`,
+    };
   }
   return { ok: true, value: n };
 }
@@ -449,6 +501,38 @@ function applyRoleThinkingFlag(
   return { ok: true };
 }
 
+const TOOL_BUDGET_FLAGS: Readonly<
+  Record<string, "scoutToolBudget" | "verifierToolBudget">
+> = Object.freeze({
+  "--scout-tool-budget": "scoutToolBudget",
+  "--verifier-tool-budget": "verifierToolBudget",
+});
+
+function applyToolBudgetFlag(
+  configOverrides: Partial<RunConfig>,
+  field: "scoutToolBudget" | "verifierToolBudget",
+  flag: string,
+  raw: string | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (raw === undefined || raw.trim().length === 0) {
+    return {
+      ok: false,
+      error: `${flag} requires a tool budget (<soft>/<hard>, <hard>, or none/unlimited)`,
+    };
+  }
+  let parsed;
+  try {
+    parsed = parseToolBudgetValue(raw, field);
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${flag}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  configOverrides[field] = parsed ?? undefined;
+  return { ok: true };
+}
+
 function splitFlagEquals(tok: string): { flag: string; inlineValue?: string } {
   const eq = tok.indexOf("=");
   if (eq === -1) return { flag: tok };
@@ -477,14 +561,28 @@ function parsePlanOrRun(
       const parsed = parsePositiveInt(rest[++i]?.value, "--concurrency");
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.maxConcurrency = parsed.value;
-    } else if (tok === "--max-budget") {
-      const parsed = parsePositiveNumber(rest[++i]?.value, "--max-budget");
+    } else if (flag === "--max-budget") {
+      const parsed = parseClearablePositiveNumber(
+        readInlineOrNext(),
+        "--max-budget",
+      );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.maxBudgetUsd = parsed.value;
-    } else if (tok === "--max-spawns") {
-      const parsed = parsePositiveInt(rest[++i]?.value, "--max-spawns");
+      configOverrides.maxBudgetUsd = parsed.value ?? undefined;
+    } else if (flag === "--max-spawns") {
+      const parsed = parseClearablePositiveInt(
+        readInlineOrNext(),
+        "--max-spawns",
+      );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
-      configOverrides.maxTotalSpawns = parsed.value;
+      configOverrides.maxTotalSpawns = parsed.value ?? undefined;
+    } else if (flag === "--subagent-timeout") {
+      const parsed = parseClearablePositiveInt(
+        readInlineOrNext(),
+        "--subagent-timeout",
+        MAX_SUBAGENT_TIMEOUT_MS,
+      );
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.subagentTimeoutMs = parsed.value ?? undefined;
     } else if (tok === "--no-verifier") {
       configOverrides.requireFreshVerifier = false;
     } else if (sub !== "plan" && tok === "--no-apply") {
@@ -509,6 +607,14 @@ function parsePlanOrRun(
       );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.workerExecutionMode = parsed.value;
+    } else if (Object.hasOwn(TOOL_BUDGET_FLAGS, flag)) {
+      const res = applyToolBudgetFlag(
+        configOverrides,
+        TOOL_BUDGET_FLAGS[flag],
+        flag,
+        readInlineOrNext(),
+      );
+      if (!res.ok) return { kind: "error", message: res.error };
     } else if (Object.hasOwn(ROLE_MODEL_FLAGS, flag)) {
       const res = applyRoleModelFlag(
         configOverrides,
@@ -974,20 +1080,22 @@ export function parseTroopCommand(args: string): TroopCommand {
     }
 
     case "resume": {
-      let maxBudgetUsd: number | undefined;
-      let maxTotalSpawns: number | undefined;
+      let maxBudgetUsd: number | null | undefined;
+      let maxTotalSpawns: number | null | undefined;
       let worktreeSetupCommand: string | undefined;
       for (let i = 0; i < restDetailed.length; i++) {
         const { value: tok } = restDetailed[i];
         const { flag, inlineValue } = splitFlagEquals(tok);
         if (flag === "--max-budget") {
-          const raw = inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
-          const parsed = parsePositiveNumber(raw, "--max-budget");
+          const raw =
+            inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
+          const parsed = parseClearablePositiveNumber(raw, "--max-budget");
           if (!parsed.ok) return { kind: "error", message: parsed.error };
           maxBudgetUsd = parsed.value;
         } else if (flag === "--max-spawns") {
-          const raw = inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
-          const parsed = parsePositiveInt(raw, "--max-spawns");
+          const raw =
+            inlineValue !== undefined ? inlineValue : restDetailed[++i]?.value;
+          const parsed = parseClearablePositiveInt(raw, "--max-spawns");
           if (!parsed.ok) return { kind: "error", message: parsed.error };
           maxTotalSpawns = parsed.value;
         } else if (flag === "--worktree-setup") {

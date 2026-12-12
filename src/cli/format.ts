@@ -1,3 +1,4 @@
+import { formatToolBudget } from "../config.ts";
 import type {
   ActiveWorkerActivity,
   ApplyAmendmentResult,
@@ -9,6 +10,7 @@ import type {
   SwarmRun,
   TaskInspection,
   TaskNode,
+  ToolBudget,
   TroopEvent,
 } from "../types.ts";
 import {
@@ -186,9 +188,9 @@ export function formatPauseReasonMessage(
       return `paused (contract_amendment) — ${blockerLabel}; run /troop amend, then /troop resume`;
     }
     case "budget_exceeded":
-      return "paused (budget_exceeded) — run /troop resume --max-budget <usd>";
+      return "paused (budget_exceeded) — run /troop resume --max-budget <usd|none>";
     case "spawn_ceiling":
-      return "paused (spawn_ceiling) — run /troop resume --max-spawns <n>";
+      return "paused (spawn_ceiling) — run /troop resume --max-spawns <n|none>";
     case "final_verify_failed":
       return "paused (final_verify_failed) — run /troop diagnose or /troop add-task, then /troop resume";
     case "verifier_escalation":
@@ -249,10 +251,10 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
         hints.push("/troop amend", "/troop amend --manual", "/troop resume");
         break;
       case "budget_exceeded":
-        hints.push("/troop resume --max-budget <usd>");
+        hints.push("/troop resume --max-budget <usd|none>");
         break;
       case "spawn_ceiling":
-        hints.push("/troop resume --max-spawns <n>");
+        hints.push("/troop resume --max-spawns <n|none>");
         break;
       case "final_verify_failed":
       case "verifier_escalation":
@@ -316,7 +318,7 @@ export function formatStatusReport(
     `Goal: ${run.goal}`,
     `Status: ${statusLabel} | Contract: v${run.contractVersion} | Policy: ${run.config.proposalPolicy} | Workers: ${run.config.workerExecutionMode}`,
     `Integration: ${run.integrationBranch} @ ${shortSha(run.expectedIntegrationSha)} (base ${shortSha(run.baseCommit)})`,
-    `Budget: ${formatBudgetCost(run.budget)}${run.config.maxBudgetUsd ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Tokens: ${run.budget.inputTokens} in / ${run.budget.outputTokens} out | Spawns: ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
+    `Budget: ${formatBudgetCost(run.budget)}${run.config.maxBudgetUsd !== undefined ? ` / ${formatUsd(run.config.maxBudgetUsd)}` : ""} | Tokens: ${run.budget.inputTokens} in / ${run.budget.outputTokens} out | Spawns: ${run.budget.spawnsUsed}${run.config.maxTotalSpawns !== undefined ? `/${run.config.maxTotalSpawns}` : ""}`,
     `Activity: ${activityParts.join(", ")}`,
   ];
 
@@ -462,7 +464,7 @@ export function formatWidgetLines(
 
   const budgetParts: string[] = [
     `budget: ${formatBudgetCost(run.budget)}`,
-    `spawns ${run.budget.spawnsUsed}/${run.config.maxTotalSpawns}`,
+    `spawns ${run.budget.spawnsUsed}${run.config.maxTotalSpawns !== undefined ? `/${run.config.maxTotalSpawns}` : ""}`,
     `bb ${blackboardCount}`,
   ];
   if (pendingProposals > 0) {
@@ -865,6 +867,15 @@ function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string 
   }
   if (key === "maxBudgetUsd") {
     return typeof value === "number" ? formatUsd(value) : "(unlimited)";
+  }
+  if (key === "maxTotalSpawns" || key === "subagentTimeoutMs") {
+    return typeof value === "number" ? String(value) : "(unlimited)";
+  }
+  if (key === "scoutToolBudget" || key === "verifierToolBudget") {
+    if (value && typeof value === "object" && "hard" in value) {
+      return formatToolBudget(value as ToolBudget);
+    }
+    return "(unlimited)";
   }
   if (key === "worktreeSetupCommand") {
     return typeof value === "string" && value.length > 0 ? value : "(none)";

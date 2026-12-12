@@ -1,3 +1,4 @@
+import { MAX_SUBAGENT_TIMEOUT_MS } from "../config.ts";
 import type {
   RunnerEvent,
   RunnerStatusSnapshot,
@@ -32,19 +33,33 @@ export function isValidTimeoutMs(value: number | undefined): value is number {
     value !== undefined &&
     Number.isInteger(value) &&
     value >= 1 &&
-    value <= 2_147_483_647
+    value <= MAX_SUBAGENT_TIMEOUT_MS
   );
+}
+
+export function resolveEffectiveSubagentTimeoutMs(
+  reqTimeoutMs?: number,
+  defaultTimeoutMs?: number,
+): number {
+  if (isValidTimeoutMs(reqTimeoutMs)) {
+    return reqTimeoutMs;
+  }
+  if (isValidTimeoutMs(defaultTimeoutMs)) {
+    return defaultTimeoutMs;
+  }
+  return MAX_SUBAGENT_TIMEOUT_MS;
 }
 
 export function normalizeToolBudget(
   toolBudget: NonNullable<SpawnRequest["toolBudget"]>,
   minHard: 0 | 1,
 ): { hard: number; soft?: number; block?: string[] | "*" } {
-  const hard = Math.max(minHard, Math.floor(toolBudget.hard));
+  const rawHard = Number.isFinite(toolBudget.hard) ? toolBudget.hard : minHard;
+  const hard = Math.max(minHard, Math.floor(rawHard));
   const budget: { hard: number; soft?: number; block?: string[] | "*" } = {
     hard,
   };
-  if (toolBudget.soft !== undefined) {
+  if (toolBudget.soft !== undefined && Number.isFinite(toolBudget.soft)) {
     const soft = Math.floor(toolBudget.soft);
     if (soft >= 1 && soft <= hard) {
       budget.soft = soft;
