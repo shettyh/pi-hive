@@ -689,6 +689,9 @@ async function dispatchSingleWorkerLocked(
     label,
     model: roleModel?.model,
     thinking: roleModel?.thinking,
+    ...(run.config.subagentTimeoutMs !== undefined
+      ? { timeoutMs: run.config.subagentTimeoutMs }
+      : {}),
     troopBinding: workerBinding,
     workerExecutionMode: run.config.workerExecutionMode,
   };

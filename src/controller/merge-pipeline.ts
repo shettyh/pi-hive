@@ -856,6 +856,9 @@ async function runFreshVerifierStep(
       label: `troop verify ${task.id} #${attemptNum}${retry > 0 ? ` (retry ${retry})` : ""}`,
       model: roleModel?.model,
       thinking: roleModel?.thinking,
+      ...(preCheck.run!.config.subagentTimeoutMs !== undefined
+        ? { timeoutMs: preCheck.run!.config.subagentTimeoutMs }
+        : {}),
       outputSchema: VERIFIER_VERDICT_JSON_SCHEMA,
       ...(verifierToolBudget !== undefined
         ? { toolBudget: verifierToolBudget }

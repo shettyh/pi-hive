@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { MAX_SUBAGENT_TIMEOUT_MS } from "../config.ts";
 import {
   TROOP_SCOUT_SYSTEM_PROMPT,
   TROOP_VERIFIER_SYSTEM_PROMPT,
@@ -19,6 +20,7 @@ export interface RuntimeAgentDefinition {
   acceptanceRole: "read-only" | "writer";
   defaultContext: "fresh" | "fork";
   defaultAcceptance: false;
+  defaultTimeoutMs: number;
   systemPromptMode: "replace" | "append";
   inheritProjectContext: boolean;
   inheritGlobalContext: boolean;
@@ -54,6 +56,7 @@ const BASE_ROLE_DEFAULTS = {
   allowNestedSubagents: false,
   defaultContext: "fresh" as const,
   defaultAcceptance: false as const,
+  defaultTimeoutMs: MAX_SUBAGENT_TIMEOUT_MS,
   systemPromptMode: "replace" as const,
   inheritProjectContext: false,
   inheritGlobalContext: false,

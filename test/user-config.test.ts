@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DEFAULT_PROTECTED_PATHS, DEFAULT_RUN_CONFIG } from "../src/config.ts";
+import {
+  DEFAULT_PROTECTED_PATHS,
+  DEFAULT_RUN_CONFIG,
+  MAX_SUBAGENT_TIMEOUT_MS,
+} from "../src/config.ts";
 import {
   CONFIGURABLE_KEYS,
   computeProjectCommandsFingerprint,
@@ -434,7 +438,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
   });
 
   it("sets and unsets all supported CONFIGURABLE_KEYS with validation", () => {
-    assert.equal(CONFIGURABLE_KEYS.length, 24);
+    assert.equal(CONFIGURABLE_KEYS.length, 25);
 
     let cfg: PersistedTroopConfig = {};
     cfg = setPersistedConfigKey(cfg, "scout.model", "anthropic/claude-opus-4:high");
@@ -451,6 +455,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "40");
     cfg = setPersistedConfigKey(cfg, "requireFreshVerifier", "false");
     cfg = setPersistedConfigKey(cfg, "autoApply", "false");
+    cfg = setPersistedConfigKey(cfg, "subagentTimeoutMs", "900000");
     cfg = setPersistedConfigKey(cfg, "stallTimeoutMs", "120000");
     cfg = setPersistedConfigKey(cfg, "maxProposedTasksPerRun", "10");
     cfg = setPersistedConfigKey(cfg, "maxProposalDepth", "3");
@@ -488,6 +493,7 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
       maxTotalSpawns: 40,
       requireFreshVerifier: false,
       autoApply: false,
+      subagentTimeoutMs: 900_000,
       stallTimeoutMs: 120_000,
       maxProposedTasksPerRun: 10,
       maxProposalDepth: 3,
@@ -514,12 +520,26 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.equal(cfg.maxTotalSpawns, null);
     cfg = setPersistedConfigKey(cfg, "maxTotalSpawns", "UNLIMITED");
     assert.equal(cfg.maxTotalSpawns, null);
+    cfg = setPersistedConfigKey(cfg, "subagentTimeoutMs", "1");
+    assert.equal(cfg.subagentTimeoutMs, 1);
+    cfg = setPersistedConfigKey(
+      cfg,
+      "subagentTimeoutMs",
+      String(MAX_SUBAGENT_TIMEOUT_MS),
+    );
+    assert.equal(cfg.subagentTimeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+    cfg = setPersistedConfigKey(cfg, "subagentTimeoutMs", "none");
+    assert.equal(cfg.subagentTimeoutMs, null);
+    cfg = setPersistedConfigKey(cfg, "subagentTimeoutMs", "UNLIMITED");
+    assert.equal(cfg.subagentTimeoutMs, null);
     assert.deepEqual(validatePersistedConfig(cfg, { scope: "global" }), cfg);
 
     cfg = unsetPersistedConfigKey(cfg, "maxBudgetUsd");
     cfg = unsetPersistedConfigKey(cfg, "maxTotalSpawns");
+    cfg = unsetPersistedConfigKey(cfg, "subagentTimeoutMs");
     assert.equal("maxBudgetUsd" in cfg, false);
     assert.equal("maxTotalSpawns" in cfg, false);
+    assert.equal("subagentTimeoutMs" in cfg, false);
 
     // Tool budgets: JSON syntax, explicit unlimited ("none"/"unlimited"), and unset
     cfg = setPersistedConfigKey(cfg, "scoutToolBudget", '{"soft": 10, "hard": 30}');
@@ -546,6 +566,25 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "0"), /integer/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "-2"), /integer/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxTotalSpawns", "3.5"), /integer/);
+    assert.throws(() => setPersistedConfigKey(cfg, "subagentTimeoutMs", "0"), /between 1 and 2147483647/);
+    assert.throws(() => setPersistedConfigKey(cfg, "subagentTimeoutMs", "-1"), /between 1 and 2147483647/);
+    assert.throws(() => setPersistedConfigKey(cfg, "subagentTimeoutMs", "1.5"), /between 1 and 2147483647/);
+    assert.throws(
+      () => setPersistedConfigKey(cfg, "subagentTimeoutMs", String(MAX_SUBAGENT_TIMEOUT_MS + 1)),
+      /between 1 and 2147483647/,
+    );
+    assert.throws(
+      () => validatePersistedConfig({ subagentTimeoutMs: 0 }, { scope: "global" }),
+      /subagentTimeoutMs.*1 and 2147483647/,
+    );
+    assert.throws(
+      () =>
+        validatePersistedConfig(
+          { subagentTimeoutMs: MAX_SUBAGENT_TIMEOUT_MS + 1 },
+          { scope: "global" },
+        ),
+      /subagentTimeoutMs.*1 and 2147483647/,
+    );
     assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "0"), /positive number/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "-5"), /positive number/);
     assert.throws(() => setPersistedConfigKey(cfg, "maxBudgetUsd", "Infinity"), /positive number/);
@@ -646,71 +685,90 @@ describe("mergeConfigOverrides, parseModelThinkingSpec & key helpers", () => {
     fs.mkdirSync(repoRoot, { recursive: true });
     const opts = { homeDir, env: {} };
 
-    // 1. Default: both unlimited (undefined, omitted)
+    // 1. Default: all three unlimited (undefined, omitted)
     const defEff = loadEffectiveConfig(repoRoot, opts);
     assert.equal(defEff.config.maxTotalSpawns, undefined);
     assert.equal(defEff.config.maxBudgetUsd, undefined);
+    assert.equal(defEff.config.subagentTimeoutMs, undefined);
     assert.equal("maxTotalSpawns" in defEff.config, false);
     assert.equal("maxBudgetUsd" in defEff.config, false);
+    assert.equal("subagentTimeoutMs" in defEff.config, false);
     assert.equal(defEff.sources.maxTotalSpawns, "default");
     assert.equal(defEff.sources.maxBudgetUsd, "default");
+    assert.equal(defEff.sources.subagentTimeoutMs, "default");
 
     // 2. Global configured caps apply cleanly
     saveGlobalConfig(
       {
         maxTotalSpawns: 32,
         maxBudgetUsd: 10,
+        subagentTimeoutMs: 600_000,
       },
       opts,
     );
     const globEff = loadEffectiveConfig(repoRoot, opts);
     assert.equal(globEff.config.maxTotalSpawns, 32);
     assert.equal(globEff.config.maxBudgetUsd, 10);
+    assert.equal(globEff.config.subagentTimeoutMs, 600_000);
     assert.equal(globEff.sources.maxTotalSpawns, "global");
     assert.equal(globEff.sources.maxBudgetUsd, "global");
+    assert.equal(globEff.sources.subagentTimeoutMs, "global");
 
     // 3. Project can override global caps back to unlimited (persisted as null via "none"/"unlimited")
     let projCfg: PersistedTroopConfig = {};
     projCfg = setPersistedConfigKey(projCfg, "maxTotalSpawns", "none");
     projCfg = setPersistedConfigKey(projCfg, "maxBudgetUsd", "unlimited");
+    projCfg = setPersistedConfigKey(projCfg, "subagentTimeoutMs", "none");
     assert.equal(projCfg.maxTotalSpawns, null);
     assert.equal(projCfg.maxBudgetUsd, null);
+    assert.equal(projCfg.subagentTimeoutMs, null);
     saveProjectConfig(repoRoot, projCfg);
 
     const projEff = loadEffectiveConfig(repoRoot, opts);
     assert.equal(projEff.config.maxTotalSpawns, undefined);
     assert.equal(projEff.config.maxBudgetUsd, undefined);
+    assert.equal(projEff.config.subagentTimeoutMs, undefined);
     assert.equal("maxTotalSpawns" in projEff.config, false);
     assert.equal("maxBudgetUsd" in projEff.config, false);
+    assert.equal("subagentTimeoutMs" in projEff.config, false);
     assert.equal("maxTotalSpawns" in projEff.overrides, false);
     assert.equal("maxBudgetUsd" in projEff.overrides, false);
+    assert.equal("subagentTimeoutMs" in projEff.overrides, false);
     assert.equal(projEff.sources.maxTotalSpawns, "project");
     assert.equal(projEff.sources.maxBudgetUsd, "project");
+    assert.equal(projEff.sources.subagentTimeoutMs, "project");
 
     // 4. Unsetting project keys restores global inheritance
     projCfg = unsetPersistedConfigKey(projCfg, "maxTotalSpawns");
     projCfg = unsetPersistedConfigKey(projCfg, "maxBudgetUsd");
+    projCfg = unsetPersistedConfigKey(projCfg, "subagentTimeoutMs");
     saveProjectConfig(repoRoot, projCfg);
     const inheritedEff = loadEffectiveConfig(repoRoot, opts);
     assert.equal(inheritedEff.config.maxTotalSpawns, 32);
     assert.equal(inheritedEff.config.maxBudgetUsd, 10);
+    assert.equal(inheritedEff.config.subagentTimeoutMs, 600_000);
     assert.equal(inheritedEff.sources.maxTotalSpawns, "global");
     assert.equal(inheritedEff.sources.maxBudgetUsd, "global");
+    assert.equal(inheritedEff.sources.subagentTimeoutMs, "global");
 
     // 5. CLI override can clear configured caps back to unlimited via explicit undefined or null
     const cliCleared = mergeConfigOverrides(inheritedEff.overrides, {
       maxTotalSpawns: undefined,
       maxBudgetUsd: undefined,
+      subagentTimeoutMs: undefined,
     });
     assert.equal("maxTotalSpawns" in cliCleared, false);
     assert.equal("maxBudgetUsd" in cliCleared, false);
+    assert.equal("subagentTimeoutMs" in cliCleared, false);
 
     const cliClearedNull = mergeConfigOverrides(inheritedEff.overrides, {
       maxTotalSpawns: null as unknown as undefined,
       maxBudgetUsd: null as unknown as undefined,
+      subagentTimeoutMs: null as unknown as undefined,
     });
     assert.equal("maxTotalSpawns" in cliClearedNull, false);
     assert.equal("maxBudgetUsd" in cliClearedNull, false);
+    assert.equal("subagentTimeoutMs" in cliClearedNull, false);
   });
 
   it("deep-clones plain-object base fields in mergeConfigOverrides and parses shell/glob lists starting with '['", () => {

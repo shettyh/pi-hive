@@ -100,6 +100,9 @@ async function runScoutDelegation(
       label: args.label,
       model: roleModel?.model,
       thinking: roleModel?.thinking,
+      ...(run.config.subagentTimeoutMs !== undefined
+        ? { timeoutMs: run.config.subagentTimeoutMs }
+        : {}),
       outputSchema: args.outputSchema,
       ...(scoutToolBudget !== undefined ? { toolBudget: scoutToolBudget } : {}),
     });

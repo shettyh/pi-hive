@@ -868,7 +868,7 @@ function formatConfigDisplayValue(key: ConfigurableKey, value: unknown): string 
   if (key === "maxBudgetUsd") {
     return typeof value === "number" ? formatUsd(value) : "(unlimited)";
   }
-  if (key === "maxTotalSpawns") {
+  if (key === "maxTotalSpawns" || key === "subagentTimeoutMs") {
     return typeof value === "number" ? String(value) : "(unlimited)";
   }
   if (key === "scoutToolBudget" || key === "verifierToolBudget") {

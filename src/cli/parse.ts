@@ -1,4 +1,8 @@
-import { VALID_PROPOSAL_POLICIES, VALID_WORKER_MODES } from "../config.ts";
+import {
+  MAX_SUBAGENT_TIMEOUT_MS,
+  VALID_PROPOSAL_POLICIES,
+  VALID_WORKER_MODES,
+} from "../config.ts";
 import type {
   ProposalPolicy,
   RoleModelOverride,
@@ -21,7 +25,7 @@ export interface SubcommandSpec {
 }
 
 const PLAN_RUN_COMMON_FLAGS =
-  "[--concurrency <n>] [--max-budget <usd|none>] [--max-spawns <n|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
+  "[--concurrency <n>] [--max-budget <usd|none>] [--max-spawns <n|none>] [--subagent-timeout <ms|none>] [--scout-tool-budget <soft/hard|hard|none>] [--verifier-tool-budget <soft/hard|hard|none>] [--no-verifier] [--proposal-policy <human_gate|auto_admit>] [--worker-mode <delegation|rpc_detached>] [--scout-model <m[:t]>] [--worker-model <m[:t]>] [--verifier-model <m[:t]>] [--scout-thinking <lvl>] [--worker-thinking <lvl>] [--verifier-thinking <lvl>]";
 
 export const TROOP_SUBCOMMAND_SPECS: readonly SubcommandSpec[] = Object.freeze([
   {
@@ -326,11 +330,16 @@ function parsePositiveInt(
 function parseClearablePositiveInt(
   raw: string | undefined,
   flag: string,
+  max?: number,
 ): ParseResult<number | null> {
+  const errMsg =
+    max !== undefined
+      ? `${flag} requires an integer between 1 and ${max} or none/unlimited`
+      : `${flag} requires a positive integer or none/unlimited`;
   if (raw === undefined || raw.trim().length === 0) {
     return {
       ok: false,
-      error: `${flag} requires a positive integer or none/unlimited`,
+      error: errMsg,
     };
   }
   const trimmed = raw.trim();
@@ -341,14 +350,14 @@ function parseClearablePositiveInt(
   if (!/^\d+$/.test(trimmed)) {
     return {
       ok: false,
-      error: `${flag} requires a positive integer or none/unlimited`,
+      error: errMsg,
     };
   }
   const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n < 1) {
+  if (!Number.isSafeInteger(n) || n < 1 || (max !== undefined && n > max)) {
     return {
       ok: false,
-      error: `${flag} requires a positive integer or none/unlimited`,
+      error: errMsg,
     };
   }
   return { ok: true, value: n };
@@ -566,6 +575,14 @@ function parsePlanOrRun(
       );
       if (!parsed.ok) return { kind: "error", message: parsed.error };
       configOverrides.maxTotalSpawns = parsed.value ?? undefined;
+    } else if (flag === "--subagent-timeout") {
+      const parsed = parseClearablePositiveInt(
+        readInlineOrNext(),
+        "--subagent-timeout",
+        MAX_SUBAGENT_TIMEOUT_MS,
+      );
+      if (!parsed.ok) return { kind: "error", message: parsed.error };
+      configOverrides.subagentTimeoutMs = parsed.value ?? undefined;
     } else if (tok === "--no-verifier") {
       configOverrides.requireFreshVerifier = false;
     } else if (sub !== "plan" && tok === "--no-apply") {

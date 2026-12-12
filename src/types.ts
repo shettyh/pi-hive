@@ -65,6 +65,7 @@ export interface RunConfig {
   scoutToolBudget?: ToolBudget;
   verifierToolBudget?: ToolBudget;
   maxTotalSpawns?: number;
+  subagentTimeoutMs?: number;
   stallTimeoutMs: number;
   maxBudgetUsd?: number;
   perMergeVerifyCommands: string[];
@@ -361,6 +362,7 @@ export interface SpawnRequest {
   label?: string;
   model?: string;
   thinking?: string;
+  timeoutMs?: number;
   outputSchema?: Record<string, unknown>;
   toolBudget?: { soft?: number; hard: number; block?: string[] | "*" };
   troopBinding?: TroopExtensionBinding;

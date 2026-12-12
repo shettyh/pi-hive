@@ -200,11 +200,13 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.equal("verifierToolBudget" in parsed, false);
       assert.equal("maxTotalSpawns" in parsed, false);
       assert.equal("maxBudgetUsd" in parsed, false);
+      assert.equal("subagentTimeoutMs" in parsed, false);
 
       parsed.scoutToolBudget = { soft: 25, hard: 40 };
       parsed.verifierToolBudget = { soft: 12, hard: 20 };
       parsed.maxTotalSpawns = 32;
       parsed.maxBudgetUsd = 5.5;
+      parsed.subagentTimeoutMs = 900_000;
       rawDb
         .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
         .run(JSON.stringify(parsed), "legacy-budgets");
@@ -219,6 +221,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.deepEqual(run.config.verifierToolBudget, { soft: 12, hard: 20 });
       assert.equal(run.config.maxTotalSpawns, 32);
       assert.equal(run.config.maxBudgetUsd, 5.5);
+      assert.equal(run.config.subagentTimeoutMs, 900_000);
     } finally {
       reopened.close();
     }
@@ -234,6 +237,7 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       delete parsed.verifierToolBudget;
       parsed.maxTotalSpawns = null;
       parsed.maxBudgetUsd = null;
+      parsed.subagentTimeoutMs = null;
       rawDb2
         .prepare("UPDATE runs SET config_json = ? WHERE id = ?")
         .run(JSON.stringify(parsed), "legacy-budgets");
@@ -248,10 +252,12 @@ describe("TroopStore SQLite WAL persistence & transactions", () => {
       assert.equal(run.config.verifierToolBudget, undefined);
       assert.equal(run.config.maxTotalSpawns, undefined);
       assert.equal(run.config.maxBudgetUsd, undefined);
+      assert.equal(run.config.subagentTimeoutMs, undefined);
       assert.equal("scoutToolBudget" in run.config, false);
       assert.equal("verifierToolBudget" in run.config, false);
       assert.equal("maxTotalSpawns" in run.config, false);
       assert.equal("maxBudgetUsd" in run.config, false);
+      assert.equal("subagentTimeoutMs" in run.config, false);
     } finally {
       reopened2.close();
     }

@@ -33,6 +33,9 @@ export const VALID_NODE_MODULES_MODES = Object.freeze([
   "symlink",
 ] as const satisfies readonly WorktreeNodeModulesMode[]);
 
+/** Maximum timeoutMs accepted by both pi-subagents delegation and RPC spawn paths (INT32_MAX, ~24.85 days). */
+export const MAX_SUBAGENT_TIMEOUT_MS = 2_147_483_647;
+
 export const DEFAULT_PROTECTED_PATHS: readonly string[] = Object.freeze([
   ".pi/**",
   ".git/**",
@@ -273,6 +276,22 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
       );
     }
     config.maxTotalSpawns = partial.maxTotalSpawns;
+  }
+  if (
+    partial?.subagentTimeoutMs !== undefined &&
+    partial.subagentTimeoutMs !== null
+  ) {
+    if (
+      typeof partial.subagentTimeoutMs !== "number" ||
+      !Number.isSafeInteger(partial.subagentTimeoutMs) ||
+      partial.subagentTimeoutMs < 1 ||
+      partial.subagentTimeoutMs > MAX_SUBAGENT_TIMEOUT_MS
+    ) {
+      throw new Error(
+        `Invalid subagentTimeoutMs "${String(partial.subagentTimeoutMs)}": expected an integer between 1 and ${MAX_SUBAGENT_TIMEOUT_MS}`,
+      );
+    }
+    config.subagentTimeoutMs = partial.subagentTimeoutMs;
   }
   if (
     partial?.maxBudgetUsd !== undefined &&

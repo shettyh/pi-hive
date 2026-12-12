@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
+  MAX_SUBAGENT_TIMEOUT_MS,
   VALID_NODE_MODULES_MODES,
   VALID_PROPOSAL_POLICIES,
   VALID_ROLES,
@@ -57,6 +58,7 @@ export type ConfigFieldSpec =
       kind: "int";
       section: ConfigSection;
       min: 0 | 1;
+      max?: number;
       clearableWithNone?: boolean;
       shellCommand?: false;
     }
@@ -134,6 +136,14 @@ export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = Object.freeze([
   },
   { key: "requireFreshVerifier", kind: "boolean", section: "execution" },
   { key: "autoApply", kind: "boolean", section: "execution" },
+  {
+    key: "subagentTimeoutMs",
+    kind: "int",
+    section: "execution",
+    min: 1,
+    max: MAX_SUBAGENT_TIMEOUT_MS,
+    clearableWithNone: true,
+  },
   { key: "stallTimeoutMs", kind: "int", section: "execution", min: 1 },
   { key: "maxProposedTasksPerRun", kind: "int", section: "execution", min: 0 },
   { key: "maxProposalDepth", kind: "int", section: "execution", min: 0 },
@@ -208,6 +218,7 @@ export const CONFIGURABLE_KEYS = Object.freeze([
   "maxTotalSpawns",
   "requireFreshVerifier",
   "autoApply",
+  "subagentTimeoutMs",
   "stallTimeoutMs",
   "maxProposedTasksPerRun",
   "maxProposalDepth",
@@ -241,6 +252,7 @@ export interface PersistedTroopConfig {
   maxTotalSpawns?: number | null;
   requireFreshVerifier?: boolean;
   autoApply?: boolean;
+  subagentTimeoutMs?: number | null;
   stallTimeoutMs?: number;
   maxProposedTasksPerRun?: number;
   maxProposalDepth?: number;
@@ -429,8 +441,14 @@ function validateFieldValue(
       if (
         typeof value !== "number" ||
         !Number.isSafeInteger(value) ||
-        value < spec.min
+        value < spec.min ||
+        (spec.max !== undefined && value > spec.max)
       ) {
+        if (spec.max !== undefined) {
+          throw new Error(
+            `${prefix}Invalid "${spec.key}": expected an integer between ${spec.min} and ${spec.max}`,
+          );
+        }
         const label = spec.min === 1 ? "positive integer" : "non-negative integer";
         throw new Error(`${prefix}Invalid "${spec.key}": expected a ${label}`);
       }
@@ -769,6 +787,7 @@ const CLEARABLE_CAP_KEYS = new Set<keyof RunConfig>([
   "verifierToolBudget",
   "maxTotalSpawns",
   "maxBudgetUsd",
+  "subagentTimeoutMs",
 ]);
 
 export function mergeConfigOverrides(
@@ -1054,17 +1073,26 @@ function parseBooleanValue(raw: string, key: string): boolean {
   );
 }
 
-function parseIntValue(raw: string, key: string, min: number): number {
+function parseIntValue(
+  raw: string,
+  key: string,
+  min: number,
+  max?: number,
+): number {
   const trimmed = raw.trim();
+  const rangeMsg =
+    max !== undefined
+      ? `an integer between ${min} and ${max}`
+      : `an integer >= ${min}`;
   if (!/^\d+$/.test(trimmed)) {
     throw new Error(
-      `Invalid integer value "${raw}" for "${key}". Expected an integer >= ${min}`,
+      `Invalid integer value "${raw}" for "${key}". Expected ${rangeMsg}`,
     );
   }
   const n = Number(trimmed);
-  if (!Number.isSafeInteger(n) || n < min) {
+  if (!Number.isSafeInteger(n) || n < min || (max !== undefined && n > max)) {
     throw new Error(
-      `Invalid integer value "${raw}" for "${key}". Expected an integer >= ${min}`,
+      `Invalid integer value "${raw}" for "${key}". Expected ${rangeMsg}`,
     );
   }
   return n;
@@ -1253,7 +1281,7 @@ export function setPersistedConfigKey(
       ) {
         target[spec.key] = null;
       } else {
-        target[spec.key] = parseIntValue(rawValue, validKey, spec.min);
+        target[spec.key] = parseIntValue(rawValue, validKey, spec.min, spec.max);
       }
       break;
     }

@@ -132,7 +132,10 @@ const FIELD_HINTS: Record<PersistedFieldKey, string> = {
   maxTotalSpawns: "positive integer max total spawns per run, or none/unlimited",
   requireFreshVerifier: "require fresh-context verifier before merge",
   autoApply: "auto-apply completed swarm changes to current branch",
-  stallTimeoutMs: "positive integer milliseconds before stall detection",
+  subagentTimeoutMs:
+    "hard per-subagent timeout in ms (1..2147483647), or none/unlimited",
+  stallTimeoutMs:
+    "positive integer milliseconds before advisory stall alert (never kills)",
   maxProposedTasksPerRun: "non-negative integer max worker proposals per run",
   maxProposalDepth: "non-negative integer max proposal nesting depth",
   worktreeNodeModulesMode: "how worktrees provision node_modules",

@@ -25,6 +25,7 @@ This document covers all `/troop` subcommands, CLI flags, configuration options,
 | `--concurrency <n>` | all | Maximum parallel workers |
 | `--max-budget <usd\|none>` | all | Optional maximum estimated spend in USD before pausing (default: unlimited) |
 | `--max-spawns <n\|none>` | all | Optional maximum total subagent spawns per run (default: unlimited) |
+| `--subagent-timeout <ms\|none>` | all | Optional hard per-subagent timeout in ms (`1..2147483647`; default: unlimited) |
 | `--scout-tool-budget <soft/hard\|hard\|none>` | all | Optional read/search tool-call cap for `troop-scout` (default: unlimited) |
 | `--verifier-tool-budget <soft/hard\|hard\|none>` | all | Optional read/search tool-call cap for `troop-verifier` (default: unlimited) |
 | `--no-verifier` | all | Skip fresh-context verifier review before merging |
@@ -111,10 +112,12 @@ Manage settings with `/troop configure`:
 ### Configurable Keys
 
 - **Models & Thinking:** `scout.model`, `scout.thinking`, `worker.model`, `worker.thinking`, `verifier.model`, `verifier.thinking`
-- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `scoutToolBudget`, `verifierToolBudget`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
+- **Execution & Guardrails:** `workerExecutionMode`, `proposalPolicy`, `maxConcurrency`, `maxBudgetUsd`, `scoutToolBudget`, `verifierToolBudget`, `maxTotalSpawns`, `requireFreshVerifier`, `autoApply`, `subagentTimeoutMs`, `stallTimeoutMs`, `maxProposedTasksPerRun`, `maxProposalDepth`
 - **Worktree & Verification:** `worktreeNodeModulesMode`, `worktreeSetupCommand`, `perMergeVerifyCommands`, `finalVerifyCommands`, `protectedPaths`, `preserveVerifyCachePaths`
 
-`maxBudgetUsd`, `maxTotalSpawns`, `scoutToolBudget`, and `verifierToolBudget` all default to **unlimited** (no cap enforced unless configured). Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `maxTotalSpawns` with a positive integer (e.g. `32`), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). All four caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
+`maxBudgetUsd`, `maxTotalSpawns`, `subagentTimeoutMs`, `scoutToolBudget`, and `verifierToolBudget` all default to **unlimited** (no cap enforced unless configured). Configure `maxBudgetUsd` with a positive USD amount (e.g. `15.5`), `maxTotalSpawns` with a positive integer (e.g. `32`), `subagentTimeoutMs` with a hard per-subagent timeout in milliseconds (`1..2147483647`; when unlimited, `pi-troop` explicitly sends `2147483647` ms so `pi-subagents` never applies its 30-minute default timeout), and `scoutToolBudget`/`verifierToolBudget` with `<soft>/<hard>` (e.g. `25/40`), `<hard>` (e.g. `40`), or a JSON object (`{"soft":25,"hard":40}` or `{"hard":40}`). All five caps accept `none`/`unlimited` (saved as `null`, allowing project config or CLI flags to override a global cap back to unlimited while `unset` inherits).
+
+`stallTimeoutMs` (default `300000` ms) is strictly an **advisory inactivity alert** (notification + audit log) and never kills, stops, or fails a subagent.
 
 ### Project Command Trust
 

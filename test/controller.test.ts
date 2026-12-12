@@ -2925,4 +2925,104 @@ describe("TroopController end-to-end & fault-injection suite", () => {
       "budget_exceeded",
     );
   });
+
+  it("omits timeoutMs on scout/worker/verifier SpawnRequests by default and forwards subagentTimeoutMs in both delegation and rpc_detached modes", async () => {
+    const makeSimpleDraft = (): ScoutDraft => ({
+      swarmRecommendation: { recommended: true, rationale: "timeout forwarding test" },
+      contractsMarkdown: "# Contracts\n- Create src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Create a.ts",
+          description: "Write src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    });
+
+    const runScenario = async (opts: {
+      workerExecutionMode: "delegation" | "rpc_detached";
+      subagentTimeoutMs?: number;
+    }): Promise<SpawnRequest[]> => {
+      const { repoRoot, cacheRoot } = initTempGitRepo();
+      const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+      const captured: SpawnRequest[] = [];
+      const runner = new FakeRunnerAdapter({
+        onSpawn: (req, handle) => {
+          captured.push(req);
+          if (req.agent === "troop-scout") {
+            handle.complete({ structuredOutput: makeSimpleDraft() });
+            return;
+          }
+          if (req.agent === "troop-verifier") {
+            handle.complete({
+              structuredOutput: { pass: true, blockers: [], nonBlockingNotes: [] },
+            });
+            return;
+          }
+          writeRelFile(req.cwd, "src/a.ts", "export const a = 1;\n");
+          handle.complete({});
+        },
+      });
+
+      const { controller, draft } = await TroopController.startScout(
+        `Timeout forwarding (${opts.workerExecutionMode})`,
+        {
+          repoRoot,
+          runner,
+          worktreeManager: wm,
+          config: {
+            workerExecutionMode: opts.workerExecutionMode,
+            ...(opts.subagentTimeoutMs !== undefined
+              ? { subagentTimeoutMs: opts.subagentTimeoutMs }
+              : {}),
+          },
+        },
+      );
+      controllersToClose.push(controller);
+      await controller.approveAndFreeze(draft);
+      const settled = await controller.waitUntilSettled();
+      assert.equal(settled.status, "completed");
+      return captured;
+    };
+
+    // 1. Default (unlimited) in delegation mode: timeoutMs omitted on SpawnRequest (runner applies MAX_SUBAGENT_TIMEOUT_MS)
+    const defaultDeleg = await runScenario({ workerExecutionMode: "delegation" });
+    assert.equal(defaultDeleg.length, 3);
+    for (const req of defaultDeleg) {
+      assert.equal("timeoutMs" in req, false);
+      assert.equal(req.timeoutMs, undefined);
+    }
+
+    // 2. Configured subagentTimeoutMs in delegation mode: forwarded to scout, worker, and verifier
+    const customDeleg = await runScenario({
+      workerExecutionMode: "delegation",
+      subagentTimeoutMs: 600_000,
+    });
+    assert.equal(customDeleg.length, 3);
+    for (const req of customDeleg) {
+      assert.equal(req.timeoutMs, 600_000);
+    }
+
+    // 3. Default (unlimited) and configured subagentTimeoutMs in rpc_detached mode
+    const defaultRpc = await runScenario({ workerExecutionMode: "rpc_detached" });
+    assert.equal(defaultRpc.length, 3);
+    for (const req of defaultRpc) {
+      assert.equal("timeoutMs" in req, false);
+    }
+    const customRpc = await runScenario({
+      workerExecutionMode: "rpc_detached",
+      subagentTimeoutMs: 420_000,
+    });
+    assert.equal(customRpc.length, 3);
+    for (const req of customRpc) {
+      assert.equal(req.timeoutMs, 420_000);
+    }
+  });
 });

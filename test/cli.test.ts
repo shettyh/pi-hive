@@ -494,6 +494,49 @@ describe("tokenizeArgs & parseTroopCommand", () => {
     assert.equal(parseTroopCommand('plan --max-budget=-2 "Bad"').kind, "error");
     assert.equal(parseTroopCommand('plan --max-budget= "Bad"').kind, "error");
 
+    // Per-run --subagent-timeout flag (space, =, boundary values, none/unlimited, validation)
+    assert.deepEqual(
+      parseTroopCommand('plan --subagent-timeout 60000 "Timed run"'),
+      {
+        kind: "plan",
+        goal: "Timed run",
+        configOverrides: { subagentTimeoutMs: 60_000 },
+      },
+    );
+    assert.deepEqual(
+      parseTroopCommand('run --yes --subagent-timeout=2147483647 "Max timed"'),
+      {
+        kind: "run",
+        goal: "Max timed",
+        yes: true,
+        configOverrides: { subagentTimeoutMs: 2_147_483_647 },
+      },
+    );
+    const runTimeoutCleared = parseTroopCommand(
+      'run --yes --subagent-timeout=none "Unlimited timeout"',
+    );
+    assert.equal(runTimeoutCleared.kind, "run");
+    if (runTimeoutCleared.kind === "run") {
+      assert.equal("subagentTimeoutMs" in runTimeoutCleared.configOverrides, true);
+      assert.equal(runTimeoutCleared.configOverrides.subagentTimeoutMs, undefined);
+    }
+    const planTimeoutUnlimited = parseTroopCommand(
+      'plan --subagent-timeout UNLIMITED "Unlimited plan"',
+    );
+    assert.equal(planTimeoutUnlimited.kind, "plan");
+    if (planTimeoutUnlimited.kind === "plan") {
+      assert.equal("subagentTimeoutMs" in planTimeoutUnlimited.configOverrides, true);
+      assert.equal(planTimeoutUnlimited.configOverrides.subagentTimeoutMs, undefined);
+    }
+    assert.equal(parseTroopCommand('plan --subagent-timeout 0 "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --subagent-timeout -5 "Bad"').kind, "error");
+    assert.equal(parseTroopCommand('plan --subagent-timeout=1.5 "Bad"').kind, "error");
+    assert.equal(
+      parseTroopCommand('plan --subagent-timeout 2147483648 "Bad"').kind,
+      "error",
+    );
+    assert.equal(parseTroopCommand('plan --subagent-timeout= "Bad"').kind, "error");
+
     // Resume --max-budget and --max-spawns (= form, none/unlimited -> null, omitted -> absent)
     assert.deepEqual(
       parseTroopCommand("resume --max-budget=15.5 --max-spawns=50"),
@@ -703,6 +746,7 @@ describe("Status, widget, contract review & editor formatters", () => {
           maxConcurrency: 6,
           maxBudgetUsd: 10,
           maxTotalSpawns: 40,
+          subagentTimeoutMs: 900_000,
           scoutToolBudget: { soft: 25, hard: 40 },
           verifierToolBudget: { hard: 20 },
           roleModels: {
@@ -715,6 +759,7 @@ describe("Status, widget, contract review & editor formatters", () => {
         proposalPolicy: "auto_admit",
         maxBudgetUsd: null,
         maxTotalSpawns: null,
+        subagentTimeoutMs: null,
         verifierToolBudget: null,
         worktreeSetupCommand: "npm ci --offline",
         finalVerifyCommands: ["npm test"],
@@ -727,6 +772,7 @@ describe("Status, widget, contract review & editor formatters", () => {
       assert.match(formatted, /maxConcurrency: 6 \[global\]/);
       assert.match(formatted, /maxBudgetUsd: \(unlimited\) \[project\]/);
       assert.match(formatted, /maxTotalSpawns: \(unlimited\) \[project\]/);
+      assert.match(formatted, /subagentTimeoutMs: \(unlimited\) \[project\]/);
       assert.match(formatted, /scoutToolBudget: 25\/40 \[global\]/);
       assert.match(formatted, /verifierToolBudget: \(unlimited\) \[project\]/);
       assert.equal(formatted.includes("[object Object]"), false);
@@ -2818,25 +2864,29 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     await troopCmd.handler("configure set verifierToolBudget 15", cDirect.ctx);
     await troopCmd.handler("configure set maxTotalSpawns 40", cDirect.ctx);
     await troopCmd.handler("configure set maxBudgetUsd 12.5", cDirect.ctx);
+    await troopCmd.handler("configure set subagentTimeoutMs 600000", cDirect.ctx);
     await troopCmd.handler("configure set scoutToolBudget none --project", cDirect.ctx);
     await troopCmd.handler("configure set maxTotalSpawns none --project", cDirect.ctx);
     await troopCmd.handler("configure set maxBudgetUsd unlimited --project", cDirect.ctx);
+    await troopCmd.handler("configure set subagentTimeoutMs none --project", cDirect.ctx);
     await troopCmd.handler("configure show", cDirect.ctx);
     const lastShow = cDirect.notifications[cDirect.notifications.length - 1]!.message;
     assert.match(lastShow, /scoutToolBudget: \(unlimited\) \[project\]/);
     assert.match(lastShow, /verifierToolBudget: 15 \[global\]/);
     assert.match(lastShow, /maxTotalSpawns: \(unlimited\) \[project\]/);
     assert.match(lastShow, /maxBudgetUsd: \(unlimited\) \[project\]/);
+    assert.match(lastShow, /subagentTimeoutMs: \(unlimited\) \[project\]/);
     assert.equal(lastShow.includes("[object Object]"), false);
 
-    // TUI wizard displays "25/40" / "40" / "12.5" / "unlimited" cleanly and prefills round-trippable strings
+    // TUI wizard displays "25/40" / "40" / "600000" / "unlimited" cleanly and prefills round-trippable strings
     const cBudgetWiz = makeFakeCtx({
       hasUI: true,
       selects: [
-        // Global -> Execution & Guardrails -> edit scoutToolBudget (25/40) -> 30/50, maxTotalSpawns (40) -> 60
+        // Global -> Execution & Guardrails -> edit scoutToolBudget (25/40) -> 30/50, maxTotalSpawns (40) -> 60, subagentTimeoutMs (600000) -> 900000
         "Execution & Guardrails",
         "scoutToolBudget (25/40)",
         "maxTotalSpawns (40)",
+        "subagentTimeoutMs (600000)",
         "Back",
         // Switch to project -> Execution & Guardrails -> inspect unlimited overrides -> clear to unset
         "Switch scope -> project (.pi/troop.json)",
@@ -2844,24 +2894,29 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
         "scoutToolBudget (unlimited)",
         "maxTotalSpawns (unlimited)",
         "maxBudgetUsd (unlimited)",
+        "subagentTimeoutMs (unlimited)",
         "Back",
         "Done",
       ],
-      inputs: ["30/50", "60", "", "", "unlimited"],
+      inputs: ["30/50", "60", "900000", "", "", "unlimited", ""],
     });
     await troopCmd.handler("configure", cBudgetWiz.ctx);
     assert.equal(cBudgetWiz.inputCalls[0]?.prefill, "25/40");
     assert.equal(cBudgetWiz.inputCalls[1]?.prefill, "40");
-    assert.equal(cBudgetWiz.inputCalls[2]?.prefill, "unlimited");
+    assert.equal(cBudgetWiz.inputCalls[2]?.prefill, "600000");
     assert.equal(cBudgetWiz.inputCalls[3]?.prefill, "unlimited");
     assert.equal(cBudgetWiz.inputCalls[4]?.prefill, "unlimited");
+    assert.equal(cBudgetWiz.inputCalls[5]?.prefill, "unlimited");
+    assert.equal(cBudgetWiz.inputCalls[6]?.prefill, "unlimited");
     assert.deepEqual(loadGlobalConfig(userConfigOpts).scoutToolBudget, {
       soft: 30,
       hard: 50,
     });
     assert.equal(loadGlobalConfig(userConfigOpts).maxTotalSpawns, 60);
+    assert.equal(loadGlobalConfig(userConfigOpts).subagentTimeoutMs, 900_000);
     assert.equal("scoutToolBudget" in loadProjectConfig(repoRoot), false);
     assert.equal("maxTotalSpawns" in loadProjectConfig(repoRoot), false);
+    assert.equal("subagentTimeoutMs" in loadProjectConfig(repoRoot), false);
     assert.equal(loadProjectConfig(repoRoot).maxBudgetUsd, null);
     for (const sc of cBudgetWiz.selectCalls) {
       for (const opt of sc.options) {

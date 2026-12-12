@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_PROTECTED_PATHS,
   DEFAULT_RUN_CONFIG,
+  MAX_SUBAGENT_TIMEOUT_MS,
   VALID_ID_REGEX,
   assertValidId,
   generateRunId,
@@ -565,6 +566,9 @@ describe("config defaults, IDs, and hashing", () => {
     assert.equal(cfg1.maxBudgetUsd, undefined);
     assert.equal("maxBudgetUsd" in cfg1, false);
     assert.equal("maxBudgetUsd" in DEFAULT_RUN_CONFIG, false);
+    assert.equal(cfg1.subagentTimeoutMs, undefined);
+    assert.equal("subagentTimeoutMs" in cfg1, false);
+    assert.equal("subagentTimeoutMs" in DEFAULT_RUN_CONFIG, false);
     assert.equal(cfg1.stallTimeoutMs, 300_000);
     assert.equal(cfg1.worktreeNodeModulesMode, "auto");
     assert.equal(cfg1.requireFreshVerifier, true);
@@ -604,25 +608,48 @@ describe("config defaults, IDs, and hashing", () => {
       verifierToolBudget: null as unknown as undefined,
       maxTotalSpawns: null as unknown as undefined,
       maxBudgetUsd: null as unknown as undefined,
+      subagentTimeoutMs: null as unknown as undefined,
     });
     assert.equal(nullBudgets.scoutToolBudget, undefined);
     assert.equal(nullBudgets.verifierToolBudget, undefined);
     assert.equal(nullBudgets.maxTotalSpawns, undefined);
     assert.equal(nullBudgets.maxBudgetUsd, undefined);
+    assert.equal(nullBudgets.subagentTimeoutMs, undefined);
     assert.equal("scoutToolBudget" in nullBudgets, false);
     assert.equal("verifierToolBudget" in nullBudgets, false);
     assert.equal("maxTotalSpawns" in nullBudgets, false);
     assert.equal("maxBudgetUsd" in nullBudgets, false);
+    assert.equal("subagentTimeoutMs" in nullBudgets, false);
 
-    // Valid maxTotalSpawns and maxBudgetUsd preserved
+    // Valid maxTotalSpawns, maxBudgetUsd, and subagentTimeoutMs boundaries preserved
     const bounded = resolveRunConfig({
       maxTotalSpawns: 32,
       maxBudgetUsd: 5.5,
+      subagentTimeoutMs: MAX_SUBAGENT_TIMEOUT_MS,
     });
     assert.equal(bounded.maxTotalSpawns, 32);
     assert.equal(bounded.maxBudgetUsd, 5.5);
+    assert.equal(bounded.subagentTimeoutMs, MAX_SUBAGENT_TIMEOUT_MS);
+    assert.equal(resolveRunConfig({ subagentTimeoutMs: 1 }).subagentTimeoutMs, 1);
 
-    // Invalid maxTotalSpawns / maxBudgetUsd throw
+    // Invalid maxTotalSpawns / maxBudgetUsd / subagentTimeoutMs throw
+    for (const badTimeout of [
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      MAX_SUBAGENT_TIMEOUT_MS + 1,
+      "60000",
+    ]) {
+      assert.throws(
+        () =>
+          resolveRunConfig({
+            subagentTimeoutMs: badTimeout as unknown as number,
+          }),
+        /subagentTimeoutMs/,
+      );
+    }
     for (const badSpawns of [
       0,
       -1,
