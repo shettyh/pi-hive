@@ -122,24 +122,39 @@ export function buildTroopOrchestratorContext(
     lines.push(`Pending contract blockers: ${snapshot.pendingContractBlockersCount}`);
   }
 
-  if (landing && landing.runId === run.id) {
-    if (landing.status === "applied") {
+  const effectiveLanding: TroopLandingState | null =
+    landing && landing.runId === run.id
+      ? landing
+      : run.appliedHeadSha
+        ? {
+            runId: run.id,
+            status: "applied",
+            ...(run.targetBranch ? { targetBranch: run.targetBranch } : {}),
+            ...(run.preApplyHeadSha
+              ? { preApplyHeadSha: run.preApplyHeadSha }
+              : {}),
+            appliedHeadSha: run.appliedHeadSha,
+          }
+        : null;
+
+  if (effectiveLanding) {
+    if (effectiveLanding.status === "applied") {
       lines.push(
-        `Landing: applied on ${landing.targetBranch ?? "current branch"} via ${landing.strategyUsed ?? "ff"} (${shortSha(landing.preApplyHeadSha ?? run.baseCommit)}..${shortSha(landing.appliedHeadSha)})`,
+        `Landing: applied on ${effectiveLanding.targetBranch ?? "current branch"} via ${effectiveLanding.strategyUsed ?? "ff"} (${shortSha(effectiveLanding.preApplyHeadSha ?? run.baseCommit)}..${shortSha(effectiveLanding.appliedHeadSha)})`,
       );
-    } else if (landing.status === "fallback_branch") {
+    } else if (effectiveLanding.status === "fallback_branch") {
       lines.push(
-        `Landing: saved on review branch ${landing.branchName ?? run.integrationBranch}${landing.fallbackReason ? ` (${landing.fallbackReason})` : ""}`,
+        `Landing: saved on review branch ${effectiveLanding.branchName ?? run.integrationBranch}${effectiveLanding.fallbackReason ? ` (${effectiveLanding.fallbackReason})` : ""}`,
       );
-    } else if (landing.status === "undone") {
+    } else if (effectiveLanding.status === "undone") {
       lines.push(
-        `Landing: undone on ${landing.targetBranch ?? "branch"} (restored ${shortSha(landing.preApplyHeadSha)})`,
+        `Landing: undone on ${effectiveLanding.targetBranch ?? "branch"} (restored ${shortSha(effectiveLanding.preApplyHeadSha)})`,
       );
-    } else if (landing.status === "failed") {
+    } else if (effectiveLanding.status === "failed") {
       lines.push(
-        `Landing: auto-apply failed (${landing.error ?? "unknown error"}); changes remain on ${run.integrationBranch}`,
+        `Landing: auto-apply failed (${effectiveLanding.error ?? "unknown error"}); changes remain on ${run.integrationBranch}`,
       );
-    } else if (landing.status === "skipped") {
+    } else if (effectiveLanding.status === "skipped") {
       lines.push(
         `Landing: not auto-applied; changes remain on ${run.integrationBranch}`,
       );

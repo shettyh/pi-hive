@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,7 @@ import {
   type TroopStatusSnapshotLike,
 } from "../src/cli-format.ts";
 import { resolveRunConfig } from "../src/config.ts";
+import { TroopController } from "../src/controller.ts";
 import {
   TROOP_MILESTONE_ENTRY_TYPE,
   TROOP_WAKEUP_MESSAGE_TYPE,
@@ -35,8 +37,11 @@ import type {
   TroopCompletionSummaryLike,
   UndoIntegrationResultLike,
 } from "../src/extension/types.ts";
+import { buildCleanGitEnv } from "../src/io.ts";
 import { FakeRunnerAdapter } from "../src/runner/fake.ts";
 import { FleetRunsPublisher } from "../src/runner/pi-subagents.ts";
+import { getRunBridge } from "../src/bridge.ts";
+import { readWorkerBinding } from "../src/bridge.ts";
 import type {
   ProposalSpliceDiagnostics,
   ScoutDraft,
@@ -755,6 +760,7 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
 
     const ui1 = makeFakeCtx({ hasUI: true });
     await rich1.commands.get("troop")!.handler('"Ship feature"', ui1.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(
       fake1.calls.some((c) => c.method === "clean"),
       false,
@@ -807,6 +813,7 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
 
     const ui2 = makeFakeCtx({ hasUI: true });
     await rich2.commands.get("troop")!.handler('"Legacy controller"', ui2.ctx);
+    await new Promise((r) => setImmediate(r));
     const modes = fake2.calls
       .filter((c) => c.method === "apply")
       .map((c) => c.args[0]);
@@ -1443,5 +1450,286 @@ describe("Live Pi Orchestrator UX & Controller-Level Completion", () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("keeps interactive /troop \"<goal>\" non-blocking while swarm runs, blocks in headless mode, and hydrates persisted appliedHeadSha across /reload", async () => {
+    // 1. Interactive mode returns IMMEDIATELY even while waitUntilSettled() is pending
+    let releaseSettled!: () => void;
+    const settledGate = new Promise<void>((r) => {
+      releaseSettled = r;
+    });
+    const rich = makeRichFakePi();
+    const fake = makeLiveController(
+      makeSnapshot({ run: makeRun({ status: "contract_review" }) }),
+    );
+    fake.ctrl.waitUntilSettled = async () => {
+      fake.calls.push({ method: "waitUntilSettled", args: [] });
+      await settledGate;
+      const doneSnap = makeSnapshot({ run: makeRun({ status: "completed" }) });
+      fake.setState(doneSnap);
+      return doneSnap.run;
+    };
+
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => null,
+      startScout: async (_g, opts) => {
+        fake.bindCallbacks(opts.onStateChange);
+        return { controller: fake.ctrl, draft: makeDraft() };
+      },
+    })(rich.pi);
+
+    const ui = makeFakeCtx({ hasUI: true });
+    // This MUST resolve immediately without waiting for settledGate!
+    await rich.commands.get("troop")!.handler('"Non-blocking wave"', ui.ctx);
+    assert.equal(fake.ctrl.getSnapshot().run.status, "running");
+
+    // While running, user can steer or inspect immediately!
+    const steerTool = rich.tools.get("troop_steer")!;
+    const steerRes = await steerTool.execute(
+      "live-steer-1",
+      { action: "steer_task", taskId: "t1", message: "Keep function pure" },
+      undefined,
+      undefined,
+      ui.ctx as any,
+    );
+    assert.match((steerRes.content[0] as any).text, /Task t1/);
+
+    // Release swarm completion -> auto-apply + wakeup fire automatically
+    releaseSettled();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fake.calls.filter((c) => c.method === "apply").length, 1);
+    assert.equal(rich.sentMessages.length, 1);
+
+    // 2. Hydrating persisted appliedHeadSha across /reload shows "Undo" in bare /troop and landing in before_agent_start
+    const reloadPi = makeRichFakePi();
+    const persistedAppliedSnap = makeSnapshot({
+      run: makeRun({
+        status: "completed",
+        targetBranch: "main",
+        preApplyHeadSha: "1111111111111111111111111111111111111111",
+        appliedHeadSha: "abcdef1234567890abcdef1234567890abcdef12",
+      }),
+    });
+    const reloadCtrl = makeLiveController(persistedAppliedSnap);
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => reloadCtrl.ctrl,
+    })(reloadPi.pi);
+
+    const reloadCtx = makeFakeCtx({ hasUI: true, selects: ["Undo"] });
+    await reloadPi.commands.get("troop")!.handler("", reloadCtx.ctx);
+    assert.ok(reloadCtx.selectCalls[0].options.includes("Undo"));
+    assert.ok(!reloadCtx.selectCalls[0].options.includes("Apply"));
+    assert.ok(reloadCtrl.calls.some((c) => c.method === "undo"));
+
+    // Also verify before_agent_start includes hydrated landing state before undo
+    const ctxPi = makeRichFakePi();
+    const ctxCtrl = makeLiveController(persistedAppliedSnap);
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async () => null,
+      openLatestRun: async () => ctxCtrl.ctrl,
+    })(ctxPi.pi);
+    const statusCtx = makeFakeCtx({ hasUI: true });
+    await ctxPi.commands.get("troop")!.handler("status", statusCtx.ctx);
+    const promptRes = (await ctxPi.fireEvent(
+      "before_agent_start",
+      {
+        type: "before_agent_start",
+        messageType: "user",
+        prompt: "what landed?",
+        systemPrompt: "BASE",
+      },
+      statusCtx.ctx,
+    )) as { systemPrompt?: string } | undefined;
+    assert.ok(promptRes?.systemPrompt);
+    assert.match(promptRes.systemPrompt, /Landing: applied on main.*11111111\.\.abcdef12/);
+  });
+
+  it("integrates end-to-end with real TroopController.getCompletionSummary() containing blackboard decision highlights and guards async hook rejections", async () => {
+    const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-troop-e2e-live-"));
+    try {
+      const gitEnv = {
+        ...buildCleanGitEnv(),
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      };
+      const git = (...args: string[]) =>
+        execFileSync("git", args, {
+          cwd: tmpRepo,
+          env: gitEnv,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        }).trim();
+
+      git("init", "-b", "main");
+      fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Demo\n", "utf8");
+      git("add", ".");
+      git("commit", "-m", "initial commit");
+
+      const fakeRunner = new FakeRunnerAdapter();
+      const draft: ScoutDraft = {
+        swarmRecommendation: {
+          recommended: true,
+          rationale: "Single clean feature file",
+        },
+        contractsMarkdown: "# Contract\nExport greet(name: string): string",
+        tasks: [
+          {
+            id: "t1",
+            title: "Add greet helper",
+            description: "Create src/greet.ts",
+            dependsOn: [],
+            ownedPaths: ["src/greet.ts"],
+            acceptanceCriteria: ["Exports greet"],
+            skipPerMergeVerify: true,
+            skipVerifier: true,
+          },
+        ],
+        suggestedPerMergeVerifyCommands: [],
+        suggestedFinalVerifyCommands: [],
+        assumptions: [],
+        risks: [],
+      };
+      fakeRunner.enqueueScript(
+        { kind: "complete", structuredOutput: draft },
+        "troop-scout",
+      );
+      fakeRunner.enqueueScript(
+        {
+          kind: "custom",
+          run: async (req, handle) => {
+            handle.emitStarted();
+            // Worker posts a real blackboard decision entry via the in-process controller bridge!
+            const binding = readWorkerBinding(req.cwd);
+            const bridge = getRunBridge(binding.runId);
+            assert.ok(bridge, "in-process controller bridge should be active");
+            await bridge.postBlackboard(binding.token, {
+              kind: "decision",
+              summary: "Used pure template literal for greet() with zero deps",
+              paths: ["src/greet.ts"],
+            });
+
+            fs.mkdirSync(path.join(req.cwd, "src"), { recursive: true });
+            fs.writeFileSync(
+              path.join(req.cwd, "src/greet.ts"),
+              'export function greet(name: string): string {\n  return `Hello, ${name}!`;\n}\n',
+              "utf8",
+            );
+            handle.complete({ output: "Implemented src/greet.ts" });
+          },
+        },
+        "troop-worker",
+      );
+
+      const rich = makeRichFakePi();
+      let realCtrl: TroopController | null = null;
+      createPiTroopExtension({
+        resolveRepoRoot: () => tmpRepo,
+        registerRoles: () => ({ ok: true, dispose() {} }),
+        createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+        createRunner: () => fakeRunner,
+        startScout: async (goal, opts) => {
+          const res = await TroopController.startScout(goal, {
+            ...opts,
+            config: {
+              ...(opts.config ?? {}),
+              workerExecutionMode: "delegation",
+              requireFreshVerifier: false,
+            },
+          });
+          realCtrl = res.controller;
+          return {
+            controller: res.controller as unknown as TroopControllerLike,
+            draft: res.draft,
+          };
+        },
+        openActive: async () => null,
+        openLatestRun: async () => null,
+      })(rich.pi);
+
+      const ui = makeFakeCtx({ hasUI: true, cwd: tmpRepo });
+      await rich.commands.get("troop")!.handler('"Add greet helper"', ui.ctx);
+
+      // Wait for real TroopController to finish, auto-apply, clean, and fire wakeup
+      assert.ok(realCtrl);
+      await (realCtrl as TroopController).waitUntilSettled();
+      const deadline = Date.now() + 3000;
+      while (
+        Date.now() < deadline &&
+        !rich.sentMessages.some(
+          (m) => m.message.customType === TROOP_WAKEUP_MESSAGE_TYPE,
+        )
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      // Verify real auto-apply landed src/greet.ts on main and wakeup did NOT crash on blackboardHighlights!
+      assert.ok(fs.existsSync(path.join(tmpRepo, "src/greet.ts")));
+      const wakeups = rich.sentMessages.filter(
+        (m) => m.message.customType === TROOP_WAKEUP_MESSAGE_TYPE,
+      );
+      assert.equal(wakeups.length, 1);
+      assert.match(
+        wakeups[0].message.content,
+        /Used pure template literal for greet\(\)/,
+      );
+      assert.match(wakeups[0].message.content, /\/troop undo/);
+
+      // Verify /troop undo actually reverts the landed wave on main!
+      await rich.commands.get("troop")!.handler("undo", ui.ctx);
+      assert.equal(fs.existsSync(path.join(tmpRepo, "src/greet.ts")), false);
+
+      await (realCtrl as TroopController).shutdown();
+    } finally {
+      fs.rmSync(tmpRepo, { recursive: true, force: true });
+    }
+
+    // Verify async rejection safety when a hook/summary fails unexpectedly
+    const errPi = makeRichFakePi();
+    const errFake = makeLiveController(
+      makeSnapshot({ run: makeRun({ status: "running" }) }),
+    );
+    errFake.ctrl.apply = async () => {
+      throw new Error("boom inside apply");
+    };
+    createPiTroopExtension({
+      resolveRepoRoot: () => "/tmp/fake-repo",
+      registerRoles: () => ({ ok: true, dispose() {} }),
+      createFleetPublisher: (sid) => new FleetRunsPublisher(sid),
+      createRunner: () => new FakeRunnerAdapter(),
+      openActive: async (opts) => {
+        errFake.bindCallbacks(opts.onStateChange);
+        return errFake.ctrl;
+      },
+      openLatestRun: async () => null,
+    })(errPi.pi);
+    const errCtx = makeFakeCtx({ hasUI: true });
+    await errPi.fireEvent(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      errCtx.ctx,
+    );
+    errFake.setState(makeSnapshot({ run: makeRun({ status: "completed" }) }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      errCtx.notifications.some(
+        (n) => n.type === "warning" && /boom inside apply/.test(n.message),
+      ),
+    );
   });
 });

@@ -1534,6 +1534,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       inputs: ["Split t1 further"],
     });
     await troopCmd.handler("run Big refactor", ctx2.ctx);
+    // Interactive /troop run returns without blocking; let detached settlement complete.
+    await new Promise((r) => setImmediate(r));
     assert.ok(calls.some((c) => c.method === "rescout"));
     assert.ok(calls.some((c) => c.method === "approveAndFreeze"));
     assert.ok(calls.some((c) => c.method === "waitUntilSettled"));
@@ -1631,6 +1633,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     await ev2.get("session_start")?.({ type: "session_start", reason: "startup" }, c2.ctx);
     assert.equal(regAttempts, 1);
     await cmds2.get("troop")!.handler("run --yes Interactive auto-approve", c2.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(regAttempts, 2);
     assert.deepEqual(
       yesCalls.map((c) => c.method),
@@ -1705,6 +1708,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       throw new Error("select should not be called for /troop \"<goal>\"");
     };
     await cmds1.get("troop")!.handler('"Migrate storage layer to async API"', c1.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(capturedGoal, "Migrate storage layer to async API");
     assert.deepEqual(
       okCalls.map((c) => c.method),
@@ -1746,6 +1750,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const c2 = makeFakeCtx({ hasUI: true });
     await cmds2.get("troop")!.handler('"Refactor cache layer"', c2.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.deepEqual(
       dirtyCalls.map((c) => c.method),
       ["approveAndFreeze", "waitUntilSettled", "apply"],
@@ -1777,6 +1782,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const c3 = makeFakeCtx({ hasUI: true });
     await cmds3.get("troop")!.handler('--no-apply "Keep on integration branch"', c3.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.deepEqual(
       noApplyCalls.map((c) => c.method),
       ["approveAndFreeze", "waitUntilSettled"],
@@ -3092,6 +3098,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     // 4. Successful auto-apply + clean clears the stale completed widget
     const ctxApply = makeFakeCtx({ selects: ["Approve & start swarm"] });
     await troopCmd.handler("run Auto-apply widget clear", ctxApply.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(ctxApply.widgets[ctxApply.widgets.length - 1]?.content, undefined);
 
     // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection
