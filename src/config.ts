@@ -321,3 +321,43 @@ export function resolveRunConfig(partial?: Partial<RunConfig>): RunConfig {
 
   return config;
 }
+
+export interface ResolveWorkerExecutionModeOptions {
+  explicitMode?: WorkerExecutionMode;
+  rpcCapabilities?: {
+    asyncSpawn?: boolean;
+    suppressNotify?: boolean;
+    [key: string]: unknown;
+  };
+  supportsSuppressNotify?: boolean;
+}
+
+/**
+ * Resolves the preferred worker execution mode.
+ * Explicit overrides always win (preserving existing configs & tests).
+ * When omitted, auto-prefers `rpc_detached` if `pi-subagents` advertises
+ * `suppressNotify` capability alongside async spawn support.
+ */
+export function resolvePreferredWorkerExecutionMode(
+  opts?: ResolveWorkerExecutionModeOptions,
+): WorkerExecutionMode {
+  if (opts?.explicitMode !== undefined) {
+    if (
+      opts.explicitMode !== "delegation" &&
+      opts.explicitMode !== "rpc_detached"
+    ) {
+      throw new Error(
+        `Invalid workerExecutionMode "${String(opts.explicitMode)}": expected "delegation" or "rpc_detached"`,
+      );
+    }
+    return opts.explicitMode;
+  }
+  if (
+    opts?.supportsSuppressNotify === true ||
+    (opts?.rpcCapabilities?.suppressNotify === true &&
+      opts.rpcCapabilities.asyncSpawn !== false)
+  ) {
+    return "rpc_detached";
+  }
+  return DEFAULT_RUN_CONFIG.workerExecutionMode;
+}

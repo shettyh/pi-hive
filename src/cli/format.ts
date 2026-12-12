@@ -287,6 +287,59 @@ function buildNextCommandHints(snapshot: TroopStatusSnapshotLike): string[] {
   return hints;
 }
 
+export function extractTaskFailureReason(
+  task: TaskNode,
+  allTasks?: readonly TaskNode[],
+): string | undefined {
+  if (task.status === "failed") {
+    for (let i = task.attempts.length - 1; i >= 0; i--) {
+      const att = task.attempts[i];
+      if (att.verdict?.escalation?.summary?.trim()) {
+        return truncateSingleLine(att.verdict.escalation.summary, 100);
+      }
+      if (att.verdict && att.verdict.blockers.length > 0) {
+        const first = att.verdict.blockers[0];
+        if (first?.description?.trim()) {
+          return truncateSingleLine(first.description, 100);
+        }
+      }
+      if (att.summary && att.summary.trim().length > 0) {
+        return truncateSingleLine(att.summary, 100);
+      }
+    }
+    return undefined;
+  }
+
+  if (task.status === "blocked") {
+    if (allTasks && task.dependsOn.length > 0) {
+      const byId = new Map(allTasks.map((t) => [t.id, t]));
+      const problematic = task.dependsOn
+        .map((id) => byId.get(id))
+        .filter(
+          (dep): dep is TaskNode =>
+            dep !== undefined &&
+            (dep.status === "failed" ||
+              dep.status === "skipped" ||
+              dep.status === "blocked"),
+        );
+      if (problematic.length > 0) {
+        return `blocked by ${problematic.map((d) => `${d.id} (${d.status})`).join(", ")}`;
+      }
+    }
+    for (let i = task.attempts.length - 1; i >= 0; i--) {
+      const att = task.attempts[i];
+      if (att.summary && att.summary.trim().length > 0) {
+        return truncateSingleLine(att.summary, 100);
+      }
+    }
+    if (task.dependsOn.length > 0) {
+      return `waiting on ${task.dependsOn.join(", ")}`;
+    }
+  }
+
+  return undefined;
+}
+
 export function formatStatusReport(
   snapshot: TroopStatusSnapshotLike,
   nowMs = Date.now(),
@@ -375,8 +428,15 @@ export function formatStatusReport(
         const actionPart = actionSummary ? `: ${actionSummary}` : "";
         liveSuffix = ` | active${elapsedTag}${stalledTag}${actionPart}`;
       }
+      let reasonSuffix = "";
+      if (task.status === "failed" || task.status === "blocked") {
+        const failureReason = extractTaskFailureReason(task, tasks);
+        if (failureReason) {
+          reasonSuffix = ` | reason: ${failureReason}`;
+        }
+      }
       lines.push(
-        `  - ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${pathsStr}${liveSuffix}`,
+        `  - ${task.id} [${task.status}] ${task.title} | ${attemptsStr}${lastOutcome} | ${pathsStr}${liveSuffix}${reasonSuffix}`,
       );
     }
   } else if (run.status === "contract_review") {
@@ -1260,7 +1320,54 @@ function summarizeAuditEvent(ev: TroopEvent): {
         summary: `[${ev.scope}] ${truncateSingleLine(ev.message, 320)}`,
       };
     default: {
-      const unknownEv = ev as Record<string, unknown>;
+      const unknownEv = ev as unknown as Record<string, unknown>;
+      if (unknownEv.type === "run_applied") {
+        const strategy =
+          typeof unknownEv.strategyUsed === "string"
+            ? unknownEv.strategyUsed
+            : typeof unknownEv.mode === "string"
+              ? unknownEv.mode
+              : "auto";
+        const branch =
+          typeof unknownEv.targetBranch === "string"
+            ? unknownEv.targetBranch
+            : typeof unknownEv.branchName === "string"
+              ? unknownEv.branchName
+              : undefined;
+        const pre =
+          typeof unknownEv.preApplyHeadSha === "string"
+            ? shortSha(unknownEv.preApplyHeadSha)
+            : undefined;
+        const post =
+          typeof unknownEv.appliedHeadSha === "string"
+            ? shortSha(unknownEv.appliedHeadSha)
+            : undefined;
+        const range = pre && post ? ` (${pre}..${post})` : post ? ` @ ${post}` : "";
+        const reason =
+          typeof unknownEv.fallbackReason === "string"
+            ? ` — ${truncateSingleLine(unknownEv.fallbackReason, 100)}`
+            : "";
+        return {
+          summary: `${strategy}${branch ? ` -> ${branch}` : ""}${range}${reason}`,
+        };
+      }
+      if (unknownEv.type === "run_undone") {
+        const from =
+          typeof unknownEv.revertedFromSha === "string"
+            ? shortSha(unknownEv.revertedFromSha)
+            : "unknown";
+        const to =
+          typeof unknownEv.restoredHeadSha === "string"
+            ? shortSha(unknownEv.restoredHeadSha)
+            : "unknown";
+        const branch =
+          typeof unknownEv.branchName === "string"
+            ? ` on ${unknownEv.branchName}`
+            : "";
+        return {
+          summary: `${from} -> ${to}${branch}`,
+        };
+      }
       const taskId =
         typeof unknownEv.taskId === "string" && unknownEv.taskId.length > 0
           ? unknownEv.taskId

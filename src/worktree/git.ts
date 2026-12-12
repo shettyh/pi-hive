@@ -463,8 +463,90 @@ export async function runShellCommand(
 }
 
 // ---------------------------------------------------------------------------
-// Operator Integration Landing Helper
+// Operator Integration Landing & Branch Helpers
 // ---------------------------------------------------------------------------
+
+export async function getCurrentBranch(
+  repoRoot: string,
+): Promise<string | undefined> {
+  const res = await gitExec(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+    allowFailure: true,
+  });
+  if (res.code !== 0) return undefined;
+  const name = res.stdout.trim();
+  return name.length > 0 ? name : undefined;
+}
+
+export async function isWorkingTreeClean(repoRoot: string): Promise<boolean> {
+  const res = await gitExec(repoRoot, ["status", "--porcelain=v1"]);
+  return res.stdout.trim().length === 0;
+}
+
+function inferAutoFallbackBranchName(
+  integrationRefName: string,
+  targetSha: string,
+  explicitBranchName?: string,
+): string {
+  const explicit = explicitBranchName?.trim();
+  if (explicit) return explicit;
+  const match = /^(?:refs\/heads\/)?troop\/([^/]+)\/integration$/.exec(
+    integrationRefName.trim(),
+  );
+  if (match?.[1]) {
+    return `troop/result-${match[1]}`;
+  }
+  return `troop/result-${targetSha.slice(0, 8)}`;
+}
+
+async function createNonDestructiveFallbackBranch(
+  repoRoot: string,
+  targetSha: string,
+  baseBranchName: string,
+): Promise<{ ok: true; branchName: string } | { ok: false; error: string }> {
+  const fmtCheck = await gitExec(
+    repoRoot,
+    ["check-ref-format", "--branch", baseBranchName],
+    { allowFailure: true },
+  );
+  if (fmtCheck.code !== 0) {
+    return { ok: false, error: `Invalid branch name "${baseBranchName}"` };
+  }
+
+  for (let suffix = 1; suffix <= 20; suffix++) {
+    const candidate =
+      suffix === 1 ? baseBranchName : `${baseBranchName}-${suffix}`;
+    const fullRef = `refs/heads/${candidate}`;
+    const existingRes = await gitExec(
+      repoRoot,
+      ["rev-parse", "--verify", "--quiet", fullRef],
+      { allowFailure: true },
+    );
+    if (existingRes.code === 0) {
+      if (existingRes.stdout.trim() === targetSha) {
+        return { ok: true, branchName: candidate };
+      }
+      continue;
+    }
+    const createRes = await gitExec(
+      repoRoot,
+      ["update-ref", fullRef, targetSha, ""],
+      { allowFailure: true },
+    );
+    if (createRes.code !== 0) {
+      return {
+        ok: false,
+        error:
+          createRes.stderr.trim() || `Failed to create branch "${candidate}"`,
+      };
+    }
+    return { ok: true, branchName: candidate };
+  }
+
+  return {
+    ok: false,
+    error: `Unable to allocate free review branch name based on "${baseBranchName}"`,
+  };
+}
 
 export async function applyIntegration(
   repoRoot: string,
@@ -485,6 +567,14 @@ export async function applyIntegration(
     };
   }
   const targetSha = targetRes.stdout.trim();
+  const currentBranch = await getCurrentBranch(repoRoot);
+  const headRes = await gitExec(repoRoot, ["rev-parse", "HEAD"], {
+    allowFailure: true,
+  });
+  const preApplyHeadSha =
+    headRes.code === 0 && headRes.stdout.trim().length > 0
+      ? headRes.stdout.trim()
+      : undefined;
 
   if (mode === "branch") {
     const cleanName = branchName?.trim();
@@ -525,12 +615,129 @@ export async function applyIntegration(
           createRes.stderr.trim() || `Failed to create branch "${cleanName}"`,
       };
     }
-    return { ok: true, mode, branchName: cleanName, headSha: targetSha };
+    return {
+      ok: true,
+      mode,
+      strategyUsed: "branch",
+      branchName: cleanName,
+      headSha: targetSha,
+      ...(currentBranch ? { targetBranch: currentBranch } : {}),
+    };
   }
 
-  // Working-tree-mutating modes refuse a dirty working tree.
-  const statusRes = await gitExec(repoRoot, ["status", "--porcelain=v1"]);
-  if (statusRes.stdout.trim().length > 0) {
+  const isClean = await isWorkingTreeClean(repoRoot);
+
+  if (mode === "auto") {
+    const fallbackName = inferAutoFallbackBranchName(
+      integrationRefName,
+      targetSha,
+      branchName,
+    );
+
+    // Step 3 (early): Dirty working tree -> non-destructive review branch without touching working files.
+    if (!isClean) {
+      const created = await createNonDestructiveFallbackBranch(
+        repoRoot,
+        targetSha,
+        fallbackName,
+      );
+      if (!created.ok) {
+        return { ok: false, mode: "auto", error: created.error };
+      }
+      return {
+        ok: true,
+        mode: "auto",
+        strategyUsed: "branch",
+        branchName: created.branchName,
+        headSha: targetSha,
+        ...(currentBranch ? { targetBranch: currentBranch } : {}),
+        fallbackReason:
+          "Working tree has uncommitted changes; created review branch without modifying working files",
+      };
+    }
+
+    const identityArgs = await resolveFallbackIdentityArgs(repoRoot);
+
+    // Step 1: Clean tree -> try fast-forward.
+    const ffRes = await gitExec(
+      repoRoot,
+      [...identityArgs, "merge", "--ff-only", targetSha],
+      { allowFailure: true },
+    );
+    if (ffRes.code === 0) {
+      const appliedHeadSha = (
+        await gitExec(repoRoot, ["rev-parse", "HEAD"])
+      ).stdout.trim();
+      return {
+        ok: true,
+        mode: "auto",
+        strategyUsed: "ff",
+        headSha: appliedHeadSha,
+        ...(preApplyHeadSha ? { preApplyHeadSha } : {}),
+        appliedHeadSha,
+        ...(currentBranch ? { targetBranch: currentBranch } : {}),
+      };
+    }
+
+    // Step 2: Clean tree, cannot fast-forward -> try clean merge --no-edit.
+    const mergeRes = await gitExec(
+      repoRoot,
+      [
+        ...identityArgs,
+        "-c",
+        "commit.gpgsign=false",
+        "merge",
+        "--no-edit",
+        targetSha,
+      ],
+      { allowFailure: true },
+    );
+    if (mergeRes.code === 0) {
+      const appliedHeadSha = (
+        await gitExec(repoRoot, ["rev-parse", "HEAD"])
+      ).stdout.trim();
+      return {
+        ok: true,
+        mode: "auto",
+        strategyUsed: "merge",
+        headSha: appliedHeadSha,
+        ...(preApplyHeadSha ? { preApplyHeadSha } : {}),
+        appliedHeadSha,
+        ...(currentBranch ? { targetBranch: currentBranch } : {}),
+      };
+    }
+
+    // Cleanly abort failed merge before Step 3 fallback.
+    await gitExec(repoRoot, ["merge", "--abort"], { allowFailure: true });
+    await gitExec(repoRoot, ["reset", "--merge"], { allowFailure: true });
+
+    // Step 3: Merge conflicts -> non-destructive review branch.
+    const created = await createNonDestructiveFallbackBranch(
+      repoRoot,
+      targetSha,
+      fallbackName,
+    );
+    if (!created.ok) {
+      return { ok: false, mode: "auto", error: created.error };
+    }
+    const firstErrLine = (mergeRes.stderr.trim() || mergeRes.stdout.trim())
+      .split(/\r?\n/)
+      .find((line) => line.trim().length > 0);
+    return {
+      ok: true,
+      mode: "auto",
+      strategyUsed: "branch",
+      branchName: created.branchName,
+      headSha: targetSha,
+      ...(currentBranch ? { targetBranch: currentBranch } : {}),
+      fallbackReason: firstErrLine
+        ? `Merge conflicts (${firstErrLine}); aborted merge and created review branch`
+        : "Merge conflicts detected; aborted merge and created review branch",
+    };
+  }
+
+  // Working-tree-mutating explicit modes refuse a dirty working tree.
+  if (!isClean) {
     return {
       ok: false,
       mode,
@@ -555,7 +762,15 @@ export async function applyIntegration(
       };
     }
     const headSha = (await gitExec(repoRoot, ["rev-parse", "HEAD"])).stdout.trim();
-    return { ok: true, mode, headSha };
+    return {
+      ok: true,
+      mode,
+      strategyUsed: "ff",
+      headSha,
+      ...(preApplyHeadSha ? { preApplyHeadSha } : {}),
+      appliedHeadSha: headSha,
+      ...(currentBranch ? { targetBranch: currentBranch } : {}),
+    };
   }
 
   if (mode === "merge") {
@@ -581,7 +796,15 @@ export async function applyIntegration(
       };
     }
     const headSha = (await gitExec(repoRoot, ["rev-parse", "HEAD"])).stdout.trim();
-    return { ok: true, mode, headSha };
+    return {
+      ok: true,
+      mode,
+      strategyUsed: "merge",
+      headSha,
+      ...(preApplyHeadSha ? { preApplyHeadSha } : {}),
+      appliedHeadSha: headSha,
+      ...(currentBranch ? { targetBranch: currentBranch } : {}),
+    };
   }
 
   // mode === "cherry-pick"
@@ -596,7 +819,15 @@ export async function applyIntegration(
     .filter(Boolean);
   if (commits.length === 0) {
     const headSha = (await gitExec(repoRoot, ["rev-parse", "HEAD"])).stdout.trim();
-    return { ok: true, mode, headSha };
+    return {
+      ok: true,
+      mode,
+      strategyUsed: "cherry-pick",
+      headSha,
+      ...(preApplyHeadSha ? { preApplyHeadSha } : {}),
+      appliedHeadSha: headSha,
+      ...(currentBranch ? { targetBranch: currentBranch } : {}),
+    };
   }
   const identityArgs = await resolveFallbackIdentityArgs(repoRoot);
   const cpRes = await gitExec(
@@ -613,5 +844,13 @@ export async function applyIntegration(
     };
   }
   const headSha = (await gitExec(repoRoot, ["rev-parse", "HEAD"])).stdout.trim();
-  return { ok: true, mode, headSha };
+  return {
+    ok: true,
+    mode,
+    strategyUsed: "cherry-pick",
+    headSha,
+    ...(preApplyHeadSha ? { preApplyHeadSha } : {}),
+    appliedHeadSha: headSha,
+    ...(currentBranch ? { targetBranch: currentBranch } : {}),
+  };
 }

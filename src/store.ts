@@ -70,6 +70,9 @@ export interface CreateRunInput {
   config?: Partial<RunConfig>;
   status?: RunStatus;
   pauseReason?: PauseReason;
+  targetBranch?: string;
+  preApplyHeadSha?: string;
+  appliedHeadSha?: string;
   contractVersion?: number;
   contractSha256?: string;
   expectedIntegrationSha?: string;
@@ -83,6 +86,9 @@ export interface UpdateRunPatch {
   contractSha256?: string;
   status?: RunStatus;
   pauseReason?: PauseReason | null;
+  targetBranch?: string | null;
+  preApplyHeadSha?: string | null;
+  appliedHeadSha?: string | null;
   config?: RunConfig;
   budget?: BudgetState;
 }
@@ -110,6 +116,7 @@ export interface TaskNodeInput {
   worktreePath?: string;
   worktreeBranch?: string;
   candidateCommitSha?: string;
+  steeringNotes?: string[];
 }
 
 export interface UpdateTaskPatch {
@@ -134,6 +141,7 @@ export interface UpdateTaskPatch {
   worktreePath?: string | null;
   worktreeBranch?: string | null;
   candidateCommitSha?: string | null;
+  steeringNotes?: string[] | null;
 }
 
 export interface AddTaskOptions extends PathMatchOptions {
@@ -278,6 +286,7 @@ const TASK_PATCH_COLUMNS: ReadonlyArray<
   ["worktreePath", "worktree_path", "nullable"],
   ["worktreeBranch", "worktree_branch", "nullable"],
   ["candidateCommitSha", "candidate_commit_sha", "nullable"],
+  ["steeringNotes", "steering_notes_json", "nullable_json"],
 ];
 
 export class TroopStore {
@@ -392,6 +401,15 @@ export class TroopStore {
     if (input.pauseReason !== undefined) {
       run.pauseReason = input.pauseReason;
     }
+    if (input.targetBranch !== undefined && input.targetBranch.length > 0) {
+      run.targetBranch = input.targetBranch;
+    }
+    if (input.preApplyHeadSha !== undefined && input.preApplyHeadSha.length > 0) {
+      run.preApplyHeadSha = input.preApplyHeadSha;
+    }
+    if (input.appliedHeadSha !== undefined && input.appliedHeadSha.length > 0) {
+      run.appliedHeadSha = input.appliedHeadSha;
+    }
 
     this.transaction(() => {
       const existing = this.db
@@ -406,8 +424,9 @@ export class TroopStore {
           `INSERT INTO runs (
             id, schema_version, goal, base_commit, integration_branch,
             expected_integration_sha, contract_version, contract_sha256,
-            status, pause_reason, config_json, budget_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            status, pause_reason, target_branch, pre_apply_head_sha,
+            applied_head_sha, config_json, budget_json, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           run.id,
@@ -420,6 +439,9 @@ export class TroopStore {
           run.contractSha256,
           run.status,
           run.pauseReason ?? null,
+          run.targetBranch ?? null,
+          run.preApplyHeadSha ?? null,
+          run.appliedHeadSha ?? null,
           JSON.stringify(run.config),
           JSON.stringify(run.budget),
           run.createdAt,
@@ -465,6 +487,39 @@ export class TroopStore {
           next.pauseReason = patch.pauseReason;
         }
       }
+      if ("targetBranch" in patch) {
+        if (
+          patch.targetBranch === null ||
+          patch.targetBranch === undefined ||
+          patch.targetBranch.length === 0
+        ) {
+          delete next.targetBranch;
+        } else {
+          next.targetBranch = patch.targetBranch;
+        }
+      }
+      if ("preApplyHeadSha" in patch) {
+        if (
+          patch.preApplyHeadSha === null ||
+          patch.preApplyHeadSha === undefined ||
+          patch.preApplyHeadSha.length === 0
+        ) {
+          delete next.preApplyHeadSha;
+        } else {
+          next.preApplyHeadSha = patch.preApplyHeadSha;
+        }
+      }
+      if ("appliedHeadSha" in patch) {
+        if (
+          patch.appliedHeadSha === null ||
+          patch.appliedHeadSha === undefined ||
+          patch.appliedHeadSha.length === 0
+        ) {
+          delete next.appliedHeadSha;
+        } else {
+          next.appliedHeadSha = patch.appliedHeadSha;
+        }
+      }
 
       this.db
         .prepare(
@@ -475,6 +530,9 @@ export class TroopStore {
             contract_sha256 = ?,
             status = ?,
             pause_reason = ?,
+            target_branch = ?,
+            pre_apply_head_sha = ?,
+            applied_head_sha = ?,
             config_json = ?,
             budget_json = ?,
             updated_at = ?
@@ -487,6 +545,9 @@ export class TroopStore {
           next.contractSha256,
           next.status,
           next.pauseReason ?? null,
+          next.targetBranch ?? null,
+          next.preApplyHeadSha ?? null,
+          next.appliedHeadSha ?? null,
           JSON.stringify(next.config),
           JSON.stringify(next.budget),
           next.updatedAt,
@@ -533,8 +594,9 @@ export class TroopStore {
           skip_verifier, proposal_depth, lease_held, unblock_dependents_on_skip,
           status, active_contract_version, integrated_contract_version,
           retry_reset_attempt, pending_spawn_request_id, active_run_id,
-          attempt_base_sha, worktree_path, worktree_branch, candidate_commit_sha
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          attempt_base_sha, worktree_path, worktree_branch, candidate_commit_sha,
+          steering_notes_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
 
       for (const task of tasks) {
@@ -565,6 +627,9 @@ export class TroopStore {
           task.worktreePath ?? null,
           task.worktreeBranch ?? null,
           task.candidateCommitSha ?? null,
+          task.steeringNotes && task.steeringNotes.length > 0
+            ? JSON.stringify(task.steeringNotes)
+            : null,
         );
       }
 
@@ -811,6 +876,45 @@ export class TroopStore {
       return undefined;
     }
     return JSON.parse(row.retry_context_json) as WorkerRetryContext;
+  }
+
+  getTaskSteeringNotes(taskId: string): string[] {
+    const row = this.db
+      .prepare("SELECT steering_notes_json FROM tasks WHERE id = ?")
+      .get(taskId) as { steering_notes_json: string | null } | undefined;
+    if (!row || row.steering_notes_json === null) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(row.steering_notes_json);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string");
+  }
+
+  appendTaskSteeringNote(taskId: string, note: string): string[] {
+    const trimmed = note.trim();
+    if (!trimmed) {
+      throw new Error("Steering note must be a non-empty string");
+    }
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare("SELECT steering_notes_json FROM tasks WHERE id = ?")
+        .get(taskId) as { steering_notes_json: string | null } | undefined;
+      if (!existing) {
+        throw new Error(`Task "${taskId}" does not exist`);
+      }
+      let notes: string[] = [];
+      if (existing.steering_notes_json !== null) {
+        const parsed: unknown = JSON.parse(existing.steering_notes_json);
+        if (Array.isArray(parsed)) {
+          notes = parsed.filter((v): v is string => typeof v === "string");
+        }
+      }
+      notes.push(trimmed);
+      this.db
+        .prepare("UPDATE tasks SET steering_notes_json = ? WHERE id = ?")
+        .run(JSON.stringify(notes), taskId);
+      return notes;
+    });
   }
 
   setLastEscalatedTaskId(taskId: string | null): void {

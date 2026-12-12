@@ -1,3 +1,7 @@
+import {
+  resolvePreferredWorkerExecutionMode,
+  type ResolveWorkerExecutionModeOptions,
+} from "../config.ts";
 import type {
   RunUsage,
   RunnerAdapter,
@@ -29,6 +33,10 @@ import {
   SUBAGENT_RPC_REQUEST_EVENT,
 } from "./pi-subagents-rpc.ts";
 
+export {
+  resolvePreferredWorkerExecutionMode,
+  type ResolveWorkerExecutionModeOptions,
+};
 export type { PiEventBus, PiLike } from "./common.ts";
 export {
   EXTERNAL_RUNS_REGISTRY_KEY,
@@ -320,6 +328,20 @@ export class PiSubagentsAdapter implements RunnerAdapter {
       this.rpcClient.isReady() ||
       this.rpcClient.hasTrackedRuns()
     );
+  }
+
+  supportsRpcSuppressNotify(): boolean {
+    if (this.disposed) return false;
+    return this.rpcClient.supportsSuppressNotify();
+  }
+
+  resolvePreferredWorkerExecutionMode(
+    explicitMode?: WorkerExecutionMode,
+  ): WorkerExecutionMode {
+    return resolvePreferredWorkerExecutionMode({
+      explicitMode,
+      supportsSuppressNotify: this.supportsRpcSuppressNotify(),
+    });
   }
 
   async isAvailable(): Promise<boolean> {

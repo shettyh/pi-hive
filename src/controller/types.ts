@@ -9,14 +9,23 @@ import type {
   RunnerAdapter,
   ScoutDraft,
   SpawnRequest,
+  SteerTaskResult,
   SwarmRun,
   TaskInspection,
   TaskNode,
   ToolBudget,
+  TroopCompletionSummary,
   TroopEvent,
   TroopStatusSnapshot,
+  UndoApplyResult,
 } from "../types.ts";
-export type { ActiveWorkerActivity, TaskInspection };
+export type {
+  ActiveWorkerActivity,
+  SteerTaskResult,
+  TaskInspection,
+  TroopCompletionSummary,
+  UndoApplyResult,
+};
 import type { WorktreeManager } from "../worktree.ts";
 import type { WorkerBridgeHost } from "./bridge-host.ts";
 import type { RunnerSessionTracker } from "./runner-sessions.ts";
@@ -67,6 +76,10 @@ export interface ResumeOptions {
 
 export interface SkipTaskOptions {
   unblockDependents?: boolean;
+}
+
+export interface RetryTaskOptions {
+  hint?: string;
 }
 
 export interface ApplyDiagnosisOptions {

@@ -725,12 +725,19 @@ describe("Status, widget, contract review & editor formatters", () => {
 
     const help = formatHelpText();
     assert.match(help, /\/troop "<goal>"/);
-    assert.match(help, /\/troop plan/);
-    assert.match(help, /\/troop review/);
-    assert.match(help, /\/troop approve/);
+    assert.match(help, /\/troop status/);
+    assert.match(help, /\/troop diff/);
+    assert.match(help, /\/troop undo/);
+    assert.match(help, /\/troop stop/);
     assert.match(help, /\/troop configure/);
-    assert.match(help, /--worker-model/);
-    assert.match(help, /\/troop add-task/);
+    assert.match(help, /\/troop help --all/);
+
+    const fullHelp = formatHelpText({ all: true });
+    assert.match(fullHelp, /\/troop plan/);
+    assert.match(fullHelp, /\/troop review/);
+    assert.match(fullHelp, /\/troop approve/);
+    assert.match(fullHelp, /--worker-model/);
+    assert.match(fullHelp, /\/troop add-task/);
   });
 
   it("formats effective config with source badges and untrusted project shell commands notice", () => {
@@ -1613,17 +1620,17 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     createPiTroopExtension(deps)(pi);
     assert.ok(commands.has("troop"));
 
-    // Completions
+    // Completions expose slimmed primary subcommands
     const troopCmd = commands.get("troop")!;
-    const comps = troopCmd.getArgumentCompletions?.("re") as Array<{ value: string }>;
+    const stComps = troopCmd.getArgumentCompletions?.("st") as Array<{ value: string }>;
     assert.deepEqual(
-      comps.map((c) => c.value).sort(),
-      ["resume", "retry", "review"],
+      stComps.map((c) => c.value).sort(),
+      ["status", "stop"],
     );
-    const apComps = troopCmd.getArgumentCompletions?.("ap") as Array<{ value: string }>;
+    const allComps = troopCmd.getArgumentCompletions?.("") as Array<{ value: string }>;
     assert.deepEqual(
-      apComps.map((c) => c.value).sort(),
-      ["apply", "approve"],
+      allComps.map((c) => c.value).sort(),
+      ["configure", "diff", "help", "status", "stop", "undo"],
     );
     assert.equal(troopCmd.getArgumentCompletions?.("resume --"), null);
 
@@ -1727,6 +1734,8 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       inputs: ["Split t1 further"],
     });
     await troopCmd.handler("run Big refactor", ctx2.ctx);
+    // Interactive /troop run returns without blocking; let detached settlement complete.
+    await new Promise((r) => setImmediate(r));
     assert.ok(calls.some((c) => c.method === "rescout"));
     assert.ok(calls.some((c) => c.method === "approveAndFreeze"));
     assert.ok(calls.some((c) => c.method === "waitUntilSettled"));
@@ -1824,6 +1833,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     await ev2.get("session_start")?.({ type: "session_start", reason: "startup" }, c2.ctx);
     assert.equal(regAttempts, 1);
     await cmds2.get("troop")!.handler("run --yes Interactive auto-approve", c2.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(regAttempts, 2);
     assert.deepEqual(
       yesCalls.map((c) => c.method),
@@ -1898,12 +1908,13 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       throw new Error("select should not be called for /troop \"<goal>\"");
     };
     await cmds1.get("troop")!.handler('"Migrate storage layer to async API"', c1.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(capturedGoal, "Migrate storage layer to async API");
     assert.deepEqual(
       okCalls.map((c) => c.method),
       ["approveAndFreeze", "waitUntilSettled", "apply", "clean"],
     );
-    assert.deepEqual(okCalls[2].args, ["ff", undefined]);
+    assert.deepEqual(okCalls[2].args, ["auto", undefined]);
     assert.deepEqual(okCalls[3].args, [{ deleteBranches: true }]);
     assert.ok(
       c1.notifications.some(
@@ -1939,6 +1950,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const c2 = makeFakeCtx({ hasUI: true });
     await cmds2.get("troop")!.handler('"Refactor cache layer"', c2.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.deepEqual(
       dirtyCalls.map((c) => c.method),
       ["approveAndFreeze", "waitUntilSettled", "apply"],
@@ -1970,6 +1982,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const c3 = makeFakeCtx({ hasUI: true });
     await cmds3.get("troop")!.handler('--no-apply "Keep on integration branch"', c3.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.deepEqual(
       noApplyCalls.map((c) => c.method),
       ["approveAndFreeze", "waitUntilSettled"],
@@ -2045,14 +2058,12 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     pi.events.emit(SUBAGENT_RPC_READY_EVENT, { version: 1 });
     assert.equal(regAttempts, 2);
 
-    // Completions include Phase 2 subcommands
+    // Completions expose slimmed primary commands (st -> status, stop; un -> undo)
     const troopCmd = commands.get("troop")!;
-    const propComp = troopCmd.getArgumentCompletions?.("pr") as Array<{ value: string }>;
-    assert.deepEqual(propComp.map((c) => c.value), ["proposals"]);
-    const amendComp = troopCmd.getArgumentCompletions?.("am") as Array<{ value: string }>;
-    assert.deepEqual(amendComp.map((c) => c.value), ["amend"]);
-    const steerComp = troopCmd.getArgumentCompletions?.("st") as Array<{ value: string }>;
-    assert.deepEqual(steerComp.map((c) => c.value).sort(), ["status", "steer"]);
+    const stComp = troopCmd.getArgumentCompletions?.("st") as Array<{ value: string }>;
+    assert.deepEqual(stComp.map((c) => c.value).sort(), ["status", "stop"]);
+    const unComp = troopCmd.getArgumentCompletions?.("un") as Array<{ value: string }>;
+    assert.deepEqual(unComp.map((c) => c.value), ["undo"]);
 
     // session_shutdown unsubscribes ready listener cleanly
     await events.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, ctx);
@@ -3352,6 +3363,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
     // 4. Successful auto-apply + clean clears the stale completed widget
     const ctxApply = makeFakeCtx({ selects: ["Approve & start swarm"] });
     await troopCmd.handler("run Auto-apply widget clear", ctxApply.ctx);
+    await new Promise((r) => setImmediate(r));
     assert.equal(ctxApply.widgets[ctxApply.widgets.length - 1]?.content, undefined);
 
     // 5. Pressing Escape (undefined) on proposal rejection reason cancels rejection
@@ -3473,11 +3485,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
 
     const troopCmd = commands.get("troop")!;
 
-    // Tab completions include inspect & logs
+    // Tab completions expose primary commands (inspect/logs remain hidden aliases)
+    const diffComp = troopCmd.getArgumentCompletions?.("di") as Array<{ value: string }>;
+    assert.deepEqual(diffComp.map((c) => c.value), ["diff"]);
     const insComp = troopCmd.getArgumentCompletions?.("in") as Array<{ value: string }>;
-    assert.deepEqual(insComp.map((c) => c.value), ["inspect"]);
-    const logComp = troopCmd.getArgumentCompletions?.("lo") as Array<{ value: string }>;
-    assert.deepEqual(logComp.map((c) => c.value), ["logs"]);
+    assert.deepEqual(insComp.map((c) => c.value), []);
 
     // 1. session_start sets footer status pill and does NOT emit spurious milestone toasts
     const c1 = makeFakeCtx();
@@ -3492,7 +3504,7 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       false,
     );
 
-    // 2. Milestone notifications fire on verifying and integrated transitions (deduped on repeat)
+    // 2. Verifying and integrated transitions update footer status without redundant toast spam
     const verifyingSnap = makeSnapshot({
       run: makeRun({ status: "running" }),
       tasks: [
@@ -3504,11 +3516,11 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       activeVerifyingTaskId: "t2",
     });
     onStateChangeCb(verifyingSnap);
-    onStateChangeCb(verifyingSnap); // repeat must not duplicate
-    const verifyNotifs = c1.notifications.filter((n) =>
-      /Verifying task "t2"/.test(n.message),
+    onStateChangeCb(verifyingSnap);
+    assert.equal(
+      c1.notifications.some((n) => /Verifying task "t2"/.test(n.message)),
+      false,
     );
-    assert.equal(verifyNotifs.length, 1);
     assert.equal(
       c1.statuses[c1.statuses.length - 1]?.text,
       "troop: running 1/3 (1 active, verifying t2)",
@@ -3524,10 +3536,10 @@ describe("extensions/index.ts Pi wiring & lifecycle", () => {
       activeWorkers: 1,
     });
     onStateChangeCb(integratedSnap);
-    const integNotifs = c1.notifications.filter((n) =>
-      /Integrated task "t2" \(2\/3 done\)/.test(n.message),
+    assert.equal(
+      c1.notifications.some((n) => /Integrated task "t2"/.test(n.message)),
+      false,
     );
-    assert.equal(integNotifs.length, 1);
     assert.equal(
       c1.statuses[c1.statuses.length - 1]?.text,
       "troop: running 2/3 (1 active)",

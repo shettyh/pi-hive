@@ -24,9 +24,15 @@ import {
   type TroopControllerOptions,
 } from "../src/controller.ts";
 import {
+  TroopLifecycleCoordinator,
+  applyAutoWithFallback,
+  resolveAppliedStrategy,
+} from "../src/extension/completion.ts";
+import {
   handleConfigureCommand,
   resolveRunEffectiveOverrides,
 } from "../src/extension/configure-ui.ts";
+import { registerTroopOrchestratorHooksAndTools } from "../src/extension/orchestrator-tools.ts";
 import {
   approveProposalAndNotify,
   rejectProposalAndNotify,
@@ -34,10 +40,14 @@ import {
   runContractReviewGate,
   runProposalsInteractiveLoop,
 } from "../src/extension/review-flows.ts";
+import { registerTroopScrollbackRenderers } from "../src/extension/scrollback.ts";
 import {
   formatError,
+  type ApplyIntegrationModeWithAuto,
+  type ApplyIntegrationResultLike,
   type ExtensionFlowHooks,
   type PiTroopExtensionDeps,
+  type SteerTaskResultLike,
   type TroopControllerLike,
 } from "../src/extension/types.ts";
 import { buildCleanGitEnv } from "../src/io.ts";
@@ -50,13 +60,9 @@ import {
   type RuntimeRolesRegistrationResult,
 } from "../src/runner/pi-subagents.ts";
 import { listRuns } from "../src/store.ts";
-import type { RunnerAdapter, ScoutDraft, TaskStatus } from "../src/types.ts";
+import type { RunnerAdapter, ScoutDraft } from "../src/types.ts";
 import { DEFAULT_RUN_CONFIG } from "../src/user-config.ts";
-import type {
-  ApplyIntegrationMode,
-  ApplyIntegrationResult,
-  DiffStatAndPatchResult,
-} from "../src/worktree.ts";
+import type { DiffStatAndPatchResult } from "../src/worktree.ts";
 
 export type { PiTroopExtensionDeps, TroopControllerLike };
 
@@ -103,12 +109,22 @@ function createDefaultDeps(): PiTroopExtensionDeps {
     registerRoles: (pi) => registerTroopRuntimeRoles(pi),
     createFleetPublisher: (sessionId) => new FleetRunsPublisher(sessionId),
     createRunner: (pi, opts) => new PiSubagentsAdapter(pi, opts),
-    startScout: (goal, opts) => TroopController.startScout(goal, opts),
-    openActive: (opts) => TroopController.openActive(opts),
+    startScout: async (goal, opts) => {
+      const res = await TroopController.startScout(goal, opts);
+      return {
+        controller: res.controller as unknown as TroopControllerLike,
+        draft: res.draft,
+      };
+    },
+    openActive: async (opts) => {
+      const ctrl = await TroopController.openActive(opts);
+      return (ctrl as unknown as TroopControllerLike | null) ?? null;
+    },
     openLatestRun: async (opts) => {
       const runs = listRuns(opts.repoRoot);
       if (runs.length === 0) return null;
-      return TroopController.openRun(runs[0].id, opts);
+      const ctrl = await TroopController.openRun(runs[0].id, opts);
+      return ctrl as unknown as TroopControllerLike;
     },
   };
 }
@@ -121,17 +137,21 @@ function formatDiffResult(res: DiffStatAndPatchResult): string {
   return parts.join("\n\n") || "(no diff)";
 }
 
-function formatApplyResult(res: ApplyIntegrationResult): string {
+function formatApplyResult(res: ApplyIntegrationResultLike): string {
   if (!res.ok) {
     return (
       res.error ?? `Failed to apply integration branch (mode: ${res.mode}).`
     );
   }
+  const strategy = resolveAppliedStrategy(res);
   const details: string[] = [];
-  if (res.branchName) details.push(`branch: ${res.branchName}`);
-  if (res.headSha) details.push(`head: ${res.headSha.slice(0, 8)}`);
+  const branch = res.targetBranch ?? res.branchName;
+  if (branch) details.push(`branch: ${branch}`);
+  const head = res.appliedHeadSha ?? res.headSha;
+  if (head) details.push(`head: ${head.slice(0, 8)}`);
+  if (res.fallbackReason) details.push(res.fallbackReason);
   const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
-  return `Applied integration branch via ${res.mode}${suffix}.`;
+  return `Applied integration branch via ${strategy}${suffix}.`;
 }
 
 function requireContractReviewDraft(
@@ -172,6 +192,8 @@ export function createPiTroopExtension(
       return;
     }
 
+    registerTroopScrollbackRenderers(pi);
+
     let rolesReg: RuntimeRolesRegistrationResult | null = null;
     let fleetPublisher: FleetRunsPublisher | null = null;
     let runner: (RunnerAdapter & { dispose?: () => void }) | null = null;
@@ -187,39 +209,7 @@ export function createPiTroopExtension(
       inFlight: boolean;
       sessionGen: number;
     } | null = null;
-    let lastObservedRunId: string | null = null;
-    let lastObservedPendingProposals = 0;
-    let lastObservedPauseKey: string | null = null;
-    let lastObservedTaskStatuses = new Map<string, TaskStatus>();
-
-    function clearPendingStartupReconcile(): void {
-      if (pendingStartupReconcile?.timer) {
-        clearTimeout(pendingStartupReconcile.timer);
-        pendingStartupReconcile.timer = null;
-      }
-      pendingStartupReconcile = null;
-    }
-
-    function syncObservedSnapshot(
-      snapshot: TroopStatusSnapshotLike | null,
-    ): void {
-      if (!snapshot) {
-        lastObservedRunId = null;
-        lastObservedPendingProposals = 0;
-        lastObservedPauseKey = null;
-        lastObservedTaskStatuses.clear();
-        return;
-      }
-      lastObservedRunId = snapshot.run.id;
-      lastObservedPendingProposals = snapshot.pendingProposalsCount ?? 0;
-      lastObservedPauseKey =
-        snapshot.run.status === "paused"
-          ? `${snapshot.run.id}:${snapshot.run.pauseReason ?? "user"}`
-          : null;
-      lastObservedTaskStatuses = new Map(
-        snapshot.tasks.map((t) => [t.id, t.status]),
-      );
-    }
+    const runAutoApplyOverrides = new Map<string, boolean>();
 
     function refreshWidget(
       ctx: ExtensionContext | null,
@@ -233,15 +223,48 @@ export function createPiTroopExtension(
       ctx.ui.setStatus(WIDGET_KEY, formatFooterStatus(snapshot));
     }
 
+    const lifecycle = new TroopLifecycleCoordinator({
+      pi,
+      refreshWidget,
+      getAutoApplyOverride: (runId) => runAutoApplyOverrides.get(runId),
+    });
+
+    function clearPendingStartupReconcile(): void {
+      if (pendingStartupReconcile?.timer) {
+        clearTimeout(pendingStartupReconcile.timer);
+        pendingStartupReconcile.timer = null;
+      }
+      pendingStartupReconcile = null;
+    }
+
     const flowHooks: ExtensionFlowHooks = {
       refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
       syncAndRefresh: (ctx, snapshot) => {
-        syncObservedSnapshot(snapshot);
+        if (snapshot && snapshot.run.status === "running") {
+          lifecycle.notifyPlanStarted(snapshot);
+        } else {
+          lifecycle.syncBaseline(snapshot, { markTerminalHandled: false });
+        }
         refreshWidget(ctx, snapshot);
       },
       clearController: (ctx) => {
         controller = null;
+        lifecycle.clearWarmState();
         refreshWidget(ctx, null);
+      },
+      onRunSettled: async (ctx, ctrl) => {
+        const finalSnap = ctrl.getSnapshot();
+        if (
+          finalSnap.run.status === "completed" ||
+          finalSnap.run.status === "failed"
+        ) {
+          await lifecycle.handleTerminal(ctrl, finalSnap, ctx, {
+            autoApplyOverride: runAutoApplyOverrides.get(finalSnap.run.id),
+          });
+          return;
+        }
+        refreshWidget(ctx, finalSnap);
+        ctx.ui.notify(formatStatusReport(finalSnap), "warning");
       },
     };
 
@@ -272,68 +295,7 @@ export function createPiTroopExtension(
     > {
       return {
         onStateChange: (snapshot) => {
-          refreshWidget(activeCtx, snapshot);
-          const sameRun = lastObservedRunId === snapshot.run.id;
-          const nextPending = snapshot.pendingProposalsCount ?? 0;
-          const prevPending = sameRun ? lastObservedPendingProposals : 0;
-          const nextPauseKey =
-            snapshot.run.status === "paused"
-              ? `${snapshot.run.id}:${snapshot.run.pauseReason ?? "user"}`
-              : null;
-
-          if (
-            sameRun &&
-            activeCtx &&
-            (snapshot.run.status === "running" ||
-              snapshot.run.status === "verifying_final")
-          ) {
-            const totalTasks = snapshot.tasks.length;
-            const integratedCount = snapshot.tasks.filter(
-              (t) => t.status === "integrated",
-            ).length;
-            for (const task of snapshot.tasks) {
-              const prevStatus = lastObservedTaskStatuses.get(task.id);
-              if (prevStatus === undefined || prevStatus === task.status) {
-                continue;
-              }
-              if (
-                task.status === "verifying" &&
-                snapshot.run.status === "running"
-              ) {
-                activeCtx.ui.notify(
-                  `Verifying task "${task.id}" (${task.title}) in merge lane...`,
-                  "info",
-                );
-              } else if (task.status === "integrated") {
-                activeCtx.ui.notify(
-                  `Integrated task "${task.id}" (${integratedCount}/${totalTasks} done)`,
-                  "info",
-                );
-              }
-            }
-          }
-
-          if (nextPending > prevPending && activeCtx) {
-            activeCtx.ui.notify(
-              `${nextPending} pending task proposal${nextPending === 1 ? "" : "s"} — use /troop proposals to review.`,
-              "info",
-            );
-          }
-
-          if (
-            nextPauseKey &&
-            nextPauseKey !== lastObservedPauseKey &&
-            (snapshot.run.pauseReason === "proposal_review" ||
-              snapshot.run.pauseReason === "contract_amendment") &&
-            activeCtx
-          ) {
-            activeCtx.ui.notify(
-              formatPauseReasonMessage(snapshot.run.pauseReason, snapshot),
-              "warning",
-            );
-          }
-
-          syncObservedSnapshot(snapshot);
+          lifecycle.handleStateChange(controller, snapshot, activeCtx);
         },
         onAlert: (message, level) => {
           activeCtx?.ui.notify(message, level);
@@ -396,22 +358,25 @@ export function createPiTroopExtension(
         uiCtx.ui.setWidget(WIDGET_KEY, undefined);
         uiCtx.ui.setStatus(WIDGET_KEY, undefined);
       }
-      syncObservedSnapshot(null);
+      runAutoApplyOverrides.clear();
+      lifecycle.reset();
       activeCtx = null;
     }
 
     async function ensureController(
-      ctx: ExtensionCommandContext,
-      opts?: { allowTerminal?: boolean },
+      ctx: ExtensionContext,
+      opts?: { allowTerminal?: boolean; silent?: boolean },
     ): Promise<TroopControllerLike | null> {
       if (controller) return controller;
       ensureSessionServices(ctx);
       const repoRoot = deps.resolveRepoRoot(ctx.cwd);
       if (!repoRoot || !runner) {
-        ctx.ui.notify(
-          "No active pi-troop run (not inside a Git repository).",
-          "warning",
-        );
+        if (!opts?.silent) {
+          ctx.ui.notify(
+            "No active pi-troop run (not inside a Git repository).",
+            "warning",
+          );
+        }
         return null;
       }
       const openOpts: TroopControllerOptions = {
@@ -425,18 +390,20 @@ export function createPiTroopExtension(
         opened = await deps.openLatestRun(openOpts);
       }
       if (!opened) {
-        ctx.ui.notify(
-          opts?.allowTerminal
-            ? "No pi-troop runs found in this repository. Start one with /troop plan <goal> or /troop run <goal>."
-            : "No active pi-troop run. Start one with /troop plan <goal> or /troop run <goal>.",
-          "warning",
-        );
+        if (!opts?.silent) {
+          ctx.ui.notify(
+            opts?.allowTerminal
+              ? 'No pi-troop runs found in this repository. Start one with /troop "<goal>".'
+              : 'No active pi-troop run. Start one with /troop "<goal>".',
+            "warning",
+          );
+        }
         return null;
       }
       clearPendingStartupReconcile();
       controller = opened;
       const snap = controller.getSnapshot();
-      syncObservedSnapshot(snap);
+      lifecycle.syncBaseline(snap);
       if (snap.run.status !== "aborted" && snap.run.status !== "failed") {
         refreshWidget(ctx, snap);
       }
@@ -505,7 +472,7 @@ export function createPiTroopExtension(
         if (opened) {
           controller = opened;
           const snap = opened.getSnapshot();
-          syncObservedSnapshot(snap);
+          lifecycle.syncBaseline(snap);
           refreshWidget(ctx, snap);
           if (
             snap.run.status === "paused" &&
@@ -564,6 +531,335 @@ export function createPiTroopExtension(
       }
     }
 
+    async function executeUndo(
+      ctx: ExtensionContext,
+      ctrl: TroopControllerLike,
+    ): Promise<void> {
+      const snap = ctrl.getSnapshot();
+      if (typeof ctrl.undo !== "function") {
+        ctx.ui.notify(
+          "Undo is not supported by this controller instance.",
+          "error",
+        );
+        return;
+      }
+      const res = await ctrl.undo();
+      if (!res.ok) {
+        const manual = res.manualCommand
+          ? `\nManual command: ${res.manualCommand}`
+          : "";
+        ctx.ui.notify(
+          `Could not undo run ${snap.run.id}: ${res.error ?? "preconditions not met"}.${manual}`,
+          "warning",
+        );
+        return;
+      }
+      lifecycle.emitUndoMilestone(snap.run.id, res);
+      refreshWidget(ctx, null);
+      const fromShort = res.revertedFromSha?.slice(0, 8) ?? "unknown";
+      const toShort = res.restoredHeadSha?.slice(0, 8) ?? "unknown";
+      ctx.ui.notify(
+        `Reverted swarm wave ${snap.run.id}${res.branchName ? ` on ${res.branchName}` : ""} (${fromShort} -> ${toShort}).`,
+        "info",
+      );
+    }
+
+    async function executeStop(
+      ctx: ExtensionContext,
+      ctrl: TroopControllerLike,
+      force: boolean,
+    ): Promise<void> {
+      const snap = ctrl.getSnapshot();
+      const isTerminal =
+        snap.run.status === "completed" ||
+        snap.run.status === "failed" ||
+        snap.run.status === "aborted";
+      if (!isTerminal) {
+        await ctrl.abort();
+      }
+      if (force) {
+        try {
+          await ctrl.clean({ deleteBranches: true });
+        } catch {
+          // Best-effort forced cleanup.
+        }
+      }
+      controller = null;
+      lifecycle.clearWarmState();
+      refreshWidget(ctx, null);
+      ctx.ui.notify(
+        `Stopped pi-troop run ${snap.run.id}${force ? " (cleaned worktrees & branches)" : ""}.`,
+        "warning",
+      );
+    }
+
+    async function executeApply(
+      ctx: ExtensionContext,
+      ctrl: TroopControllerLike,
+      requestedMode?: ApplyIntegrationModeWithAuto,
+      requestedBranchName?: string,
+    ): Promise<void> {
+      let mode = requestedMode;
+      let branchName = requestedBranchName;
+      if (!mode) {
+        if (ctx.hasUI) {
+          const selected = await ctx.ui.select("Apply integration branch", [
+            "auto",
+            "ff",
+            "merge",
+            "cherry-pick",
+            "branch",
+          ]);
+          if (!selected) return;
+          mode = selected as ApplyIntegrationModeWithAuto;
+        } else {
+          mode = "ff";
+        }
+      }
+      if (mode === "branch" && !branchName && ctx.hasUI) {
+        const entered = await ctx.ui.input(
+          "Target branch name",
+          "review/troop-result",
+        );
+        if (!entered || !entered.trim()) return;
+        branchName = entered.trim();
+      }
+
+      const snap = ctrl.getSnapshot();
+      const res =
+        mode === "auto"
+          ? await applyAutoWithFallback(ctrl)
+          : await ctrl.apply(mode, branchName);
+
+      if (res.ok) {
+        const strategy = resolveAppliedStrategy(res);
+        if (strategy === "ff" || strategy === "merge") {
+          lifecycle.setLandingState({
+            runId: snap.run.id,
+            status: "applied",
+            strategyUsed: strategy,
+            targetBranch: res.targetBranch ?? res.branchName,
+            preApplyHeadSha: res.preApplyHeadSha ?? snap.run.baseCommit,
+            appliedHeadSha:
+              res.appliedHeadSha ??
+              res.headSha ??
+              snap.run.expectedIntegrationSha,
+          });
+        } else if (strategy === "branch") {
+          lifecycle.setLandingState({
+            runId: snap.run.id,
+            status: "fallback_branch",
+            strategyUsed: "branch",
+            branchName: res.branchName ?? branchName ?? snap.run.integrationBranch,
+            fallbackReason: res.fallbackReason,
+            appliedHeadSha: res.appliedHeadSha ?? res.headSha,
+          });
+        }
+      }
+
+      ctx.ui.notify(formatApplyResult(res), res.ok ? "info" : "error");
+    }
+
+    async function startFollowupRun(
+      ctx: ExtensionContext,
+      message: string,
+    ): Promise<{ runId: string; status: string; taskCount: number }> {
+      activeCtx = ctx;
+      ensureSessionServices(ctx);
+      const repoRoot = deps.resolveRepoRoot(ctx.cwd);
+      if (!repoRoot) {
+        throw new Error(
+          "pi-troop requires a Git repository (could not resolve repo root from cwd).",
+        );
+      }
+      if (!rolesReg?.ok || !runner) {
+        throw new Error(
+          rolesReg?.error?.message ??
+            "pi-subagents runtime roles unavailable",
+        );
+      }
+
+      const prevWarm = lifecycle.getWarmSnapshot();
+      if (controller) {
+        const prevStatus = controller.getSnapshot().run.status;
+        if (
+          prevStatus !== "completed" &&
+          prevStatus !== "failed" &&
+          prevStatus !== "aborted"
+        ) {
+          throw new Error(
+            `Cannot start a follow-up swarm while run ${controller.getSnapshot().run.id} is "${prevStatus}". Steer the active run or stop it first.`,
+          );
+        }
+        await controller.shutdown();
+        controller = null;
+      }
+
+      // Enforce two-tier untrusted project shell command trust checks.
+      const mergedConfig = await resolveRunEffectiveOverrides(
+        ctx,
+        repoRoot,
+        {},
+        deps.userConfigOpts,
+      );
+
+      const goal =
+        prevWarm && prevWarm.run.goal
+          ? `Follow-up to "${prevWarm.run.goal}": ${message}`
+          : message;
+
+      const { controller: startedCtrl, draft } = await deps.startScout(goal, {
+        repoRoot,
+        cwd: ctx.cwd,
+        runner,
+        config: mergedConfig,
+        ...makeControllerCallbacks(),
+      });
+      clearPendingStartupReconcile();
+      controller = startedCtrl;
+      const initialSnap = startedCtrl.getSnapshot();
+      lifecycle.beginNewRun(initialSnap.run.id);
+      runAutoApplyOverrides.set(
+        initialSnap.run.id,
+        mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
+      );
+      lifecycle.syncBaseline(initialSnap);
+
+      await startedCtrl.approveAndFreeze(draft);
+      const startedSnap = startedCtrl.getSnapshot();
+      lifecycle.notifyPlanStarted(startedSnap);
+      refreshWidget(ctx, startedSnap);
+      return {
+        runId: startedSnap.run.id,
+        status: startedSnap.run.status,
+        taskCount: startedSnap.tasks.length,
+      };
+    }
+
+    registerTroopOrchestratorHooksAndTools(pi, {
+      getActiveOrWarmSnapshot: () => {
+        if (controller) {
+          return controller.getSnapshot();
+        }
+        return lifecycle.getWarmSnapshot();
+      },
+      getLandingState: () => lifecycle.getLandingState(),
+      recordLandingState: (state) => lifecycle.setLandingState(state),
+      getController: (ctx, opts) => {
+        activeCtx = ctx;
+        return ensureController(ctx, { ...opts, silent: true });
+      },
+      refreshWidget: (ctx, snapshot) => refreshWidget(ctx, snapshot),
+      syncAndRefresh: (ctx, snapshot) => {
+        if (snapshot && snapshot.run.status === "running") {
+          lifecycle.notifyPlanStarted(snapshot);
+        } else {
+          lifecycle.syncBaseline(snapshot, { markTerminalHandled: false });
+        }
+        refreshWidget(ctx, snapshot);
+      },
+      clearController: (ctx) => {
+        controller = null;
+        lifecycle.clearWarmState();
+        refreshWidget(ctx, null);
+      },
+      startFollowupRun,
+      emitUndoMilestone: (runId, res) =>
+        lifecycle.emitUndoMilestone(runId, res),
+    });
+
+    async function runBareTroopHub(ctx: ExtensionCommandContext): Promise<void> {
+      if (!ctx.hasUI) {
+        ctx.ui.notify(formatHelpText(), "info");
+        return;
+      }
+      const ctrl = await ensureController(ctx, {
+        allowTerminal: true,
+        silent: true,
+      });
+      if (!ctrl) {
+        ctx.ui.notify(formatHelpText(), "info");
+        return;
+      }
+
+      const snap = ctrl.getSnapshot();
+      const landing = lifecycle.getLandingState();
+      const options: string[] = ["Status", "Diff"];
+      if (snap.run.status === "paused") {
+        options.push("Resume");
+      } else if (
+        snap.run.status === "running" ||
+        snap.run.status === "verifying_final"
+      ) {
+        options.push("Pause");
+      }
+      if (snap.run.status === "completed") {
+        const isApplied =
+          (landing?.runId === snap.run.id && landing.status === "applied") ||
+          Boolean(snap.run.appliedHeadSha);
+        if (isApplied) {
+          options.push("Undo");
+        } else {
+          options.push("Apply");
+        }
+      }
+      if (snap.run.status !== "aborted") {
+        options.push("Stop");
+      }
+      options.push("Configure", "Help");
+
+      const choice = await ctx.ui.select(
+        `pi-troop [${snap.run.id}: ${snap.run.status}]`,
+        options,
+      );
+      if (!choice) return;
+
+      switch (choice) {
+        case "Status":
+          refreshWidget(ctx, snap);
+          ctx.ui.notify(formatStatusReport(snap), "info");
+          return;
+        case "Diff": {
+          const diffOut = await ctrl.diff();
+          ctx.ui.notify(formatDiffResult(diffOut), "info");
+          return;
+        }
+        case "Pause":
+          await ctrl.pause({ stopActive: false, reason: "user" });
+          refreshWidget(ctx, ctrl.getSnapshot());
+          ctx.ui.notify(
+            `Pausing run ${snap.run.id} (draining active workers).`,
+            "info",
+          );
+          return;
+        case "Resume":
+          await ctrl.resume({});
+          refreshWidget(ctx, ctrl.getSnapshot());
+          ctx.ui.notify(`Resumed run ${snap.run.id}.`, "info");
+          return;
+        case "Apply":
+          await executeApply(ctx, ctrl, "auto");
+          return;
+        case "Undo":
+          await executeUndo(ctx, ctrl);
+          return;
+        case "Stop":
+          await executeStop(ctx, ctrl, false);
+          return;
+        case "Configure":
+          await handleConfigureCommand(
+            ctx,
+            { kind: "configure", action: "wizard" },
+            deps.resolveRepoRoot(ctx.cwd),
+            deps.userConfigOpts,
+          );
+          return;
+        case "Help":
+          ctx.ui.notify(formatHelpText(), "info");
+          return;
+      }
+    }
+
     pi.on("session_start", async (_event, ctx: ExtensionContext) => {
       if (activeCtx !== null) {
         await teardownSession(activeCtx);
@@ -608,7 +904,17 @@ export function createPiTroopExtension(
       },
       async handler(args: string, ctx: ExtensionCommandContext) {
         activeCtx = ctx;
-        const cmd = parseTroopCommand(args);
+        const trimmedArgs = args.trim();
+        if (trimmedArgs.length === 0) {
+          try {
+            await runBareTroopHub(ctx);
+          } catch (err) {
+            ctx.ui.notify(`pi-troop error: ${formatError(err)}`, "error");
+          }
+          return;
+        }
+
+        const cmd = parseTroopCommand(trimmedArgs);
 
         if (cmd.kind === "error") {
           ctx.ui.notify(cmd.message, "error");
@@ -616,7 +922,7 @@ export function createPiTroopExtension(
         }
 
         if (cmd.kind === "help") {
-          ctx.ui.notify(formatHelpText(), "info");
+          ctx.ui.notify(formatHelpText({ all: cmd.all }), "info");
           return;
         }
 
@@ -689,7 +995,13 @@ export function createPiTroopExtension(
             );
             clearPendingStartupReconcile();
             controller = startedCtrl;
-            flowHooks.syncAndRefresh(ctx, startedCtrl.getSnapshot());
+            const startedSnap = startedCtrl.getSnapshot();
+            lifecycle.beginNewRun(startedSnap.run.id);
+            runAutoApplyOverrides.set(
+              startedSnap.run.id,
+              mergedConfig.autoApply ?? DEFAULT_RUN_CONFIG.autoApply,
+            );
+            flowHooks.syncAndRefresh(ctx, startedSnap);
 
             await runContractReviewGate(
               ctx,
@@ -712,6 +1024,8 @@ export function createPiTroopExtension(
             cmd.kind === "logs" ||
             cmd.kind === "diff" ||
             cmd.kind === "apply" ||
+            cmd.kind === "undo" ||
+            cmd.kind === "stop" ||
             cmd.kind === "clean";
           const ctrl = await ensureController(ctx, { allowTerminal });
           if (!ctrl) return;
@@ -750,7 +1064,7 @@ export function createPiTroopExtension(
               const nextSnap = ctrl.getSnapshot();
               flowHooks.syncAndRefresh(ctx, nextSnap);
               ctx.ui.notify(
-                `Swarm ${nextSnap.run.id} approved and running. Use /troop status or /troop pause to monitor.`,
+                `Swarm ${nextSnap.run.id} approved and running. Milestones will stream into chat and changes will auto-apply on completion.`,
                 "info",
               );
               break;
@@ -786,33 +1100,17 @@ export function createPiTroopExtension(
             }
 
             case "apply": {
-              let mode = cmd.mode;
-              let branchName = cmd.branchName;
-              if (!mode) {
-                if (ctx.hasUI) {
-                  const selected = await ctx.ui.select(
-                    "Apply integration branch",
-                    ["ff", "merge", "cherry-pick", "branch"],
-                  );
-                  if (!selected) return;
-                  mode = selected as ApplyIntegrationMode;
-                } else {
-                  mode = "ff";
-                }
-              }
-              if (mode === "branch" && !branchName && ctx.hasUI) {
-                const entered = await ctx.ui.input(
-                  "Target branch name",
-                  "review/troop-result",
-                );
-                if (!entered || !entered.trim()) return;
-                branchName = entered.trim();
-              }
-              const res = await ctrl.apply(mode, branchName);
-              ctx.ui.notify(
-                formatApplyResult(res),
-                res.ok ? "info" : "error",
-              );
+              await executeApply(ctx, ctrl, cmd.mode, cmd.branchName);
+              break;
+            }
+
+            case "undo": {
+              await executeUndo(ctx, ctrl);
+              break;
+            }
+
+            case "stop": {
+              await executeStop(ctx, ctrl, cmd.force);
               break;
             }
 
@@ -959,12 +1257,19 @@ export function createPiTroopExtension(
             }
 
             case "steer": {
-              await ctrl.steerTask(cmd.taskId, cmd.message);
+              const steerRes = (await ctrl.steerTask(
+                cmd.taskId,
+                cmd.message,
+              )) as SteerTaskResultLike | void;
               flowHooks.syncAndRefresh(ctx, ctrl.getSnapshot());
-              ctx.ui.notify(
-                `Sent live steer message to running task ${cmd.taskId}.`,
-                "info",
-              );
+              const mode = steerRes?.mode ?? "live";
+              const msg =
+                mode === "retry_with_note"
+                  ? `Scheduled retry with steering note for task ${cmd.taskId}.`
+                  : mode === "queued_note"
+                    ? `Queued steering note for task ${cmd.taskId}.`
+                    : `Sent live steer message to running task ${cmd.taskId}.`;
+              ctx.ui.notify(msg, "info");
               break;
             }
 

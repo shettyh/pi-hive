@@ -1,4 +1,9 @@
-export type { TroopStatusSnapshot } from "./types.ts";
+export type {
+  SteerTaskResult,
+  TroopCompletionSummary,
+  TroopStatusSnapshot,
+  UndoApplyResult,
+} from "./types.ts";
 export { TroopController } from "./controller/controller.ts";
 export type {
   AddTaskInput,
@@ -8,6 +13,7 @@ export type {
   CleanOptions,
   PauseOptions,
   ResumeOptions,
+  RetryTaskOptions,
   SkipTaskOptions,
   TroopControllerOptions,
 } from "./controller/types.ts";

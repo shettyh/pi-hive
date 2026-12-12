@@ -1,4 +1,7 @@
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionCommandContext,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import {
   formatEffectiveConfig,
   formatUntrustedProjectCommandsDetails,
@@ -154,7 +157,7 @@ function choicesForSpec(spec: ConfigFieldSpec): readonly string[] | undefined {
 }
 
 export async function resolveRunEffectiveOverrides(
-  ctx: ExtensionCommandContext,
+  ctx: ExtensionContext,
   repoRoot: string,
   cliOverrides: Partial<RunConfig>,
   userConfigOpts?: UserConfigOptions,
@@ -266,19 +269,20 @@ async function runConfigureWizard(
       );
       if (!modelChoice || modelChoice === "Cancel") continue;
 
+      let modelChanged = false;
       if (modelChoice === inheritModelOpt) {
         updated = unsetPersistedConfigKey(updated, modelKey);
+        modelChanged = curModel !== undefined;
       } else if (modelChoice === customModelOpt) {
         const rawModel = await ctx.ui.input(
-          `Enter ${prefix} model (e.g. provider/model or provider/model:high, or inherit)`,
+          `Enter ${prefix} model (e.g. provider/model or provider/model:high; blank keeps ${curModel ?? "inherit"})`,
           curModel ?? "",
         );
         if (rawModel === undefined) continue;
-        if (rawModel.trim().length === 0) {
-          updated = unsetPersistedConfigKey(updated, modelKey);
-        } else {
+        if (rawModel.trim().length > 0) {
           try {
             updated = setPersistedConfigKey(updated, modelKey, rawModel);
+            modelChanged = true;
           } catch (err) {
             ctx.ui.notify(formatError(err), "error");
             continue;
@@ -286,6 +290,7 @@ async function runConfigureWizard(
         }
       } else if (modelChoice !== keepModelOpt) {
         updated = setPersistedConfigKey(updated, modelKey, modelChoice);
+        modelChanged = true;
       }
 
       const nextThinking = getPersistedConfigValue(updated, thinkingKey) as
@@ -302,7 +307,16 @@ async function runConfigureWizard(
           "Cancel",
         ],
       );
-      if (!thinkingChoice || thinkingChoice === "Cancel") continue;
+      if (!thinkingChoice || thinkingChoice === "Cancel") {
+        if (modelChanged) {
+          const saved = access.save(scope, updated);
+          ctx.ui.notify(
+            `Saved ${prefix} model settings to ${saved} (thinking level unchanged).`,
+            "info",
+          );
+        }
+        continue;
+      }
 
       if (thinkingChoice === inheritThinkingOpt) {
         updated = unsetPersistedConfigKey(updated, thinkingKey);
