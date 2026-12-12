@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveRunConfig } from "../src/config.ts";
+import { truncateAtWordBoundary } from "../src/controller/bridge-host.ts";
 import { computeUnifiedDiff } from "../src/diff-util.ts";
 import {
   CONTRACT_AMENDMENT_DRAFT_JSON_SCHEMA,
@@ -966,5 +967,25 @@ describe("Phase 2 amendment scout schema, prompt builder, and draft validation",
         res.errors.some((e) => e.includes('Duplicate staleTaskDispositions entry for taskId "t1"')),
       );
     }
+  });
+});
+
+describe("truncateAtWordBoundary (contract_blocker alert formatting)", () => {
+  it("collapses whitespace/newlines and leaves short text untouched", () => {
+    assert.equal(truncateAtWordBoundary("  hello\n\n  world\t! "), "hello world !");
+    assert.equal(truncateAtWordBoundary("exact", 5), "exact");
+  });
+
+  it("truncates long summaries at a word boundary with ellipsis and falls back cleanly on unbroken tokens", () => {
+    const text =
+      "Contract section 2 omits the authentication header format required by sync-server endpoints";
+    const truncated = truncateAtWordBoundary(text, 45);
+    assert.ok(truncated.length <= 45);
+    assert.equal(truncated, "Contract section 2 omits the authentication…");
+
+    const unbroken = "a".repeat(300);
+    const hardTrunc = truncateAtWordBoundary(unbroken, 40);
+    assert.equal(hardTrunc.length, 40);
+    assert.ok(hardTrunc.endsWith("…"));
   });
 });

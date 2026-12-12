@@ -126,8 +126,11 @@ export function buildScoutPrompt(input: ScoutPromptInput): string {
       (t) =>
         `- ${t.id}: "${t.title}" | owned: ${t.ownedPaths.join(", ")} | deps: ${t.dependsOn.join(", ") || "none"}`,
     );
+    const setupLine = input.priorDraft.suggestedWorktreeSetupCommand?.trim()
+      ? `\n- Worktree setup: ${JSON.stringify(input.priorDraft.suggestedWorktreeSetupCommand.trim())}`
+      : "";
     sections.push(
-      `## Prior Draft Summary\n- Recommended: ${input.priorDraft.swarmRecommendation.recommended} (${input.priorDraft.swarmRecommendation.rationale})\n- Per-merge verify: ${JSON.stringify(input.priorDraft.suggestedPerMergeVerifyCommands)}\n- Final verify: ${JSON.stringify(input.priorDraft.suggestedFinalVerifyCommands)}\n- Tasks:\n${priorTaskLines.join("\n") || "(none)"}`,
+      `## Prior Draft Summary\n- Recommended: ${input.priorDraft.swarmRecommendation.recommended} (${input.priorDraft.swarmRecommendation.rationale})\n- Per-merge verify: ${JSON.stringify(input.priorDraft.suggestedPerMergeVerifyCommands)}\n- Final verify: ${JSON.stringify(input.priorDraft.suggestedFinalVerifyCommands)}${setupLine}\n- Tasks:\n${priorTaskLines.join("\n") || "(none)"}`,
     );
   }
 

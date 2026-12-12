@@ -208,6 +208,11 @@ describe("JSON schemas & system prompts", () => {
   it("includes key RFC-0001 guardrails in role system prompts", () => {
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /Wave-0/i);
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /swarmRecommendation/);
+    assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /suggestedWorktreeSetupCommand/);
+    assert.match(
+      TROOP_SCOUT_SYSTEM_PROMPT,
+      /suggestedWorktreeSetupCommand[\s\S]*npm --prefix[\s\S]*package-lock\.json[\s\S]*pnpm-workspace\.yaml/,
+    );
     assert.match(TROOP_SCOUT_SYSTEM_PROMPT, /suggestedPreserveVerifyCachePaths/);
     assert.match(
       TROOP_SCOUT_SYSTEM_PROMPT,
@@ -569,11 +574,22 @@ describe("Prompt builders & retry packet preservation", () => {
 
     const revised = buildScoutPrompt({
       goal: "Add caching layer",
-      priorDraft: makeValidScoutDraft(),
+      priorDraft: makeValidScoutDraft({
+        suggestedWorktreeSetupCommand: "npm --prefix sync-server ci",
+      }),
       feedback: "Split t1 into read and write tasks",
     });
     assert.match(revised, /Prior Draft Summary/);
+    assert.match(revised, /Worktree setup: "npm --prefix sync-server ci"/);
     assert.match(revised, /Split t1 into read and write tasks/);
+
+    const revisedWithoutSetup = buildScoutPrompt({
+      goal: "Add caching layer",
+      priorDraft: makeValidScoutDraft({
+        suggestedWorktreeSetupCommand: undefined,
+      }),
+    });
+    assert.doesNotMatch(revisedWithoutSetup, /Worktree setup:/);
 
     const diagnosed = buildScoutPrompt({
       goal: "Add caching layer",

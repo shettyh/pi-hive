@@ -21,7 +21,7 @@ import type {
   TaskNode,
   VerifierVerdict,
 } from "../types.ts";
-import { attemptRef, taskBranch } from "../worktree.ts";
+import { attemptRef, taskBranch, taskRef } from "../worktree.ts";
 import {
   nextAttemptNumber,
   nowIso,
@@ -186,10 +186,7 @@ export async function recordContractBlockedLocked(
       reason: "contract_blocked_zero_unmerged",
     });
   }
-  host.initiateDrainPauseLocked(
-    "contract_amendment",
-    `Task "${task.id}" reported contract_blocker`,
-  );
+  host.initiateDrainPauseLocked("contract_amendment");
 }
 
 export function enqueueCompletedWorkerForMergeLocked(
@@ -536,6 +533,21 @@ async function dispatchSingleWorkerLocked(
       integrationSha,
     );
     if (adv.advanced) attemptBaseSha = adv.headSha;
+  } else if (!wasLeased && !task.attemptBaseSha) {
+    const resolvedIntegration =
+      (await host.worktree.resolveRef(`${integrationSha}^{commit}`)) ??
+      integrationSha;
+    const currentBranchSha = await host.worktree.resolveRef(
+      taskRef(host.runId, task.id),
+    );
+    if (currentBranchSha !== resolvedIntegration) {
+      await host.worktree.rollbackWorkerWorktree(
+        host.runId,
+        task.id,
+        resolvedIntegration,
+      );
+    }
+    attemptBaseSha = resolvedIntegration;
   } else if (!task.attemptBaseSha) {
     attemptBaseSha = integrationSha;
   }
@@ -548,9 +560,20 @@ async function dispatchSingleWorkerLocked(
     signal: host.getVerifyAbortSignal(),
   });
   if (prov.strategy === "blocked") {
-    throw new Error(
-      prov.error ?? `Dependency provisioning blocked for task "${task.id}"`,
-    );
+    const baseReason =
+      prov.error ?? `Dependency provisioning blocked for task "${task.id}"`;
+    const msg = baseReason.includes("/troop resume --worktree-setup")
+      ? `Task "${task.id}": ${baseReason}`
+      : `Task "${task.id}": ${baseReason}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+    host.setLastDiagnostic(msg);
+    host.appendAudit({
+      type: "error",
+      scope: "worktree_setup",
+      taskId: task.id,
+      message: msg,
+    });
+    host.initiateDrainPauseLocked("setup_required", msg);
+    return;
   }
   if (prov.warning) {
     host.emitAlert(prov.warning, "warning");

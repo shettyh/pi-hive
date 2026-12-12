@@ -47,6 +47,13 @@ export interface DependencyTrapReport {
   reasons: string[];
 }
 
+export interface DependencyPreFlightResult {
+  blocked: boolean;
+  traps: DependencyTrapReport;
+  existingNodeModules: string[];
+  reason?: string;
+}
+
 export interface ProvisionDepsOptions {
   baseCommit?: string;
   targetSha?: string;

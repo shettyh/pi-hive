@@ -3,6 +3,7 @@ import path from "node:path";
 import { assertValidId, sha256 } from "../config.ts";
 import type { RunConfig } from "../types.ts";
 import {
+  checkDependencyProvisioningPreFlight,
   detectDependencyTraps,
   hasDependencyManifestDivergence,
   isPreservableVerifyCachePath,
@@ -39,6 +40,7 @@ import {
   type ApplyIntegrationResult,
   type CreateCandidateCommitOptions,
   type CreateCandidateCommitResult,
+  type DependencyPreFlightResult,
   type DependencyTrapReport,
   type DiffStatAndPatchResult,
   type InScopeEntry,
@@ -599,6 +601,16 @@ export class WorktreeManager {
     >,
   ): Promise<DependencyTrapReport> {
     return detectDependencyTraps(this, opts);
+  }
+
+  checkDependencyProvisioningPreFlight(
+    config: Pick<RunConfig, "worktreeSetupCommand" | "worktreeNodeModulesMode">,
+    opts?: Pick<
+      ProvisionDepsOptions,
+      "baseCommit" | "targetSha" | "taskOwnedPaths"
+    >,
+  ): Promise<DependencyPreFlightResult> {
+    return checkDependencyProvisioningPreFlight(this, config, opts);
   }
 
   provisionWorktreeDeps(
