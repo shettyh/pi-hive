@@ -25,11 +25,15 @@ import {
 import {
   DEFAULT_GIT_MAX_BUFFER,
   DEPENDENCY_MANIFEST_NAMES,
+  type DependencyPreFlightResult,
   type DependencyTrapReport,
   type ProvisionDepsOptions,
   type ProvisionDepsResult,
   type ResetVerifyWorktreeOptions,
 } from "./types.ts";
+
+const SETUP_RECOVERY_HINT =
+  'Configure worktreeSetupCommand (e.g., via /troop resume --worktree-setup "<cmd>" or /troop configure set worktreeSetupCommand "<cmd>" --project).';
 
 export interface WorktreeDepsHost {
   readonly repoRoot: string;
@@ -44,25 +48,145 @@ export interface WorktreeDepsHost {
   deleteSyntheticPaths(worktreePath: string, paths: readonly string[]): void;
 }
 
-function candidateNodeModulesRelPaths(subdirPrefix: string): string[] {
-  const rels = ["node_modules"];
-  if (subdirPrefix) {
-    rels.push(`${subdirPrefix}/node_modules`);
+function hasIgnoredManifestSegment(relPath: string): boolean {
+  const segments = relPath.split("/");
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (lower === "node_modules" || lower === ".git" || lower === ".pi") {
+      return true;
+    }
   }
-  return rels;
+  return false;
+}
+
+function dirOfRelPath(relPath: string): string {
+  const norm = normalizePosixRelPath(relPath);
+  if (!norm) return "";
+  const dir = path.posix.dirname(norm);
+  return dir === "." ? "" : dir;
+}
+
+function normalizeDirKey(dir: string, caseInsensitive: boolean): string {
+  const norm = normalizePosixRelPath(dir);
+  return caseInsensitive ? norm.toLowerCase() : norm;
+}
+
+async function listTrackedFiles(cwd: string): Promise<string[]> {
+  const res = await gitExec(cwd, ["ls-files", "-z"], { allowFailure: true });
+  if (res.code !== 0 || !res.stdout) return [];
+  const out: string[] = [];
+  for (const raw of res.stdout.split("\0")) {
+    if (!raw) continue;
+    const norm = normalizePosixRelPath(raw);
+    if (norm) out.push(norm);
+  }
+  return out;
+}
+
+async function discoverCandidateNodeModulesRelPaths(
+  baseDir: string,
+  subdirPrefix: string,
+  caseInsensitive: boolean,
+  trackedFiles?: readonly string[],
+): Promise<string[]> {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (rel: string): void => {
+    const norm = normalizePosixRelPath(rel);
+    if (!norm || norm.startsWith("..") || path.isAbsolute(norm)) return;
+    if (!isWithinDirectory(path.resolve(baseDir, norm), baseDir)) return;
+    const key = caseInsensitive ? norm.toLowerCase() : norm;
+    if (seen.has(key)) return;
+    seen.add(key);
+    ordered.push(norm);
+  };
+
+  addCandidate("node_modules");
+  if (subdirPrefix) {
+    addCandidate(`${subdirPrefix}/node_modules`);
+  }
+
+  const files = trackedFiles ?? (await listTrackedFiles(baseDir));
+  const discovered: string[] = [];
+  for (const file of files) {
+    if (hasIgnoredManifestSegment(file)) continue;
+    if (!isDependencyManifestPath(file, caseInsensitive)) continue;
+    const dir = dirOfRelPath(file);
+    discovered.push(dir ? `${dir}/node_modules` : "node_modules");
+  }
+  discovered.sort();
+  for (const rel of discovered) {
+    addCandidate(rel);
+  }
+
+  return ordered;
 }
 
 async function existingRepoNodeModulesRelPaths(
   repoRoot: string,
   subdirPrefix: string,
+  caseInsensitive: boolean,
+  trackedFiles?: readonly string[],
 ): Promise<string[]> {
+  const candidates = await discoverCandidateNodeModulesRelPaths(
+    repoRoot,
+    subdirPrefix,
+    caseInsensitive,
+    trackedFiles,
+  );
   const out: string[] = [];
-  for (const rel of candidateNodeModulesRelPaths(subdirPrefix)) {
-    if (await pathExists(path.join(repoRoot, rel))) {
+  for (const rel of candidates) {
+    const full = path.resolve(repoRoot, rel);
+    if (!isWithinDirectory(full, repoRoot)) continue;
+    if (await pathExists(full)) {
       out.push(rel);
     }
   }
   return out;
+}
+
+function isDirRelatedToNodeModules(
+  manifestDir: string,
+  nmDirKeys: ReadonlySet<string>,
+  caseInsensitive: boolean,
+): boolean {
+  if (nmDirKeys.size === 0) return true;
+  const dirKey = normalizeDirKey(manifestDir, caseInsensitive);
+  for (const nmDir of nmDirKeys) {
+    if (dirKey === nmDir) return true;
+    if (dirKey === "" || nmDir === "") return true;
+    if (dirKey.startsWith(`${nmDir}/`) || nmDir.startsWith(`${dirKey}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function findDivergedDependencyManifests(
+  repoRoot: string,
+  caseInsensitive: boolean,
+  baseSha: string,
+  targetSha: string,
+): Promise<string[]> {
+  const res = await gitExec(
+    repoRoot,
+    ["diff", "--name-only", "-z", `${baseSha}..${targetSha}`],
+    { allowFailure: true },
+  );
+  if (res.code !== 0) return [];
+  const diverged: string[] = [];
+  for (const raw of res.stdout.split("\0")) {
+    if (!raw) continue;
+    const file = normalizePosixRelPath(raw);
+    if (
+      file &&
+      !hasIgnoredManifestSegment(file) &&
+      isDependencyManifestPath(file, caseInsensitive)
+    ) {
+      diverged.push(file);
+    }
+  }
+  return diverged;
 }
 
 export async function hasDependencyManifestDivergence(
@@ -71,18 +195,13 @@ export async function hasDependencyManifestDivergence(
   baseSha: string,
   targetSha: string,
 ): Promise<boolean> {
-  const res = await gitExec(
+  const diverged = await findDivergedDependencyManifests(
     repoRoot,
-    ["diff", "--name-only", "-z", `${baseSha}..${targetSha}`],
-    { allowFailure: true },
+    caseInsensitive,
+    baseSha,
+    targetSha,
   );
-  if (res.code !== 0) return false;
-  for (const file of res.stdout.split("\0")) {
-    if (file && isDependencyManifestPath(file, caseInsensitive)) {
-      return true;
-    }
-  }
-  return false;
+  return diverged.length > 0;
 }
 
 async function hasWorkspaceSymlinksInNodeModules(
@@ -96,6 +215,7 @@ async function hasWorkspaceSymlinksInNodeModules(
     return null;
   }
 
+  const repoReal = canonicalKey(repoRoot);
   const nmReal = canonicalKey(nodeModulesDir);
   const checkSymlink = async (entryPath: string): Promise<string | null> => {
     let resolvedTarget: string;
@@ -110,10 +230,10 @@ async function hasWorkspaceSymlinksInNodeModules(
       }
     }
     if (
-      isWithinDirectory(resolvedTarget, repoRoot) &&
+      isWithinDirectory(resolvedTarget, repoReal) &&
       !isWithinDirectory(resolvedTarget, nmReal)
     ) {
-      return `${path.relative(repoRoot, entryPath)} -> ${path.relative(repoRoot, resolvedTarget)}`;
+      return `${path.relative(repoReal, entryPath)} -> ${path.relative(repoReal, resolvedTarget)}`;
     }
     return null;
   };
@@ -141,75 +261,101 @@ async function hasWorkspaceSymlinksInNodeModules(
   return null;
 }
 
-export async function detectDependencyTraps(
+async function detectDependencyTrapsInternal(
   host: Pick<WorktreeDepsHost, "repoRoot" | "subdirPrefix" | "caseInsensitive">,
-  opts?: Pick<
-    ProvisionDepsOptions,
-    "baseCommit" | "targetSha" | "taskOwnedPaths"
-  >,
+  opts:
+    | Pick<ProvisionDepsOptions, "baseCommit" | "targetSha" | "taskOwnedPaths">
+    | undefined,
+  trackedFiles: readonly string[],
+  existingNodeModules: readonly string[],
 ): Promise<DependencyTrapReport> {
   const reasons: string[] = [];
   let hasWorkspaceTrap = false;
   let hasManifestTrap = false;
 
-  // 1. pnpm-workspace.yaml
-  if (await pathExists(path.join(host.repoRoot, "pnpm-workspace.yaml"))) {
-    hasWorkspaceTrap = true;
-    reasons.push("pnpm-workspace.yaml detected");
+  const nmDirKeys = new Set<string>(
+    existingNodeModules.map((relNm) =>
+      normalizeDirKey(dirOfRelPath(relNm), host.caseInsensitive),
+    ),
+  );
+
+  // Package dirs to inspect for workspace configs: repo root plus any dir with existing node_modules
+  const workspaceCheckDirs: string[] = [""];
+  const seenCheckDirs = new Set<string>([""]);
+  for (const relNm of existingNodeModules) {
+    const dir = dirOfRelPath(relNm);
+    const key = normalizeDirKey(dir, host.caseInsensitive);
+    if (!seenCheckDirs.has(key)) {
+      seenCheckDirs.add(key);
+      workspaceCheckDirs.push(dir);
+    }
   }
 
-  // 2. package.json#workspaces
-  const rootPkgPath = path.join(host.repoRoot, "package.json");
-  if (await pathExists(rootPkgPath)) {
-    try {
-      const pkg = JSON.parse(await fs.readFile(rootPkgPath, "utf8")) as {
-        workspaces?: unknown;
-      };
-      const ws = pkg?.workspaces;
-      const hasWorkspaces =
-        (Array.isArray(ws) && ws.length > 0) ||
-        (typeof ws === "object" &&
-          ws !== null &&
-          Array.isArray((ws as { packages?: unknown }).packages) &&
-          (ws as { packages: unknown[] }).packages.length > 0);
-      if (hasWorkspaces) {
-        hasWorkspaceTrap = true;
-        reasons.push("package.json#workspaces detected");
+  for (const pkgDir of workspaceCheckDirs) {
+    const prefix = pkgDir ? `${pkgDir}/` : "";
+
+    // 1. pnpm-workspace.yaml
+    if (
+      await pathExists(path.join(host.repoRoot, pkgDir, "pnpm-workspace.yaml"))
+    ) {
+      hasWorkspaceTrap = true;
+      reasons.push(`${prefix}pnpm-workspace.yaml detected`);
+    }
+
+    // 2. package.json#workspaces
+    const pkgPath = path.join(host.repoRoot, pkgDir, "package.json");
+    if (await pathExists(pkgPath)) {
+      try {
+        const pkg = JSON.parse(await fs.readFile(pkgPath, "utf8")) as {
+          workspaces?: unknown;
+        };
+        const ws = pkg?.workspaces;
+        const hasWorkspaces =
+          (Array.isArray(ws) && ws.length > 0) ||
+          (typeof ws === "object" &&
+            ws !== null &&
+            Array.isArray((ws as { packages?: unknown }).packages) &&
+            (ws as { packages: unknown[] }).packages.length > 0);
+        if (hasWorkspaces) {
+          hasWorkspaceTrap = true;
+          reasons.push(`${prefix}package.json#workspaces detected`);
+        }
+      } catch {
+        // Ignore malformed JSON here; manifest checks handle edits separately.
       }
-    } catch {
-      // Ignore malformed JSON here; manifest checks handle edits separately.
     }
   }
 
   // 3. node_modules workspace symlinks pointing inside repoRoot outside node_modules
-  for (const relNm of candidateNodeModulesRelPaths(host.subdirPrefix)) {
+  for (const relNm of existingNodeModules) {
     const symlinkHit = await hasWorkspaceSymlinksInNodeModules(
       host.repoRoot,
       path.join(host.repoRoot, relNm),
     );
     if (symlinkHit) {
       hasWorkspaceTrap = true;
-      reasons.push(`workspace symlink in node_modules (${symlinkHit})`);
+      reasons.push(`workspace symlink in ${relNm} (${symlinkHit})`);
     }
   }
 
   // 4. Dependency-manifest ownership by any task
   if (opts?.taskOwnedPaths && opts.taskOwnedPaths.length > 0) {
     const matchOpts = { caseInsensitive: host.caseInsensitive };
-    const trackedRes = await gitExec(host.repoRoot, ["ls-files", "-z"], {
-      allowFailure: true,
-    });
-    if (trackedRes.code === 0) {
-      for (const file of trackedRes.stdout.split("\0")) {
-        if (
-          file &&
-          isDependencyManifestPath(file, host.caseInsensitive) &&
-          isPathOwned(file, opts.taskOwnedPaths, matchOpts)
-        ) {
-          hasManifestTrap = true;
-          reasons.push(`task owns tracked dependency manifest "${file}"`);
-          break;
-        }
+    for (const file of trackedFiles) {
+      if (
+        file &&
+        !hasIgnoredManifestSegment(file) &&
+        isDependencyManifestPath(file, host.caseInsensitive) &&
+        isPathOwned(file, opts.taskOwnedPaths, matchOpts) &&
+        isDirRelatedToNodeModules(
+          dirOfRelPath(file),
+          nmDirKeys,
+          host.caseInsensitive,
+        )
+      ) {
+        hasManifestTrap = true;
+        reasons.push(`task owns tracked dependency manifest "${file}"`);
+        break;
       }
     }
     if (!hasManifestTrap) {
@@ -221,13 +367,26 @@ export async function detectDependencyTraps(
           continue;
         }
         if (parsed.kind === "exact") {
-          if (isDependencyManifestPath(pattern, host.caseInsensitive)) {
+          if (
+            !hasIgnoredManifestSegment(pattern) &&
+            isDependencyManifestPath(pattern, host.caseInsensitive) &&
+            isDirRelatedToNodeModules(
+              dirOfRelPath(pattern),
+              nmDirKeys,
+              host.caseInsensitive,
+            )
+          ) {
             hasManifestTrap = true;
             reasons.push(`task owns dependency manifest pattern "${pattern}"`);
             break;
           }
         } else if (parsed.kind === "single_dir_wildcard") {
           const dir = parsed.dirSegments.join("/");
+          const dirKey = normalizeDirKey(dir, host.caseInsensitive);
+          // Only treat a directory wildcard (e.g. "dir/*") as a manifest trap
+          // if that directory actually has a node_modules package root (tracked
+          // manifests in any dir are already caught in the loop above).
+          if (!nmDirKeys.has(dirKey)) continue;
           for (const manifestName of DEPENDENCY_MANIFEST_NAMES) {
             const candidate = dir ? `${dir}/${manifestName}` : manifestName;
             if (pathMatchesPattern(candidate, pattern, matchOpts)) {
@@ -250,20 +409,103 @@ export async function detectDependencyTraps(
     opts?.targetSha &&
     opts.baseCommit !== opts.targetSha
   ) {
-    if (
-      await hasDependencyManifestDivergence(
-        host.repoRoot,
+    const diverged = await findDivergedDependencyManifests(
+      host.repoRoot,
+      host.caseInsensitive,
+      opts.baseCommit,
+      opts.targetSha,
+    );
+    const relevantDiverged = diverged.filter((file) =>
+      isDirRelatedToNodeModules(
+        dirOfRelPath(file),
+        nmDirKeys,
         host.caseInsensitive,
-        opts.baseCommit,
-        opts.targetSha,
-      )
-    ) {
+      ),
+    );
+    if (relevantDiverged.length > 0) {
       hasManifestTrap = true;
-      reasons.push("dependency manifests diverged from baseCommit");
+      reasons.push(
+        `dependency manifests diverged from baseCommit (${relevantDiverged.join(", ")})`,
+      );
     }
   }
 
   return { hasWorkspaceTrap, hasManifestTrap, reasons };
+}
+
+export async function detectDependencyTraps(
+  host: Pick<WorktreeDepsHost, "repoRoot" | "subdirPrefix" | "caseInsensitive">,
+  opts?: Pick<
+    ProvisionDepsOptions,
+    "baseCommit" | "targetSha" | "taskOwnedPaths"
+  >,
+): Promise<DependencyTrapReport> {
+  const trackedFiles = await listTrackedFiles(host.repoRoot);
+  const existingNodeModules = await existingRepoNodeModulesRelPaths(
+    host.repoRoot,
+    host.subdirPrefix,
+    host.caseInsensitive,
+    trackedFiles,
+  );
+  return detectDependencyTrapsInternal(
+    host,
+    opts,
+    trackedFiles,
+    existingNodeModules,
+  );
+}
+
+function evaluateProvisioningBlockReason(
+  config: Pick<RunConfig, "worktreeSetupCommand" | "worktreeNodeModulesMode">,
+  existingNodeModules: readonly string[],
+  traps: DependencyTrapReport,
+): string | undefined {
+  if (config.worktreeSetupCommand?.trim()) return undefined;
+  if (existingNodeModules.length === 0) return undefined;
+
+  if (config.worktreeNodeModulesMode === "setup_command") {
+    return "worktreeNodeModulesMode is 'setup_command' but worktreeSetupCommand is not configured";
+  }
+
+  if (traps.hasWorkspaceTrap || traps.hasManifestTrap) {
+    return `Dependency isolation trap requires worktreeSetupCommand: ${traps.reasons.join("; ")}`;
+  }
+
+  return undefined;
+}
+
+export async function checkDependencyProvisioningPreFlight(
+  host: Pick<WorktreeDepsHost, "repoRoot" | "subdirPrefix" | "caseInsensitive">,
+  config: Pick<RunConfig, "worktreeSetupCommand" | "worktreeNodeModulesMode">,
+  opts?: Pick<
+    ProvisionDepsOptions,
+    "baseCommit" | "targetSha" | "taskOwnedPaths"
+  >,
+): Promise<DependencyPreFlightResult> {
+  const trackedFiles = await listTrackedFiles(host.repoRoot);
+  const existingNodeModules = await existingRepoNodeModulesRelPaths(
+    host.repoRoot,
+    host.subdirPrefix,
+    host.caseInsensitive,
+    trackedFiles,
+  );
+  const traps = await detectDependencyTrapsInternal(
+    host,
+    opts,
+    trackedFiles,
+    existingNodeModules,
+  );
+  const reason = evaluateProvisioningBlockReason(
+    config,
+    existingNodeModules,
+    traps,
+  );
+  return {
+    blocked: reason !== undefined,
+    traps,
+    existingNodeModules,
+    ...(reason !== undefined ? { reason } : {}),
+  };
 }
 
 async function tryCowClone(src: string, dst: string): Promise<boolean> {
@@ -290,11 +532,23 @@ export async function provisionWorktreeDeps(
   config: Pick<RunConfig, "worktreeSetupCommand" | "worktreeNodeModulesMode">,
   opts?: ProvisionDepsOptions,
 ): Promise<ProvisionDepsResult> {
-  const traps = await detectDependencyTraps(host, {
-    baseCommit: opts?.baseCommit,
-    targetSha: opts?.targetSha,
-    taskOwnedPaths: opts?.taskOwnedPaths,
-  });
+  const trackedFiles = await listTrackedFiles(host.repoRoot);
+  const candidates = await existingRepoNodeModulesRelPaths(
+    host.repoRoot,
+    host.subdirPrefix,
+    host.caseInsensitive,
+    trackedFiles,
+  );
+  const traps = await detectDependencyTrapsInternal(
+    host,
+    {
+      baseCommit: opts?.baseCommit,
+      targetSha: opts?.targetSha,
+      taskOwnedPaths: opts?.taskOwnedPaths,
+    },
+    trackedFiles,
+    candidates,
+  );
 
   const setupCmd = config.worktreeSetupCommand?.trim();
   if (setupCmd) {
@@ -337,7 +591,12 @@ export async function provisionWorktreeDeps(
         addedSynthetic.push(entry.path);
       }
     }
-    for (const relNm of candidateNodeModulesRelPaths(host.subdirPrefix)) {
+    const wtCandidateNms = await discoverCandidateNodeModulesRelPaths(
+      wtPath,
+      host.subdirPrefix,
+      host.caseInsensitive,
+    );
+    for (const relNm of wtCandidateNms) {
       if (await pathExists(path.join(wtPath, relNm))) {
         addedSynthetic.push(relNm);
       }
@@ -350,10 +609,6 @@ export async function provisionWorktreeDeps(
     };
   }
 
-  const candidates = await existingRepoNodeModulesRelPaths(
-    host.repoRoot,
-    host.subdirPrefix,
-  );
   if (candidates.length === 0) {
     return {
       strategy: "none",
@@ -362,22 +617,17 @@ export async function provisionWorktreeDeps(
     };
   }
 
-  if (config.worktreeNodeModulesMode === "setup_command") {
+  const blockReason = evaluateProvisioningBlockReason(
+    config,
+    candidates,
+    traps,
+  );
+  if (blockReason) {
     return {
       strategy: "blocked",
       syntheticPaths: host.getSyntheticPaths(wtPath),
       traps,
-      error:
-        "worktreeNodeModulesMode is 'setup_command' but worktreeSetupCommand is not configured",
-    };
-  }
-
-  if (traps.hasWorkspaceTrap || traps.hasManifestTrap) {
-    return {
-      strategy: "blocked",
-      syntheticPaths: host.getSyntheticPaths(wtPath),
-      traps,
-      error: `Dependency isolation trap requires worktreeSetupCommand: ${traps.reasons.join("; ")}`,
+      error: `${blockReason}. ${SETUP_RECOVERY_HINT}`,
     };
   }
 
@@ -408,8 +658,7 @@ export async function provisionWorktreeDeps(
           strategy: "blocked",
           syntheticPaths: host.getSyntheticPaths(wtPath),
           traps,
-          error:
-            "Copy-on-Write clone unavailable; configure worktreeSetupCommand or opt into worktreeNodeModulesMode='symlink'",
+          error: `Copy-on-Write clone unavailable; ${SETUP_RECOVERY_HINT} Or opt into worktreeNodeModulesMode='symlink'.`,
         };
       }
       cloned.push(relNm);
@@ -543,7 +792,11 @@ export async function resetVerifyWorktree(
   }
 
   const excludeSet = new Set<string>();
-  const nmRelPaths = candidateNodeModulesRelPaths(host.subdirPrefix);
+  const nmRelPaths = await discoverCandidateNodeModulesRelPaths(
+    verifyPath,
+    host.subdirPrefix,
+    host.caseInsensitive,
+  );
 
   if (!manifestsChanged) {
     const syntheticSet = new Set(host.getSyntheticPaths(verifyPath));

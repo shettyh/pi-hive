@@ -365,6 +365,25 @@ export async function approveAndFreezeContract(
       explicitPreserveVerifyCachePaths,
     );
 
+    if (!mergedConfig.worktreeSetupCommand?.trim()) {
+      const preFlight = await host.worktree.checkDependencyProvisioningPreFlight(
+        mergedConfig,
+        {
+          baseCommit: run.baseCommit,
+          targetSha: run.baseCommit,
+          taskOwnedPaths: validation.value.tasks.flatMap((t) => t.ownedPaths),
+        },
+      );
+      if (preFlight.blocked) {
+        const detail =
+          preFlight.reason ??
+          "Worktree dependency provisioning requires worktreeSetupCommand";
+        throw new Error(
+          `Cannot freeze contract: ${detail}. Set suggestedWorktreeSetupCommand via /troop review or configure worktreeSetupCommand (e.g., /troop configure set worktreeSetupCommand "<cmd>" --project).`,
+        );
+      }
+    }
+
     const { sha256: contractHash } = host.store.writeContracts(
       validation.value.contractsMarkdown,
     );

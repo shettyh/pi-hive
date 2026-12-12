@@ -2258,4 +2258,361 @@ describe("TroopController end-to-end & fault-injection suite", () => {
     assert.equal(task.attempts[0]!.outcome, "interrupted");
     assert.equal(task.attempts[0]!.runId, "discovered-run-99");
   });
+
+  it("19. pre-flight blocks contract freeze on polyglot dependency trap and succeeds once worktreeSetupCommand is supplied", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    writeRelFile(repoRoot, ".gitignore", "sync-server/node_modules/\n");
+    writeRelFile(
+      repoRoot,
+      "sync-server/package.json",
+      JSON.stringify({ name: "sync-server", version: "1.0.0" }),
+    );
+    writeRelFile(
+      repoRoot,
+      "sync-server/package-lock.json",
+      JSON.stringify({ name: "sync-server", lockfileVersion: 3 }),
+    );
+    writeRelFile(repoRoot, "sync-server/src/index.ts", "export const v = 1;\n");
+    git(repoRoot, ["add", "."]);
+    git(repoRoot, ["commit", "-m", "add sync-server"]);
+    // Untracked existing sync-server/node_modules in repoRoot
+    writeRelFile(
+      repoRoot,
+      "sync-server/node_modules/pkg/index.js",
+      "module.exports = 1;\n",
+    );
+
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "polyglot preflight" },
+      contractsMarkdown: "# Contracts\n- Update sync-server\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Update sync-server",
+          description: "Edit sync-server package and source",
+          dependsOn: [],
+          ownedPaths: ["sync-server/**"],
+          acceptanceCriteria: ["sync-server updated"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        writeRelFile(req.cwd, "sync-server/src/index.ts", "export const v = 2;\n");
+        handle.complete();
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Polyglot pre-flight check",
+      { repoRoot, runner, worktreeManager: wm },
+    );
+    controllersToClose.push(controller);
+
+    // 1. Without worktreeSetupCommand, approveAndFreeze rejects BEFORE freezing
+    await assert.rejects(
+      () => controller.approveAndFreeze(scouted),
+      /Cannot freeze contract:.*worktreeSetupCommand.*sync-server\/package.*\/troop review/i,
+    );
+    assert.equal(controller.getSnapshot().run.status, "contract_review");
+    assert.equal(controller.store.listTasks().length, 0);
+
+    // 2. Also rejects when worktreeNodeModulesMode is 'setup_command' without worktreeSetupCommand
+    const safeDraft: ScoutDraft = {
+      ...scouted,
+      tasks: [
+        {
+          ...scouted.tasks[0]!,
+          ownedPaths: ["sync-server/src/**"],
+        },
+      ],
+    };
+    await assert.rejects(
+      () =>
+        controller.approveAndFreeze(safeDraft, {
+          worktreeNodeModulesMode: "setup_command",
+        }),
+      /Cannot freeze contract:.*setup_command.*worktreeSetupCommand/i,
+    );
+    assert.equal(controller.getSnapshot().run.status, "contract_review");
+
+    // 3. Providing worktreeSetupCommand (via override or suggestedWorktreeSetupCommand) freezes & completes
+    const frozen = await controller.approveAndFreeze({
+      ...scouted,
+      suggestedWorktreeSetupCommand:
+        "mkdir -p sync-server/node_modules/pkg && echo ok > sync-server/node_modules/pkg/index.js",
+    });
+    assert.equal(frozen.status, "running");
+    const done = await controller.waitUntilSettled();
+    assert.equal(done.status, "completed");
+  });
+
+  it("20. pauses cleanly with setup_required instead of throwing repeated tick errors when provisioning blocks at runtime", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    writeRelFile(repoRoot, ".gitignore", "sync-server/node_modules/\n");
+    writeRelFile(
+      repoRoot,
+      "sync-server/package.json",
+      JSON.stringify({ name: "sync-server", version: "1.0.0" }),
+    );
+    writeRelFile(
+      repoRoot,
+      "sync-server/package-lock.json",
+      JSON.stringify({ name: "sync-server", lockfileVersion: 3 }),
+    );
+    writeRelFile(repoRoot, "sync-server/src/a.ts", "export const a = 1;\n");
+    writeRelFile(repoRoot, "sync-server/src/b.ts", "export const b = 1;\n");
+    git(repoRoot, ["add", "."]);
+    git(repoRoot, ["commit", "-m", "add sync-server"]);
+    writeRelFile(
+      repoRoot,
+      "sync-server/node_modules/pkg/index.js",
+      "module.exports = 1;\n",
+    );
+
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "runtime setup_required" },
+      contractsMarkdown: "# Contracts\n- Update sync-server/src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Safe source edit",
+          description: "Edit sync-server/src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["sync-server/src/a.ts"],
+          acceptanceCriteria: ["sync-server/src/a.ts updated"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const alerts2: Array<{ message: string; level: "info" | "warning" | "error" }> =
+      [];
+    const spawned2: string[] = [];
+    let holdT1!: () => void;
+    let t1Started!: () => void;
+    const t1StartedP = new Promise<void>((r) => {
+      t1Started = r;
+    });
+    const t1ReleaseP = new Promise<void>((r) => {
+      holdT1 = r;
+    });
+
+    const runner2 = new FakeRunnerAdapter({
+      onSpawn: (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        const binding = readWorkerBinding(req.cwd);
+        spawned2.push(binding.taskId);
+        if (binding.taskId === "t1") {
+          t1Started();
+          void t1ReleaseP.then(() => {
+            writeRelFile(req.cwd, "sync-server/src/a.ts", "export const a = 3;\n");
+            handle.complete();
+          });
+          return;
+        }
+        handle.complete();
+      },
+    });
+
+    const { controller: c2, draft: scouted2 } = await TroopController.startScout(
+      "Runtime blocked provisioning",
+      {
+        repoRoot,
+        runner: runner2,
+        worktreeManager: wm,
+        config: { maxConcurrency: 2 },
+        onAlert: (message, level) => {
+          alerts2.push({ message, level });
+        },
+      },
+    );
+    controllersToClose.push(c2);
+
+    await c2.approveAndFreeze(scouted2);
+    await t1StartedP;
+    await c2.pause({ reason: "user" });
+    holdT1();
+    const pausedUser = await c2.waitUntilSettled();
+    assert.equal(pausedUser.status, "paused");
+    assert.equal(c2.store.getTask("t1")?.status, "queued_for_merge");
+
+    // Add t2 (owns sync-server/package-lock.json -> blocked at runtime) and t3 (disjoint safe task)
+    await c2.addTask({
+      id: "t2",
+      title: "Lockfile task",
+      description: "Updates sync-server/package-lock.json",
+      ownedPaths: ["sync-server/package-lock.json"],
+      acceptanceCriteria: ["lockfile updated"],
+      skipVerifier: true,
+    });
+    await c2.addTask({
+      id: "t3",
+      title: "Sibling task",
+      description: "Should not dispatch after t2 triggers setup_required",
+      ownedPaths: ["sync-server/src/b.ts"],
+      acceptanceCriteria: ["b updated"],
+      skipVerifier: true,
+    });
+
+    const spawnsBeforeResume = c2.getSnapshot().run.budget.spawnsUsed;
+    await c2.resume();
+    const pausedSetup = await c2.waitUntilSettled();
+
+    assert.equal(pausedSetup.status, "paused");
+    assert.equal(pausedSetup.pauseReason, "setup_required");
+    assert.equal(c2.store.getTask("t2")?.status, "ready");
+    assert.equal(c2.store.getTask("t3")?.status, "ready");
+    assert.equal(c2.getSnapshot().run.budget.spawnsUsed, spawnsBeforeResume);
+    assert.deepEqual(spawned2, ["t1"]);
+
+    // Must NOT emit Controller tick error
+    assert.equal(
+      alerts2.some((a) => /Controller tick error/i.test(a.message)),
+      false,
+    );
+    const setupAlerts = alerts2.filter(
+      (a) =>
+        a.level === "warning" &&
+        a.message.includes('Task "t2"') &&
+        a.message.includes("/troop resume --worktree-setup"),
+    );
+    assert.equal(setupAlerts.length, 1);
+
+    // Diagnostic and audit event are recorded cleanly
+    assert.match(
+      c2.getLastDiagnostic() ?? "",
+      /Task "t2".*\/troop resume --worktree-setup/,
+    );
+    const events = c2.store.readEvents();
+    const setupAudit = events.find(
+      (e) =>
+        e.type === "error" &&
+        e.scope === "worktree_setup" &&
+        e.taskId === "t2",
+    );
+    assert.ok(setupAudit, "Expected worktree_setup error audit event");
+  });
+
+  it("21. deduplicates contract_blocker alerts, truncates at word boundary, and preserves full diagnostic", async () => {
+    const { repoRoot, cacheRoot } = initTempGitRepo();
+    const wm = await WorktreeManager.create(repoRoot, { cacheRoot });
+
+    const draft: ScoutDraft = {
+      swarmRecommendation: { recommended: true, rationale: "blocker alert dedup" },
+      contractsMarkdown: "# Contracts\n- Implement src/a.ts\n",
+      tasks: [
+        {
+          id: "t1",
+          title: "Implement A",
+          description: "Create src/a.ts",
+          dependsOn: [],
+          ownedPaths: ["src/a.ts"],
+          acceptanceCriteria: ["src/a.ts exists"],
+          skipVerifier: true,
+        },
+      ],
+      suggestedPerMergeVerifyCommands: [],
+      suggestedFinalVerifyCommands: [],
+      assumptions: [],
+      risks: [],
+    };
+
+    const longBlockerSummary = [
+      "Frozen contracts.md specifies `AuthPayload.token` as string, but the existing shared schema in src/other.ts requires a structured TokenEnvelope with kid, alg, and expiresAt fields.",
+      "Line two adds detailed context about downstream verification compatibility and why implementing inside ownedPaths without an amendment would break every existing caller in the repository.",
+    ].join("\n\n");
+    assert.ok(longBlockerSummary.length > 260);
+
+    const alerts: Array<{ message: string; level: "info" | "warning" | "error" }> =
+      [];
+
+    const runner = new FakeRunnerAdapter({
+      onSpawn: async (req, handle) => {
+        if (req.agent === "troop-scout") {
+          handle.complete({ structuredOutput: draft });
+          return;
+        }
+        const binding = readWorkerBinding(req.cwd);
+        const bridge = getRunBridge(binding.runId)!;
+        await bridge.postBlackboard(binding.token, {
+          kind: "contract_blocker",
+          summary: longBlockerSummary,
+          paths: ["src/a.ts"],
+        });
+        handle.complete({ output: "stopped on contract_blocker" });
+      },
+    });
+
+    const { controller, draft: scouted } = await TroopController.startScout(
+      "Contract blocker alert dedup test",
+      {
+        repoRoot,
+        runner,
+        worktreeManager: wm,
+        onAlert: (message, level) => {
+          alerts.push({ message, level });
+        },
+      },
+    );
+    controllersToClose.push(controller);
+
+    await controller.approveAndFreeze(scouted);
+    const paused = await controller.waitUntilSettled();
+
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.pauseReason, "contract_amendment");
+
+    // Exactly ONE warning alert for contract_blocker (no duplicate "reported contract_blocker" alert)
+    const blockerAlerts = alerts.filter((a) =>
+      a.message.includes("contract_blocker"),
+    );
+    assert.equal(blockerAlerts.length, 1);
+    const alertMsg = blockerAlerts[0]!.message;
+    assert.equal(alertMsg.includes("\n"), false, "Alert should collapse newlines");
+    assert.match(alertMsg, /… \(use \/troop inspect t1 for full details\)$/);
+    assert.doesNotMatch(alertMsg, /reported contract_blocker/);
+    // Verify the word before the ellipsis is a complete word from the original summary
+    const previewMatch = alertMsg.match(
+      /posted contract_blocker: (.+)… \(use \/troop inspect t1 for full details\)$/,
+    );
+    assert.ok(previewMatch, "Expected truncated preview with ellipsis");
+    const previewText = previewMatch[1]!;
+    const collapsedFull = longBlockerSummary.replace(/\s+/g, " ").trim();
+    assert.ok(collapsedFull.startsWith(previewText));
+    assert.equal(
+      collapsedFull[previewText.length],
+      " ",
+      "Truncation must land cleanly on a word boundary",
+    );
+
+    // Full untruncated summary is still preserved in lastDiagnostic and blackboard
+    assert.ok(
+      (controller.getLastDiagnostic() ?? "").includes(longBlockerSummary),
+    );
+    const pendingBlockers = controller.store.listPendingContractBlockers();
+    assert.equal(pendingBlockers.length, 1);
+    assert.equal(pendingBlockers[0]!.summary, longBlockerSummary);
+  });
 });

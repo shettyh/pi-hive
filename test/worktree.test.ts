@@ -1185,6 +1185,194 @@ describe("Dependency provisioning, traps & applyIntegration", () => {
     }
   });
 
+  it("discovers nested sub-package node_modules, scopes polyglot manifest traps, and supports pre-flight checks", async () => {
+    const repo = await createTempRepo({
+      ".gitignore": "node_modules/\nsync-server/node_modules/\n",
+      "rust-core/Cargo.toml": '[package]\nname = "core"\nversion = "0.1.0"\n',
+      "android/build.gradle": "plugins {}\n",
+      "sync-server/package.json": JSON.stringify({
+        name: "sync-server",
+        version: "1.0.0",
+      }),
+      "sync-server/package-lock.json": JSON.stringify({
+        name: "sync-server",
+        lockfileVersion: 3,
+      }),
+      "sync-server/src/index.ts": "export const sync = 1;\n",
+      "other-pkg/package.json": JSON.stringify({
+        name: "other-pkg",
+        version: "1.0.0",
+      }),
+    });
+    try {
+      // Seed ONLY sync-server/node_modules (no root node_modules, no other-pkg/node_modules)
+      await fs.mkdir(path.join(repo.root, "sync-server/node_modules/ws"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(repo.root, "sync-server/node_modules/ws/index.js"),
+        "module.exports = 'orig';\n",
+      );
+
+      const wm = await WorktreeManager.create(repo.root, {
+        cacheRoot: repo.cacheRoot,
+      });
+      const wt = await wm.ensureWorkerWorktree("r-subpkg", "t1", repo.baseCommit);
+
+      // 1. Safe sub-package task (does not own manifest): discovers & CoW-clones sync-server/node_modules
+      const safePreFlight = await wm.checkDependencyProvisioningPreFlight(
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["sync-server/src/**", "android/*", "rust-core/**"] },
+      );
+      assert.equal(safePreFlight.blocked, false);
+      assert.deepEqual(safePreFlight.existingNodeModules, [
+        "sync-server/node_modules",
+      ]);
+      assert.equal(safePreFlight.traps.hasManifestTrap, false);
+      assert.equal(safePreFlight.traps.hasWorkspaceTrap, false);
+
+      // Unrelated package with no node_modules and no root node_modules does NOT trigger manifest trap
+      const unrelatedPreFlight = await wm.checkDependencyProvisioningPreFlight(
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["other-pkg/**"] },
+      );
+      assert.equal(unrelatedPreFlight.blocked, false);
+      assert.equal(unrelatedPreFlight.traps.hasManifestTrap, false);
+
+      const cowRes = await wm.provisionWorktreeDeps(
+        wt,
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["sync-server/src/**", "android/*"] },
+      );
+      if (process.platform === "darwin") {
+        assert.equal(cowRes.strategy, "cow_clone");
+        assert.ok(cowRes.syntheticPaths.includes("sync-server/node_modules"));
+        await fs.writeFile(
+          path.join(wt, "sync-server/node_modules/ws/index.js"),
+          "mutated-in-worker",
+        );
+        assert.equal(
+          await fs.readFile(
+            path.join(repo.root, "sync-server/node_modules/ws/index.js"),
+            "utf8",
+          ),
+          "module.exports = 'orig';\n",
+        );
+      }
+
+      // 2. Task owning sync-server/** owns tracked sync-server/package.json -> blocked in pre-flight & runtime
+      const blockedPreFlight = await wm.checkDependencyProvisioningPreFlight(
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["sync-server/**"] },
+      );
+      assert.equal(blockedPreFlight.blocked, true);
+      assert.equal(blockedPreFlight.traps.hasManifestTrap, true);
+      assert.match(blockedPreFlight.reason ?? "", /sync-server\/package/);
+
+      const blockedRuntime = await wm.provisionWorktreeDeps(
+        wt,
+        { worktreeNodeModulesMode: "auto" },
+        { taskOwnedPaths: ["sync-server/**"] },
+      );
+      assert.equal(blockedRuntime.strategy, "blocked");
+      assert.match(
+        blockedRuntime.error ?? "",
+        /\/troop resume --worktree-setup/,
+      );
+      assert.match(
+        blockedRuntime.error ?? "",
+        /\/troop configure set worktreeSetupCommand/,
+      );
+
+      // 3. setup_command mode without worktreeSetupCommand blocks in pre-flight & runtime
+      const setupModePreFlight = await wm.checkDependencyProvisioningPreFlight(
+        { worktreeNodeModulesMode: "setup_command" },
+        { taskOwnedPaths: ["sync-server/src/**"] },
+      );
+      assert.equal(setupModePreFlight.blocked, true);
+      assert.match(setupModePreFlight.reason ?? "", /setup_command/);
+
+      // Providing worktreeSetupCommand unblocks pre-flight and tracks gitignored sync-server/node_modules
+      const unblockedPreFlight = await wm.checkDependencyProvisioningPreFlight(
+        {
+          worktreeNodeModulesMode: "setup_command",
+          worktreeSetupCommand: "mkdir -p sync-server/node_modules/ws",
+        },
+        { taskOwnedPaths: ["sync-server/**"] },
+      );
+      assert.equal(unblockedPreFlight.blocked, false);
+
+      await wm.rollbackWorkerWorktree("r-subpkg", "t1", repo.baseCommit);
+      const setupRes = await wm.provisionWorktreeDeps(
+        wt,
+        {
+          worktreeNodeModulesMode: "auto",
+          worktreeSetupCommand:
+            "mkdir -p sync-server/node_modules/ws && echo ok > sync-server/node_modules/ws/index.js",
+        },
+        { taskOwnedPaths: ["sync-server/**"] },
+      );
+      assert.equal(setupRes.strategy, "setup_command");
+      assert.ok(setupRes.syntheticPaths.includes("sync-server/node_modules"));
+
+      // 4. resetVerifyWorktree preserves sub-package node_modules unless manifestsChanged is true
+      const config = resolveRunConfig();
+      const verifyWt = await wm.ensureVerifyWorktree("r-subpkg", repo.baseCommit);
+      await fs.mkdir(path.join(verifyWt, "sync-server/node_modules/ws"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(verifyWt, "sync-server/node_modules/ws/index.js"),
+        "cached",
+      );
+      await wm.resetVerifyWorktree("r-subpkg", repo.baseCommit, config, {
+        baseCommit: repo.baseCommit,
+      });
+      assert.equal(
+        await fs.readFile(
+          path.join(verifyWt, "sync-server/node_modules/ws/index.js"),
+          "utf8",
+        ),
+        "cached",
+      );
+      await wm.resetVerifyWorktree("r-subpkg", repo.baseCommit, config, {
+        manifestsChanged: true,
+      });
+      await assert.rejects(
+        fs.stat(path.join(verifyWt, "sync-server/node_modules")),
+      );
+
+      // 5. Workspace symlink inside sub-package node_modules & sub-package workspaces trigger workspace trap
+      await fs.mkdir(path.join(repo.root, "shared-lib"), { recursive: true });
+      await fs.symlink(
+        path.join(repo.root, "shared-lib"),
+        path.join(repo.root, "sync-server/node_modules/shared-lib"),
+      );
+      const subSymTrap = await wm.detectDependencyTraps();
+      assert.equal(subSymTrap.hasWorkspaceTrap, true);
+      assert.ok(
+        subSymTrap.reasons.some((r) => r.includes("sync-server/node_modules")),
+      );
+      await fs.rm(path.join(repo.root, "sync-server/node_modules/shared-lib"));
+
+      await fs.writeFile(
+        path.join(repo.root, "sync-server/package.json"),
+        JSON.stringify({ name: "sync-server", workspaces: ["packages/*"] }),
+      );
+      const subWsTrap = await wm.detectDependencyTraps();
+      assert.equal(subWsTrap.hasWorkspaceTrap, true);
+      assert.ok(
+        subWsTrap.reasons.some((r) =>
+          r.includes("sync-server/package.json#workspaces"),
+        ),
+      );
+
+      await wm.cleanupRunWorktrees("r-subpkg", true);
+    } finally {
+      await repo.cleanup();
+    }
+  });
+
   it("enforces applyIntegration dirty-tree guard and supports branch/ff/merge/cherry-pick", async () => {
     const repo = await createTempRepo();
     try {

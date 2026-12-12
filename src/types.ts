@@ -18,7 +18,8 @@ export type PauseReason =
   | "verifier_error"
   | "verifier_escalation"
   | "final_verify_failed"
-  | "recovered";
+  | "recovered"
+  | "setup_required";
 
 export type TaskStatus =
   | "pending"

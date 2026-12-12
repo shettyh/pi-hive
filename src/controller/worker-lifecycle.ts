@@ -186,10 +186,7 @@ export async function recordContractBlockedLocked(
       reason: "contract_blocked_zero_unmerged",
     });
   }
-  host.initiateDrainPauseLocked(
-    "contract_amendment",
-    `Task "${task.id}" reported contract_blocker`,
-  );
+  host.initiateDrainPauseLocked("contract_amendment");
 }
 
 export function enqueueCompletedWorkerForMergeLocked(
@@ -548,9 +545,20 @@ async function dispatchSingleWorkerLocked(
     signal: host.getVerifyAbortSignal(),
   });
   if (prov.strategy === "blocked") {
-    throw new Error(
-      prov.error ?? `Dependency provisioning blocked for task "${task.id}"`,
-    );
+    const baseReason =
+      prov.error ?? `Dependency provisioning blocked for task "${task.id}"`;
+    const msg = baseReason.includes("/troop resume --worktree-setup")
+      ? `Task "${task.id}": ${baseReason}`
+      : `Task "${task.id}": ${baseReason}. Run /troop resume --worktree-setup "<cmd>" or configure worktreeSetupCommand to continue.`;
+    host.setLastDiagnostic(msg);
+    host.appendAudit({
+      type: "error",
+      scope: "worktree_setup",
+      taskId: task.id,
+      message: msg,
+    });
+    host.initiateDrainPauseLocked("setup_required", msg);
+    return;
   }
   if (prov.warning) {
     host.emitAlert(prov.warning, "warning");
